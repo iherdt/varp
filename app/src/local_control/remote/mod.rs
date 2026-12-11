@@ -1,0 +1,390 @@
+//! Remote bridge (fork): one owner-only Unix socket that a phone app talks to
+//! through an SSH session.
+//!
+//! Warp's local control (`super`) is a loopback HTTP listener for one-shot
+//! actions. A phone needs three more things: a connection that stays open,
+//! the contents of a terminal pane as a live stream, and keystrokes sent to
+//! the program running in a pane. This module adds them without opening a
+//! network port. The transport is SSH: the client logs in to the Mac as the
+//! user and connects stdin/stdout to this socket (for example with
+//! `nc -U <socket>`), so encryption and the identity of the caller come from
+//! `sshd`.
+//!
+//! Wire format: one JSON object per line in each direction.
+//!
+//! ```text
+//! request   {"id": 7, "op": "state"}
+//! response  {"id": 7, "ok": true, "data": {...}}
+//! error     {"id": 7, "ok": false, "error": {"code": "...", "message": "..."}}
+//! event     {"event": "output", "sub": "...", "data": "<base64>"}
+//! ```
+//!
+//! Security boundary: the socket is mode 0600 and every connection is checked
+//! against the kernel-reported peer UID, exactly like the credential broker in
+//! `super`. Anything that can connect already runs as the user. The bridge is
+//! only up while Warp Control is compiled in and enabled in Settings > Scripting.
+//!
+//! Unlike the upstream catalog, this surface can type into a running program
+//! and run a command. That is the point of it, and it is why it stays behind
+//! the same protected setting and never listens on the network.
+
+mod mirror;
+mod ops;
+mod state;
+
+use std::collections::HashMap;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::sync::mpsc;
+use warp_core::channel::ChannelState;
+use warpui::{Entity, ModelContext, ModelSpawner, SingletonEntity};
+
+use super::LocalControlBridge;
+
+/// Version of the wire format. The client sends the versions it speaks in
+/// `hello`; the bridge answers with this one and its list of operations.
+pub(super) const REMOTE_PROTOCOL_VERSION: u32 = 1;
+
+/// Requests longer than this are refused and the connection is closed.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// Lines waiting to be written to one client. A client that falls this far
+/// behind loses its pane subscriptions and has to subscribe again.
+const OUTBOUND_QUEUE_LINES: usize = 1024;
+
+/// How often a watching client's view of the tab list is compared with the app.
+const WATCH_INTERVAL: Duration = Duration::from_millis(750);
+
+pub(super) type BridgeSpawner = ModelSpawner<LocalControlBridge>;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct Request {
+    #[serde(default)]
+    pub id: Value,
+    pub op: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+/// An error a client can act on.
+#[derive(Debug)]
+pub(super) struct OpError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl OpError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new("bad_request", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("not_found", message)
+    }
+}
+
+pub(super) type OpResult = Result<Value, OpError>;
+
+fn response_line(id: &Value, result: OpResult) -> String {
+    let value = match result {
+        Ok(data) => json!({ "id": id, "ok": true, "data": data }),
+        Err(error) => json!({
+            "id": id,
+            "ok": false,
+            "error": { "code": error.code, "message": error.message },
+        }),
+    };
+    value.to_string()
+}
+
+/// Owns the socket and the runtime that serves it.
+pub struct RemoteBridgeServer {
+    runtime: Option<tokio::runtime::Runtime>,
+    socket_path: Option<PathBuf>,
+}
+
+impl Entity for RemoteBridgeServer {
+    type Event = ();
+}
+
+impl SingletonEntity for RemoteBridgeServer {}
+
+impl RemoteBridgeServer {
+    pub fn new(ctx: &mut ModelContext<Self>) -> Self {
+        let mut server = Self {
+            runtime: None,
+            socket_path: None,
+        };
+        server.refresh_for_settings(ctx);
+        ctx.subscribe_to_model(
+            &crate::settings::LocalControlSettings::handle(ctx),
+            |server, _, _, ctx| server.refresh_for_settings(ctx),
+        );
+        server
+    }
+
+    fn refresh_for_settings(&mut self, ctx: &mut ModelContext<Self>) {
+        let enabled = super::permissions::warp_control_cli_enabled()
+            && crate::settings::LocalControlSettings::as_ref(ctx).is_enabled();
+        match (enabled, self.runtime.is_some()) {
+            (true, false) => {
+                if let Err(error) = self.start(ctx) {
+                    log::warn!("remote bridge did not start: {error}");
+                }
+            }
+            (false, true) => self.stop(),
+            _ => {}
+        }
+    }
+
+    fn stop(&mut self) {
+        self.runtime = None;
+        if let Some(path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        log::info!("remote bridge stopped");
+    }
+
+    fn start(&mut self, ctx: &mut ModelContext<Self>) -> Result<(), String> {
+        let socket_path = socket_path();
+        let dir = socket_path
+            .parent()
+            .ok_or_else(|| "socket path has no parent".to_owned())?;
+        std::fs::create_dir_all(dir).map_err(|err| format!("create {}: {err}", dir.display()))?;
+        std::fs::set_permissions(dir, Permissions::from_mode(0o700))
+            .map_err(|err| format!("protect {}: {err}", dir.display()))?;
+        if socket_path.exists() {
+            std::fs::remove_file(&socket_path)
+                .map_err(|err| format!("remove stale socket: {err}"))?;
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_io()
+            .enable_time()
+            .thread_name("remote-bridge")
+            .build()
+            .map_err(|err| format!("create runtime: {err}"))?;
+        let listener = {
+            let _guard = runtime.enter();
+            tokio::net::UnixListener::bind(&socket_path)
+                .map_err(|err| format!("bind {}: {err}", socket_path.display()))?
+        };
+        std::fs::set_permissions(&socket_path, Permissions::from_mode(0o600))
+            .map_err(|err| format!("protect socket: {err}"))?;
+
+        let spawner = LocalControlBridge::handle(ctx).update(ctx, |_, ctx| ctx.spawner());
+        runtime.spawn(accept_loop(listener, spawner));
+
+        log::info!("remote bridge listening on {}", socket_path.display());
+        self.runtime = Some(runtime);
+        self.socket_path = Some(socket_path);
+        Ok(())
+    }
+}
+
+impl Drop for RemoteBridgeServer {
+    fn drop(&mut self) {
+        if let Some(path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// `~/.warp/local-control/remote-<channel>.sock`, next to the discovery
+/// records, so one directory holds everything local control publishes.
+fn socket_path() -> PathBuf {
+    let channel = ChannelState::channel().to_string().to_lowercase();
+    ::local_control::discovery_dir().join(format!("remote-{channel}.sock"))
+}
+
+async fn accept_loop(listener: tokio::net::UnixListener, spawner: BridgeSpawner) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let spawner = spawner.clone();
+        tokio::spawn(async move {
+            if let Err(error) = serve_connection(stream, spawner).await {
+                log::debug!("remote bridge connection ended: {error}");
+            }
+        });
+    }
+}
+
+/// Everything one client has running besides plain requests.
+#[derive(Default)]
+struct ConnectionTasks {
+    subscriptions: HashMap<String, tokio::task::JoinHandle<()>>,
+    watch: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ConnectionTasks {
+    fn drop(&mut self) {
+        for (_, task) in self.subscriptions.drain() {
+            task.abort();
+        }
+        if let Some(task) = self.watch.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn serve_connection(
+    stream: tokio::net::UnixStream,
+    spawner: BridgeSpawner,
+) -> Result<(), String> {
+    // The peer check comes first: nothing a client sends is read before the
+    // kernel has confirmed it runs as the same user.
+    super::ensure_same_user_peer(&stream).map_err(|error| format!("{error:?}"))?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_LINES);
+    let writer = tokio::spawn(async move {
+        while let Some(mut line) = out_rx.recv().await {
+            line.push('\n');
+            if write_half.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut tasks = ConnectionTasks::default();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_REQUEST_BYTES as u64 + 1)
+            .read_line(&mut line)
+            .await
+            .map_err(|err| err.to_string())?;
+        if read == 0 {
+            break;
+        }
+        if read > MAX_REQUEST_BYTES {
+            let _ = out_tx
+                .send(response_line(
+                    &Value::Null,
+                    Err(OpError::bad_request("request is too long")),
+                ))
+                .await;
+            break;
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let request: Request = match serde_json::from_str(text) {
+            Ok(request) => request,
+            Err(err) => {
+                let reply = response_line(
+                    &Value::Null,
+                    Err(OpError::bad_request(format!("not a request: {err}"))),
+                );
+                if out_tx.send(reply).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let id = request.id.clone();
+        let result = handle_request(request, &spawner, &out_tx, &mut tasks).await;
+        if out_tx.send(response_line(&id, result)).await.is_err() {
+            break;
+        }
+    }
+
+    drop(tasks);
+    drop(out_tx);
+    let _ = writer.await;
+    Ok(())
+}
+
+async fn handle_request(
+    request: Request,
+    spawner: &BridgeSpawner,
+    out_tx: &mpsc::Sender<String>,
+    tasks: &mut ConnectionTasks,
+) -> OpResult {
+    match request.op.as_str() {
+        "pane.subscribe" => {
+            let pane = ops::PaneRef::from_args(&request.args)?;
+            let key = pane.key();
+            if let Some(task) = tasks.subscriptions.remove(&key) {
+                task.abort();
+            }
+            let (snapshot, task) =
+                mirror::subscribe(pane, key.clone(), spawner.clone(), out_tx.clone()).await?;
+            tasks.subscriptions.insert(key, task);
+            Ok(snapshot)
+        }
+        "pane.unsubscribe" => {
+            let key = ops::PaneRef::from_args(&request.args)?.key();
+            let was_subscribed = match tasks.subscriptions.remove(&key) {
+                Some(task) => {
+                    task.abort();
+                    true
+                }
+                None => false,
+            };
+            Ok(json!({ "was_subscribed": was_subscribed }))
+        }
+        "watch" => {
+            if let Some(task) = tasks.watch.take() {
+                task.abort();
+            }
+            tasks.watch = Some(tokio::spawn(watch_state(spawner.clone(), out_tx.clone())));
+            Ok(json!({ "interval_ms": WATCH_INTERVAL.as_millis() as u64 }))
+        }
+        "unwatch" => {
+            if let Some(task) = tasks.watch.take() {
+                task.abort();
+            }
+            Ok(json!({}))
+        }
+        _ => spawner
+            .spawn(move |bridge, ctx| ops::handle(bridge, &request, ctx))
+            .await
+            .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?,
+    }
+}
+
+/// Sends the whole state whenever it differs from what was sent last.
+///
+/// The workspace has no change event for its tab list, so this compares on a
+/// timer. Building the state is cheap next to rendering a frame, and it only
+/// runs while a client is watching.
+async fn watch_state(spawner: BridgeSpawner, out_tx: mpsc::Sender<String>) {
+    let mut last: Option<String> = None;
+    let mut interval = tokio::time::interval(WATCH_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Ok(state) = spawner.spawn(|_, ctx| state::app_state(ctx)).await else {
+            return;
+        };
+        let text = state.to_string();
+        if last.as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        let line = format!(r#"{{"event":"state","data":{text}}}"#);
+        last = Some(text);
+        if out_tx.send(line).await.is_err() {
+            return;
+        }
+    }
+}
