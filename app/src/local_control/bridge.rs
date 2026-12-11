@@ -37,6 +37,11 @@ impl LocalControlBridge {
         self.instance_id = Some(instance_id);
     }
 
+    /// Fork (remote bridge): the identity that in-process requests are bound to.
+    pub(super) fn instance_id(&self) -> Option<&InstanceId> {
+        self.instance_id.as_ref()
+    }
+
     pub(super) fn handle_request(
         &mut self,
         request: RequestEnvelope,

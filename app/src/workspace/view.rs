@@ -18,6 +18,8 @@ pub(crate) mod orchestration_launch_modal;
 pub(crate) mod right_panel;
 mod startup_directory;
 mod tab_grouping;
+// Fork (remote bridge): tab-group operations without the desktop UI.
+pub(crate) mod remote_ops;
 #[cfg(test)]
 #[path = "view_tests.rs"]
 pub(crate) mod tests;
