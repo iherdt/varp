@@ -261,8 +261,9 @@ impl SessionSearcher for FuzzySessionSearcher {
 pub use full_text_searcher::FullTextSessionSearcher;
 #[cfg(not(target_family = "wasm"))]
 mod full_text_searcher {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
+    use fuzzy_match::match_indices_case_insensitive_ignore_spaces;
     use itertools::Itertools;
     use warp_search_core::data_source::QueryResult;
     use warp_search_core::define_search_schema;
@@ -314,32 +315,35 @@ mod full_text_searcher {
                     .collect());
             }
 
-            let (mut sessions, search_strings): (Vec<_>, Vec<_>) =
-                SessionNavigationData::all_sessions(app)
-                    .map(|session| {
-                        let (search_string, highlight) =
-                            searchable_session_string_and_ranges(&session);
-                        (Some((session, highlight)), search_string)
-                    })
-                    .unzip();
+            let mut sessions = Vec::new();
+            let mut search_strings = Vec::new();
+            let mut custom_names = Vec::new();
+            for session in SessionNavigationData::all_sessions(app) {
+                let (search_string, highlight) = searchable_session_string_and_ranges(&session);
+                custom_names.push(session.custom_names().map(str::to_owned).collect_vec());
+                search_strings.push(search_string);
+                sessions.push(Some((session, highlight)));
+            }
 
-            Ok(search_session_strings(&search_strings, search_term)?
-                .into_iter()
-                .filter_map(|string_match| {
-                    let (session, highlight) = sessions.get_mut(string_match.index)?.take()?;
-                    let highlight_indices =
-                        SessionHighlightIndices::new(string_match.char_indices, highlight);
-                    let match_result = SessionMatchResult {
-                        score: (string_match.score * SCORE_CONVERSION_FACTOR) as i64,
-                        highlight_indices,
-                    };
-                    let matched_session = MatchedSession {
-                        session,
-                        match_result,
-                    };
-                    Some(SearchItem::new(matched_session, active_session_id).into())
-                })
-                .collect())
+            Ok(
+                search_session_strings_loosely(&search_strings, &custom_names, search_term)?
+                    .into_iter()
+                    .filter_map(|string_match| {
+                        let (session, highlight) = sessions.get_mut(string_match.index)?.take()?;
+                        let highlight_indices =
+                            SessionHighlightIndices::new(string_match.char_indices, highlight);
+                        let match_result = SessionMatchResult {
+                            score: (string_match.score * SCORE_CONVERSION_FACTOR) as i64,
+                            highlight_indices,
+                        };
+                        let matched_session = MatchedSession {
+                            session,
+                            match_result,
+                        };
+                        Some(SearchItem::new(matched_session, active_session_id).into())
+                    })
+                    .collect(),
+            )
         }
 
         fn active_session_id(&self, app: &AppContext) -> Option<PaneId> {
@@ -410,6 +414,104 @@ mod full_text_searcher {
                 })
             })
             .collect())
+    }
+
+    /// How a loose match ranks against the lowest-scoring full-text match: a session that
+    /// contains the search term comes after every full-text match, and a session whose name
+    /// only fuzzy-matches comes after those.
+    const CONTAINS_SCORE_FACTOR: f64 = 0.5;
+    const FUZZY_NAME_SCORE_FACTOR: f64 = 0.25;
+    /// Fuzzy scores above this no longer improve the rank of a fuzzy name match.
+    const FUZZY_NAME_SCORE_CAP: i64 = 1000;
+
+    /// Searches `search_strings` like [`search_session_strings`], then adds the sessions that
+    /// the full-text index misses but that match loosely:
+    ///
+    /// * the search term is contained in the session's string, in any case, also in the
+    ///   middle of a word (`sheet` finds `PrepSheet`), or
+    /// * the search term fuzzy-matches one of the session's custom names (`prsh` finds
+    ///   `PrepSheet`).
+    ///
+    /// `custom_names` holds the custom tab and pane names of the session at the same index.
+    pub(super) fn search_session_strings_loosely(
+        search_strings: &[String],
+        custom_names: &[Vec<String>],
+        search_term: &str,
+    ) -> anyhow::Result<Vec<SessionStringMatch>> {
+        let mut matches = search_session_strings(search_strings, search_term)?;
+
+        let lowest_score = matches
+            .iter()
+            .map(|string_match| string_match.score)
+            .fold(f64::INFINITY, f64::min);
+        let base_score = if lowest_score.is_finite() && lowest_score > 0.0 {
+            lowest_score
+        } else {
+            1.0
+        };
+        let already_matched: HashSet<usize> = matches
+            .iter()
+            .map(|string_match| string_match.index)
+            .collect();
+
+        let search_term = search_term.to_lowercase();
+        for (index, search_string) in search_strings.iter().enumerate() {
+            if already_matched.contains(&index) {
+                continue;
+            }
+
+            if let Some(char_indices) = contained_term_char_indices(search_string, &search_term) {
+                matches.push(SessionStringMatch {
+                    index,
+                    score: base_score * CONTAINS_SCORE_FACTOR,
+                    char_indices,
+                });
+                continue;
+            }
+
+            let names = custom_names.get(index).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(fuzzy_score) = best_fuzzy_name_score(names, &search_term) {
+                // A better fuzzy match ranks higher, but always below a session that contains
+                // the term.
+                let quality = fuzzy_score.clamp(0, FUZZY_NAME_SCORE_CAP - 1) as f64
+                    / FUZZY_NAME_SCORE_CAP as f64;
+                matches.push(SessionStringMatch {
+                    index,
+                    score: base_score * FUZZY_NAME_SCORE_FACTOR * (1.0 + quality),
+                    // Names are not highlighted in the result row.
+                    char_indices: Vec::new(),
+                });
+            }
+        }
+
+        Ok(matches)
+    }
+
+    /// Returns the char indices to highlight if every word of `search_term` is contained in
+    /// `search_string`, ignoring case. `search_term` must be lowercase.
+    fn contained_term_char_indices(search_string: &str, search_term: &str) -> Option<Vec<usize>> {
+        let lowercased = lowercase_preserving_char_count(search_string);
+
+        let mut char_indices = Vec::new();
+        let mut words = search_term.split_whitespace().peekable();
+        words.peek()?;
+        for word in words {
+            let byte_start = lowercased.find(word)?;
+            let char_start = lowercased[..byte_start].chars().count();
+            char_indices.extend(char_start..char_start + word.chars().count());
+        }
+        char_indices.sort_unstable();
+        char_indices.dedup();
+        Some(char_indices)
+    }
+
+    /// Returns the best fuzzy score of `search_term` against any of `names`, if one matches.
+    fn best_fuzzy_name_score(names: &[String], search_term: &str) -> Option<i64> {
+        names
+            .iter()
+            .filter_map(|name| match_indices_case_insensitive_ignore_spaces(name, search_term))
+            .map(|fuzzy_match| fuzzy_match.score)
+            .max()
     }
 
     /// Lowercases `text` one char at a time. A char whose lowercase form is more than one

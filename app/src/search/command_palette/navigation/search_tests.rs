@@ -1,5 +1,6 @@
 use super::full_text_searcher::{
     byte_indices_to_char_indices, lowercase_preserving_char_count, search_session_strings,
+    search_session_strings_loosely,
 };
 use super::{SearchableSessionStringRanges, SessionHighlightIndices, append_custom_names};
 
@@ -288,4 +289,124 @@ fn tab_name_match_does_not_highlight_the_command_or_hint_text() {
 
     assert_eq!(highlight_indices.command_indices, Some(vec![]));
     assert!(highlight_indices.hint_text_indices.is_empty());
+}
+
+// ── Loose matching: contains and fuzzy names ─────────────────────────
+
+/// Builds the inputs of `search_session_strings_loosely` for idle sessions in `~` that
+/// differ only in their tab name.
+fn sessions_named(names: &[Option<&str>]) -> (Vec<String>, Vec<Vec<String>>) {
+    names
+        .iter()
+        .map(|name| {
+            let mut search_string = "~ Completed just now".to_string();
+            append_custom_names(&mut search_string, name.iter().copied());
+            let custom_names = name.iter().map(|name| name.to_string()).collect();
+            (search_string, custom_names)
+        })
+        .unzip()
+}
+
+fn loosely_matched_indices(
+    search_strings: &[String],
+    custom_names: &[Vec<String>],
+    search_term: &str,
+) -> Vec<usize> {
+    let mut matches =
+        search_session_strings_loosely(search_strings, custom_names, search_term).unwrap();
+    // Best match first.
+    matches.sort_by(|a, b| b.score.total_cmp(&a.score));
+    matches
+        .into_iter()
+        .map(|string_match| string_match.index)
+        .collect()
+}
+
+#[test]
+fn name_is_found_by_a_part_in_the_middle() {
+    let (search_strings, custom_names) = sessions_named(&[None, Some("PrepSheet")]);
+
+    // Neither is a whole word or a prefix of one, so the full-text index finds nothing.
+    assert!(
+        search_session_strings(&search_strings, "sheet")
+            .unwrap()
+            .is_empty()
+    );
+
+    for search_term in ["sheet", "epsh", "SHEET", "pSheet"] {
+        assert_eq!(
+            loosely_matched_indices(&search_strings, &custom_names, search_term),
+            vec![1],
+            "search term: {search_term}"
+        );
+    }
+}
+
+#[test]
+fn command_is_found_by_a_part_in_the_middle() {
+    let search_strings = vec![
+        "~ cr PrepSheet Running...".to_string(),
+        "~ ls Completed just now".to_string(),
+    ];
+    let custom_names = vec![vec![], vec![]];
+
+    let matches = search_session_strings_loosely(&search_strings, &custom_names, "sheet").unwrap();
+
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].index, 0);
+    // "Sheet" starts at char 9 of the string.
+    assert_eq!(matches[0].char_indices, (9..14).collect::<Vec<_>>());
+}
+
+#[test]
+fn name_is_found_by_a_fuzzy_match() {
+    let (search_strings, custom_names) =
+        sessions_named(&[None, Some("PrepSheet"), Some("billing")]);
+
+    for search_term in ["prsh", "ppsheet", "prep sheet", "PSH"] {
+        assert_eq!(
+            loosely_matched_indices(&search_strings, &custom_names, search_term),
+            vec![1],
+            "search term: {search_term}"
+        );
+    }
+}
+
+#[test]
+fn fuzzy_matching_only_applies_to_names() {
+    // "cnw" is a subsequence of "Completed just now", which every session has.
+    let (search_strings, custom_names) = sessions_named(&[None, Some("PrepSheet")]);
+
+    assert!(loosely_matched_indices(&search_strings, &custom_names, "cnw").is_empty());
+}
+
+#[test]
+fn whole_word_matches_rank_before_contained_and_fuzzy_matches() {
+    let (search_strings, custom_names) = sessions_named(&[
+        Some("ShipPrep"),     // contains "prep" at the end of a word
+        Some("PrepSheet"),    // prefix of a word: found by the full-text index
+        Some("MealPrepping"), // contains "prep" in the middle of a word
+        Some("prep"),         // the whole word
+        None,
+    ]);
+
+    let indices = loosely_matched_indices(&search_strings, &custom_names, "prep");
+
+    // Every named session is found, the unnamed one is not.
+    assert_eq!(indices.len(), 4);
+    assert!(!indices.contains(&4));
+    // Full-text matches (whole word, prefix) come before the contained match.
+    let position = |index: usize| indices.iter().position(|i| *i == index).unwrap();
+    assert!(position(3) < position(2));
+    assert!(position(1) < position(2));
+}
+
+#[test]
+fn every_word_of_the_term_must_be_contained() {
+    let (search_strings, custom_names) = sessions_named(&[Some("PrepSheet"), Some("SheetMusic")]);
+
+    assert_eq!(
+        loosely_matched_indices(&search_strings, &custom_names, "sheet rep"),
+        vec![0]
+    );
 }
