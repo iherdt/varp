@@ -20,6 +20,11 @@ for dir in "$HOME/.cargo/bin" /opt/homebrew/opt/rustup/bin; do
     PATH="$dir:$PATH"
   fi
 done
+# The bundler always packs a disk image. Without create-dmg, use a stand-in
+# that skips it.
+if ! command -v create-dmg > /dev/null; then
+  PATH="$PWD/script/personal/shims:$PATH"
+fi
 export PATH
 
 UPSTREAM_REF="${WARP_UPSTREAM_REF:-upstream/master}"
@@ -34,6 +39,10 @@ if [[ -z "$SIGNING_IDENTITY" ]]; then
   echo "No Apple Development signing identity found; set WARP_SIGNING_IDENTITY." >&2
   exit 1
 fi
+
+# Skip the third-party license listing: it needs cargo-about, and this build is
+# not distributed.
+export NO_LICENSES=1
 
 echo "Building personal Warp from upstream ${BASE_COMMIT:0:10} as $RELEASE_TAG"
 ./script/macos/bundle --channel stable --selfsign --nouniversal --release-tag "$RELEASE_TAG" "$@"
