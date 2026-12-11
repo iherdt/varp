@@ -29,6 +29,10 @@ pub struct SessionNavigationData {
     is_read_only: bool,
     /// The sharing status of the session.
     shared_session_status: SharedSessionStatus,
+    /// The custom name of the tab that holds the session, if the tab was renamed.
+    tab_name: Option<String>,
+    /// The custom name of the session's pane, if the pane was renamed.
+    pane_name: Option<String>,
 }
 
 impl SessionNavigationData {
@@ -111,11 +115,40 @@ impl SessionNavigationData {
             is_read_only,
             window_id,
             shared_session_status,
+            tab_name: None,
+            pane_name: None,
         }
     }
 
     pub fn prompt(&self) -> &str {
         &self.prompt
+    }
+
+    /// The custom name of the tab that holds the session, if the tab was renamed.
+    pub fn tab_name(&self) -> Option<&str> {
+        self.tab_name.as_deref()
+    }
+
+    pub fn set_tab_name(&mut self, tab_name: Option<String>) {
+        self.tab_name = tab_name.filter(|name| !name.is_empty());
+    }
+
+    /// The custom name of the session's pane, if the pane was renamed.
+    pub fn pane_name(&self) -> Option<&str> {
+        self.pane_name.as_deref()
+    }
+
+    pub fn set_pane_name(&mut self, pane_name: Option<String>) {
+        self.pane_name = pane_name.filter(|name| !name.is_empty());
+    }
+
+    /// The names the user gave the session's tab and pane, tab first. A pane
+    /// name equal to the tab name is listed once.
+    pub fn custom_names(&self) -> impl Iterator<Item = &str> {
+        let pane_name = self
+            .pane_name()
+            .filter(|name| Some(*name) != self.tab_name());
+        self.tab_name().into_iter().chain(pane_name)
     }
 
     pub fn prompt_elements(&self) -> &SessionNavigationPromptElements {
