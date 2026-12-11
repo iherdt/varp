@@ -505,6 +505,10 @@ pub struct TerminalModel {
     /// the state can technically diverge.
     ordered_terminal_events_for_shared_session_tx: Option<Sender<OrderedTerminalEventType>>,
 
+    /// Fork (remote bridge): receivers of the raw bytes the pty produces. See
+    /// `add_remote_mirror_tap`.
+    remote_mirror_taps: Vec<Sender<Arc<Vec<u8>>>>,
+
     /// A sender for write to pty events for a shared session viewer.
     ///
     /// This field is only [`Some`] if this session is shared.
@@ -1119,6 +1123,7 @@ impl TerminalModel {
             is_dummy_cloud_mode_session,
             conversation_transcript_viewer_status: None,
             ordered_terminal_events_for_shared_session_tx: None,
+            remote_mirror_taps: Vec::new(),
             write_to_pty_events_for_shared_session_tx: None,
             is_receiving_agent_conversation_replay: false,
             notify_on_end_of_ssh_login: None,
@@ -1275,6 +1280,14 @@ impl TerminalModel {
 
     pub fn clear_ordered_terminal_events_for_shared_session_tx(&mut self) {
         self.ordered_terminal_events_for_shared_session_tx = None;
+    }
+
+    /// Fork (remote bridge): registers a receiver of every raw byte batch the pty produces
+    /// from now on. Call it while holding the model lock that was used to take a snapshot,
+    /// so the snapshot and the stream meet without a gap. A tap whose receiver was dropped
+    /// is removed on the next batch.
+    pub fn add_remote_mirror_tap(&mut self, tx: Sender<Arc<Vec<u8>>>) {
+        self.remote_mirror_taps.push(tx);
     }
 
     fn ai_metadata_to_protocol(metadata: &AgentInteractionMetadata) -> AICommandMetadata {
@@ -3392,6 +3405,14 @@ impl ansi::Handler for TerminalModel {
 
         // Send a copy of the bytes to subscribers.
         self.event_proxy.send_pty_read_event(bytes);
+
+        // Fork (remote bridge): raw bytes for mirrors. Like shared sessions, they get the
+        // original bytes only, never the flushed synchronized-output frame.
+        if !self.remote_mirror_taps.is_empty() && !input.is_synchronized_output_frame() {
+            let shared = Arc::new(bytes.to_vec());
+            self.remote_mirror_taps
+                .retain(|tx| tx.try_send(Arc::clone(&shared)).is_ok());
+        }
 
         // Send a copy of the bytes for the active shared session, if applicable.
         // When processing a synchronized output frame, `on_finish_byte_processing` is called
