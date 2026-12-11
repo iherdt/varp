@@ -60,6 +60,9 @@
 mod bridge;
 mod handlers;
 mod permissions;
+// Fork: remote bridge for the phone app. See `remote/mod.rs`.
+#[cfg(unix)]
+mod remote;
 mod resolver;
 
 use std::collections::HashMap;
@@ -86,6 +89,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 pub use bridge::LocalControlBridge;
+#[cfg(unix)]
+pub use remote::RemoteBridgeServer;
 #[cfg(any(unix, test))]
 use chrono::Duration;
 use permissions::ensure_feature_enabled;

@@ -1,0 +1,359 @@
+//! Requests that run on the main thread and answer at once.
+
+use std::str::FromStr as _;
+
+use ::local_control::auth::CredentialGrant;
+use ::local_control::{ActionKind, PROTOCOL_VERSION, RequestEnvelope};
+use base64::Engine as _;
+use serde_json::{Value, json};
+use warpui::{ModelContext, ViewHandle};
+
+use super::super::LocalControlBridge;
+use super::{OpError, OpResult, REMOTE_PROTOCOL_VERSION, Request, state};
+use crate::pane_group::{PaneGroup, PaneId};
+use crate::terminal::TerminalView;
+use crate::workspace::Workspace;
+use crate::workspace::tab_group::TabGroupId;
+use crate::workspace::view::remote_ops::RemoteGroupOp;
+
+type Ctx<'a> = ModelContext<'a, LocalControlBridge>;
+
+/// The operations `handle` answers. `pane.subscribe`, `pane.unsubscribe`,
+/// `watch` and `unwatch` are handled by the connection, which owns their tasks.
+const OPERATIONS: &[&str] = &[
+    "hello",
+    "state",
+    "control",
+    "pane.write",
+    "pane.run",
+    "pane.subscribe",
+    "pane.unsubscribe",
+    "group.collapse",
+    "group.expand",
+    "group.rename",
+    "group.create",
+    "group.add_tab",
+    "group.remove_tab",
+    "group.ungroup",
+    "group.close",
+    "watch",
+    "unwatch",
+];
+
+pub(super) fn handle(
+    bridge: &mut LocalControlBridge,
+    request: &Request,
+    ctx: &mut Ctx,
+) -> OpResult {
+    let args = &request.args;
+    match request.op.as_str() {
+        "hello" => Ok(hello()),
+        "state" => Ok(state::app_state(ctx)),
+        "control" => control(bridge, args, ctx),
+        "pane.write" => pane_write(args, ctx),
+        "pane.run" => pane_run(args, ctx),
+        "group.collapse" => group_op(args, ctx, |group_id, _| {
+            Ok(RemoteGroupOp::SetCollapsed {
+                group_id,
+                collapsed: true,
+            })
+        }),
+        "group.expand" => group_op(args, ctx, |group_id, _| {
+            Ok(RemoteGroupOp::SetCollapsed {
+                group_id,
+                collapsed: false,
+            })
+        }),
+        "group.rename" => group_op(args, ctx, |group_id, args| {
+            Ok(RemoteGroupOp::Rename {
+                group_id,
+                name: optional_str(args, "name")?,
+            })
+        }),
+        "group.ungroup" => group_op(args, ctx, |group_id, _| {
+            Ok(RemoteGroupOp::Ungroup { group_id })
+        }),
+        "group.close" => group_op(args, ctx, |group_id, _| {
+            Ok(RemoteGroupOp::Close { group_id })
+        }),
+        "group.create" => {
+            let (workspace, tab_index) = find_tab(required_str(args, "tab")?, ctx)?;
+            let name = optional_str(args, "name")?;
+            apply_group_op(
+                &workspace,
+                RemoteGroupOp::NewFromTab { tab_index, name },
+                ctx,
+            )
+        }
+        "group.add_tab" => {
+            let (workspace, tab_index) = find_tab(required_str(args, "tab")?, ctx)?;
+            let group_id = parse_group_id(required_str(args, "group")?)?;
+            apply_group_op(
+                &workspace,
+                RemoteGroupOp::MoveTab {
+                    tab_index,
+                    group_id,
+                },
+                ctx,
+            )
+        }
+        "group.remove_tab" => {
+            let (workspace, tab_index) = find_tab(required_str(args, "tab")?, ctx)?;
+            apply_group_op(&workspace, RemoteGroupOp::RemoveTab { tab_index }, ctx)
+        }
+        other => Err(OpError::new(
+            "unknown_op",
+            format!("unknown operation {other:?}"),
+        )),
+    }
+}
+
+fn hello() -> Value {
+    json!({
+        "protocol": REMOTE_PROTOCOL_VERSION,
+        "operations": OPERATIONS,
+        "control_protocol": PROTOCOL_VERSION,
+        "control_actions": ActionKind::implemented_metadata()
+            .into_iter()
+            .map(|metadata| metadata.name)
+            .collect::<Vec<_>>(),
+        "app_version": warp_core::channel::ChannelState::app_version(),
+        "channel": warp_core::channel::ChannelState::channel().to_string(),
+        "host": gethostname(),
+    })
+}
+
+fn gethostname() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is valid for its whole length and the call writes at most that much.
+    let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    if status != 0 {
+        return None;
+    }
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf8(buffer[..end].to_vec()).ok()
+}
+
+/// Runs one action of Warp's own control catalog, for example `tab.rename`,
+/// `tab.create`, `pane.split`, `theme.set` or `setting.set`.
+///
+/// The request is built in process and bound to a fresh single-action grant,
+/// so it passes the same checks as a request from `warpctrl`.
+fn control(bridge: &mut LocalControlBridge, args: &Value, ctx: &mut Ctx) -> OpResult {
+    let action = required_str(args, "action")?;
+    let envelope = json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "request_id": uuid::Uuid::new_v4().to_string(),
+        "target": args.get("target").cloned().unwrap_or_else(|| json!({})),
+        "action": {
+            "kind": action,
+            "params": args.get("params").cloned().unwrap_or_else(|| json!({})),
+        },
+    });
+    let request: RequestEnvelope = serde_json::from_value(envelope)
+        .map_err(|err| OpError::bad_request(format!("not a control request: {err}")))?;
+    let Some(instance_id) = bridge.instance_id().cloned() else {
+        return Err(OpError::new(
+            "control_unavailable",
+            "Warp Control is not running in this app",
+        ));
+    };
+    let grant = CredentialGrant::new(
+        instance_id,
+        request.action.kind,
+        chrono::Duration::seconds(30),
+    );
+    let response = bridge.handle_request(request, grant, ctx);
+    let value =
+        serde_json::to_value(&response).map_err(|err| OpError::new("internal", err.to_string()))?;
+    let outcome = value.get("response").cloned().unwrap_or(value);
+    if outcome.get("status").and_then(Value::as_str) == Some("error") {
+        let error = outcome.get("error").cloned().unwrap_or(Value::Null);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the control action failed")
+            .to_owned();
+        return Err(OpError::new("control_error", message));
+    }
+    Ok(outcome.get("data").cloned().unwrap_or(outcome))
+}
+
+/// Address of one pane: the tab id and pane id that `state` reports.
+#[derive(Debug, Clone)]
+pub(super) struct PaneRef {
+    pub tab: String,
+    pub pane: Option<String>,
+}
+
+impl PaneRef {
+    pub fn from_args(args: &Value) -> Result<Self, OpError> {
+        Ok(Self {
+            tab: required_str(args, "tab")?.to_owned(),
+            pane: optional_str(args, "pane")?,
+        })
+    }
+
+    pub fn key(&self) -> String {
+        match &self.pane {
+            Some(pane) => format!("{}/{}", self.tab, pane),
+            None => self.tab.clone(),
+        }
+    }
+
+    /// The terminal in this pane. Without a pane id it is the tab's active terminal.
+    pub fn terminal_view(&self, ctx: &mut Ctx) -> Result<ViewHandle<TerminalView>, OpError> {
+        let (workspace, tab_index) = find_tab(&self.tab, ctx)?;
+        let pane_group = workspace
+            .read(ctx, |workspace, _| {
+                workspace.tab_views().nth(tab_index).cloned()
+            })
+            .ok_or_else(|| OpError::not_found("the tab is gone"))?;
+        pane_group
+            .read(ctx, |pane_group, ctx| {
+                let pane_id = match &self.pane {
+                    Some(wanted) => pane_group
+                        .visible_pane_ids()
+                        .into_iter()
+                        .find(|pane_id| &pane_id.to_string() == wanted),
+                    None => pane_group
+                        .active_session_id(ctx)
+                        .map(PaneId::from)
+                        .or_else(|| Some(pane_group.focused_pane_id(ctx))),
+                }?;
+                pane_group.terminal_view_from_pane_id(pane_id, ctx)
+            })
+            .ok_or_else(|| OpError::not_found("no terminal in that pane"))
+    }
+}
+
+fn pane_write(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let bytes = match (args.get("data"), args.get("text")) {
+        (Some(Value::String(data)), _) => base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|err| OpError::bad_request(format!("data is not base64: {err}")))?,
+        (_, Some(Value::String(text))) => text.clone().into_bytes(),
+        _ => return Err(OpError::bad_request("give data (base64) or text")),
+    };
+    if bytes.is_empty() {
+        return Ok(json!({ "written": 0 }));
+    }
+    let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
+    let count = bytes.len();
+    let outcome = terminal_view.update(ctx, |terminal_view, ctx| {
+        if !terminal_view.is_long_running() {
+            return Err(OpError::new(
+                "pane_idle",
+                "the pane is at the prompt; use pane.run to run a command",
+            ));
+        }
+        if terminal_view.write_user_bytes_to_pty(bytes, ctx) {
+            Ok(())
+        } else {
+            Err(OpError::new(
+                "pane_agent_controlled",
+                "an agent controls this pane right now",
+            ))
+        }
+    });
+    outcome.map(|()| json!({ "written": count }))
+}
+
+fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let command = required_str(args, "command")?.to_owned();
+    if command.trim().is_empty() {
+        return Err(OpError::bad_request("command is empty"));
+    }
+    let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
+    terminal_view.update(ctx, |terminal_view, ctx| {
+        if terminal_view.is_long_running() {
+            return Err(OpError::new(
+                "pane_busy",
+                "a program is running in the pane; use pane.write to type into it",
+            ));
+        }
+        terminal_view.execute_command_or_set_pending(&command, ctx);
+        Ok(json!({}))
+    })
+}
+
+fn group_op(
+    args: &Value,
+    ctx: &mut Ctx,
+    build: impl FnOnce(TabGroupId, &Value) -> Result<RemoteGroupOp, OpError>,
+) -> OpResult {
+    let group_id = parse_group_id(required_str(args, "group")?)?;
+    let workspace = find_group(group_id, ctx)?;
+    let op = build(group_id, args)?;
+    apply_group_op(&workspace, op, ctx)
+}
+
+fn apply_group_op(workspace: &ViewHandle<Workspace>, op: RemoteGroupOp, ctx: &mut Ctx) -> OpResult {
+    workspace
+        .update(ctx, |workspace, ctx| {
+            workspace.apply_remote_group_op(op, ctx)
+        })
+        .map(|created| json!({ "group": created.map(|group_id| group_id.0.to_string()) }))
+        .map_err(|message| OpError::new("group_error", message))
+}
+
+fn workspaces(ctx: &mut Ctx) -> Vec<ViewHandle<Workspace>> {
+    let window_ids = ctx.window_ids().collect::<Vec<_>>();
+    window_ids
+        .into_iter()
+        .filter_map(|window_id| {
+            ctx.views_of_type::<Workspace>(window_id)
+                .and_then(|workspaces| workspaces.into_iter().next())
+        })
+        .collect()
+}
+
+fn find_tab(tab_id: &str, ctx: &mut Ctx) -> Result<(ViewHandle<Workspace>, usize), OpError> {
+    for workspace in workspaces(ctx) {
+        let index = workspace.read(ctx, |workspace, _| {
+            workspace
+                .tab_views()
+                .position(|pane_group: &ViewHandle<PaneGroup>| {
+                    pane_group.id().to_string() == tab_id
+                })
+        });
+        if let Some(index) = index {
+            return Ok((workspace, index));
+        }
+    }
+    Err(OpError::not_found(format!("no tab with id {tab_id:?}")))
+}
+
+fn find_group(group_id: TabGroupId, ctx: &mut Ctx) -> Result<ViewHandle<Workspace>, OpError> {
+    for workspace in workspaces(ctx) {
+        if workspace.read(ctx, |workspace, _| {
+            workspace.tab_groups.contains_key(&group_id)
+        }) {
+            return Ok(workspace);
+        }
+    }
+    Err(OpError::not_found("no such tab group"))
+}
+
+fn parse_group_id(text: &str) -> Result<TabGroupId, OpError> {
+    uuid::Uuid::from_str(text)
+        .map(TabGroupId)
+        .map_err(|_| OpError::bad_request("group is not a group id"))
+}
+
+fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, OpError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| OpError::bad_request(format!("{key} is required")))
+}
+
+fn optional_str(args: &Value, key: &str) -> Result<Option<String>, OpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(OpError::bad_request(format!("{key} must be text"))),
+    }
+}

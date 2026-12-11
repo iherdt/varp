@@ -39,7 +39,9 @@ pub enum LocalControlMode {
 /// Channel-based default: local control is on for internal dogfood builds and
 /// off for public channels, where users must opt in through Settings > Scripting.
 fn default_mode_for_channel(channel: Channel) -> LocalControlMode {
-    if channel.is_dogfood() {
+    // Fork: debug builds are development copies that never reach users, so they
+    // default to enabled like the internal channels. Release builds are unchanged.
+    if channel.is_dogfood() || cfg!(debug_assertions) {
         LocalControlMode::Enabled
     } else {
         LocalControlMode::Disabled
