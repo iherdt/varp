@@ -1,4 +1,6 @@
-use super::full_text_searcher::byte_indices_to_char_indices;
+use super::full_text_searcher::{
+    byte_indices_to_char_indices, lowercase_preserving_char_count, search_session_strings,
+};
 use super::{SearchableSessionStringRanges, SessionHighlightIndices};
 
 // ── byte_indices_to_char_indices ─────────────────────────────────────
@@ -154,4 +156,69 @@ fn raw_byte_indices_produce_wrong_highlights() {
     // land on wrong characters.
     assert_eq!(highlights.command_indices, Some(vec![]));
     assert_eq!(highlights.hint_text_indices, vec![3, 4]); // wrong!
+}
+
+// ── Case-insensitive session search ──────────────────────────────────
+//
+// The session data source lowercases the query before it reaches the searcher, so these
+// tests search for lowercase terms, as it does.
+
+#[test]
+fn session_with_mixed_case_command_is_found() {
+    let search_strings = vec![
+        "~/code main cd MyProject Completed 2 minutes ago".to_string(),
+        "~/code main ls Running...".to_string(),
+    ];
+
+    let matches = search_session_strings(&search_strings, "myproject").unwrap();
+
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].index, 0);
+}
+
+#[test]
+fn session_with_uppercase_command_is_found() {
+    let search_strings = vec![
+        "~/code main ls Running...".to_string(),
+        "~/code main make DEPLOY Running...".to_string(),
+    ];
+
+    let matches = search_session_strings(&search_strings, "deploy").unwrap();
+
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].index, 1);
+}
+
+#[test]
+fn highlights_point_at_the_original_mixed_case_string() {
+    // Multi-byte prompt, so byte offsets and char indices differ.
+    let search_string = "→⇒≠ cd MyProject Running...".to_string();
+    let command_start = search_string
+        .chars()
+        .position(|c| c == 'M')
+        .expect("precondition: the string contains 'M'");
+
+    let matches =
+        search_session_strings(std::slice::from_ref(&search_string), "myproject").unwrap();
+
+    assert_eq!(matches.len(), 1);
+    assert_eq!(
+        matches[0].char_indices,
+        (command_start..command_start + "MyProject".chars().count()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn lowercasing_keeps_char_positions() {
+    assert_eq!(
+        lowercase_preserving_char_count("cd MyProject"),
+        "cd myproject"
+    );
+
+    // 'İ' lowercases to two chars ("i̇"), which would shift every later char index, so it is
+    // kept as is.
+    let text = "İstanbul README";
+    let lowercased = lowercase_preserving_char_count(text);
+    assert_eq!(lowercased, "İstanbul readme");
+    assert_eq!(lowercased.chars().count(), text.chars().count());
 }
