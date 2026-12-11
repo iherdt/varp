@@ -279,36 +279,15 @@ mod full_text_searcher {
             search_term: &str,
             app: &AppContext,
         ) -> anyhow::Result<Vec<QueryResult<SearcherAction>>> {
-            let searcher = SESSION_SEARCH_SCHEMA.create_searcher(DEFAULT_MEMORY_BUDGET);
-
-            let mut sessions = HashMap::new();
-            let documents =
-                SessionNavigationData::all_sessions(app)
-                    .enumerate()
-                    .map(|(idx, session)| {
-                        let (search_string, highlight) =
-                            searchable_session_string_and_ranges(&session);
-                        let search_id = SessionSearchId(idx);
-
-                        sessions.insert(search_id, (session, highlight, search_string.clone()));
-                        SessionSearchDocument {
-                            session: search_string,
-                            search_id: search_id.0 as u64,
-                        }
-                    });
-
-            searcher.build_index(documents)?;
-
             let active_session_id = match self.session_source_handle.as_ref(app) {
                 SessionSource::None => None,
                 SessionSource::Set { active_pane_id, .. } => Some(*active_pane_id),
             };
 
             if search_term.is_empty() {
-                return Ok(sessions
-                    .into_iter()
-                    .sorted_by_key(|(_, (session, ..))| session.last_focus_ts())
-                    .map(|(_, (session, ..))| {
+                return Ok(SessionNavigationData::all_sessions(app)
+                    .sorted_by_key(|session| session.last_focus_ts())
+                    .map(|session| {
                         let matched_session = MatchedSession {
                             session,
                             match_result: SessionMatchResult::no_match(),
@@ -318,20 +297,23 @@ mod full_text_searcher {
                     .collect());
             }
 
-            let matched_sessions = searcher.search_id(search_term)?;
-            Ok(matched_sessions
-                .into_iter()
-                .filter_map(|search_match| {
-                    let (session, highlight, search_string) = sessions
-                        .remove(&SessionSearchId(search_match.values.search_id as usize))?;
+            let (mut sessions, search_strings): (Vec<_>, Vec<_>) =
+                SessionNavigationData::all_sessions(app)
+                    .map(|session| {
+                        let (search_string, highlight) =
+                            searchable_session_string_and_ranges(&session);
+                        (Some((session, highlight)), search_string)
+                    })
+                    .unzip();
 
-                    let char_indices = byte_indices_to_char_indices(
-                        &search_string,
-                        search_match.highlights.session,
-                    );
-                    let highlight_indices = SessionHighlightIndices::new(char_indices, highlight);
+            Ok(search_session_strings(&search_strings, search_term)?
+                .into_iter()
+                .filter_map(|string_match| {
+                    let (session, highlight) = sessions.get_mut(string_match.index)?.take()?;
+                    let highlight_indices =
+                        SessionHighlightIndices::new(string_match.char_indices, highlight);
                     let match_result = SessionMatchResult {
-                        score: (search_match.score * SCORE_CONVERSION_FACTOR) as i64,
+                        score: (string_match.score * SCORE_CONVERSION_FACTOR) as i64,
                         highlight_indices,
                     };
                     let matched_session = MatchedSession {
@@ -359,6 +341,75 @@ mod full_text_searcher {
         }
     }
 
+    /// A searchable session string that matched a search term.
+    pub(super) struct SessionStringMatch {
+        /// Position of the matched string in the slice that was searched.
+        pub(super) index: usize,
+        /// The relevance score from the full-text index.
+        pub(super) score: f64,
+        /// Char-based indices into the matched string to highlight.
+        pub(super) char_indices: Vec<usize>,
+    }
+
+    /// Indexes `search_strings`, one per session, and returns those that match `search_term`.
+    ///
+    /// The session data source lowercases the query, and the index matches terms
+    /// case-sensitively, so the strings are indexed in lowercase as well. Without this, a
+    /// session whose command contains more than one uppercase letter (e.g. `cd MyProject`)
+    /// can never be found.
+    pub(super) fn search_session_strings(
+        search_strings: &[String],
+        search_term: &str,
+    ) -> anyhow::Result<Vec<SessionStringMatch>> {
+        let searcher = SESSION_SEARCH_SCHEMA.create_searcher(DEFAULT_MEMORY_BUDGET);
+
+        let indexed_strings = search_strings
+            .iter()
+            .map(|search_string| lowercase_preserving_char_count(search_string))
+            .collect_vec();
+        searcher.build_index(indexed_strings.iter().enumerate().map(
+            |(index, indexed_string)| SessionSearchDocument {
+                session: indexed_string.clone(),
+                search_id: index as u64,
+            },
+        ))?;
+
+        Ok(searcher
+            .search_id(search_term)?
+            .into_iter()
+            .filter_map(|search_match| {
+                let index = search_match.values.search_id as usize;
+                // Highlights are byte offsets into the indexed (lowercased) string. Its chars
+                // line up one to one with the original string, so the resulting char indices
+                // are valid for both.
+                let char_indices = byte_indices_to_char_indices(
+                    indexed_strings.get(index)?,
+                    search_match.highlights.session,
+                );
+                Some(SessionStringMatch {
+                    index,
+                    score: search_match.score,
+                    char_indices,
+                })
+            })
+            .collect())
+    }
+
+    /// Lowercases `text` one char at a time. A char whose lowercase form is more than one
+    /// char (e.g. `İ`) is kept as is, so that char indices into the result are also valid
+    /// char indices into `text`.
+    pub(super) fn lowercase_preserving_char_count(text: &str) -> String {
+        text.chars()
+            .map(|c| {
+                let mut lowercase = c.to_lowercase();
+                match (lowercase.next(), lowercase.next()) {
+                    (Some(lowercase_char), None) => lowercase_char,
+                    _ => c,
+                }
+            })
+            .collect()
+    }
+
     /// Converts byte-based indices (from Tantivy snippet highlighting) into
     /// char-based indices that align with the char-based ranges used by
     /// [`SessionHighlightIndices`].
@@ -374,10 +425,6 @@ mod full_text_searcher {
             .filter_map(|byte_idx| byte_to_char.get(&byte_idx).copied())
             .collect()
     }
-
-    /// A unique identifier for a session.
-    #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
-    struct SessionSearchId(usize);
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
