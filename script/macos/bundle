@@ -428,7 +428,9 @@ elif [[ $RELEASE_CHANNEL = "stable" ]]; then
     # Personal build (see PATCHES.md): no Sentry, no heap profiling, and no
     # `release_bundle`, which would need Warp's internal channel config and
     # would switch on autoupdate. jemalloc stays, as in the stock stable build.
-    FEATURES="extern_plist,jemalloc"
+    # `warp_control_cli` switches on Warp Control (the local `warpctrl` command,
+    # Settings > Scripting), which upstream ships to its internal builds only.
+    FEATURES="extern_plist,jemalloc,warp_control_cli"
 elif [[ $RELEASE_CHANNEL = "oss" ]]; then
     WARP_BIN="warp-oss"
     BUNDLE_ID="dev.warp.WarpOss"
