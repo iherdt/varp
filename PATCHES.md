@@ -16,6 +16,7 @@ with the stable channel's identity (bundle ID `dev.warp.Warp-Stable`,
 | 2 | The stable channel builds without Warp's internal tooling: fixed channel configuration (production servers; no telemetry, crash reporting or autoupdate), no Sentry framework, no heap profiling (jemalloc stays). Stable's release flags are enabled in the entry point, minus autoupdate, changelog, crash reporting and the SSH remote server. Signed with release-like entitlements (`script/personal/Entitlements.plist`). | `app/src/bin/stable.rs`, `app/Cargo.toml`, `script/macos/bundle`, `script/personal/Entitlements.plist` | Fork only. |
 | 3 | Session search matches the custom name of a session's tab and pane, and shows the name above the prompt line in each result. Beyond the full-text index, a session is also found when the term is contained anywhere in its string (any case, mid-word) or fuzzy-matches one of its names. | `app/src/session_management.rs`, `app/src/pane_group/mod.rs`, `app/src/pane_group/pane/terminal_pane.rs`, `app/src/search/command_palette/navigation/search.rs`, `render.rs`, `search_tests.rs` | [#9155](https://github.com/warpdotdev/warp/issues/9155). Drop when upstream ships it. |
 | 4 | Build script and this file. | `script/personal/`, `PATCHES.md` | Fork only. |
+| 5 | Warp Control (`warpctrl`, Settings > Scripting) switched on in the build. Upstream enables it for internal builds only. It stays off until enabled in Settings. | `script/macos/bundle` | Fork only. |
 
 ## Rebasing
 
