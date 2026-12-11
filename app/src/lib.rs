@@ -2787,6 +2787,9 @@ pub(crate) fn initialize_app(
     {
         ctx.add_singleton_model(local_control::LocalControlBridge::new);
         ctx.add_singleton_model(local_control::LocalControlServer::new);
+        // Fork: remote bridge for the phone app.
+        #[cfg(unix)]
+        ctx.add_singleton_model(local_control::RemoteBridgeServer::new);
     }
 
     app_state
