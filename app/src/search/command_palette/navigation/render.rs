@@ -1,3 +1,4 @@
+use itertools::Itertools;
 use pathfinder_geometry::vector::vec2f;
 use warp_core::ui::appearance::Appearance;
 use warp_search_core::result_renderer::ItemHighlightState;
@@ -64,6 +65,30 @@ fn render_session_label(
     app: &AppContext,
 ) -> Flex {
     let mut navigation_palette_item = Flex::column();
+
+    // Show the custom tab and pane names first: a session found by its name would
+    // otherwise be listed with nothing but its working directory.
+    let custom_names = session.custom_names().join(" / ");
+    if !custom_names.is_empty() {
+        let name_label = appearance
+            .ui_builder()
+            .span(custom_names)
+            .with_style(UiComponentStyles {
+                font_family_id: Some(appearance.monospace_font_family()),
+                font_size: Some(appearance.monospace_font_size()),
+                font_color: Some(item_highlight_state.main_text_fill(appearance).into_solid()),
+                font_weight: Some(Weight::Bold),
+                ..Default::default()
+            })
+            .build()
+            .finish();
+        navigation_palette_item.add_child(
+            Container::new(name_label)
+                .with_margin_bottom(styles::NAVIGATION_PALETTE_ROW_VERTICAL_SPACING)
+                .with_margin_right(styles::NAVIGATION_PALETTE_ROW_HORIZONTAL_SPACING)
+                .finish(),
+        );
+    }
 
     let prompt = if let Some(ps1_grid) = &session.prompt_elements().ps1_prompt_grid {
         render_prompt_ps1(ps1_grid, appearance, app)

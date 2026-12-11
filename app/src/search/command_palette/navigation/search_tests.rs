@@ -1,7 +1,7 @@
 use super::full_text_searcher::{
     byte_indices_to_char_indices, lowercase_preserving_char_count, search_session_strings,
 };
-use super::{SearchableSessionStringRanges, SessionHighlightIndices};
+use super::{SearchableSessionStringRanges, SessionHighlightIndices, append_custom_names};
 
 // ── byte_indices_to_char_indices ─────────────────────────────────────
 
@@ -221,4 +221,71 @@ fn lowercasing_keeps_char_positions() {
     let lowercased = lowercase_preserving_char_count(text);
     assert_eq!(lowercased, "İstanbul readme");
     assert_eq!(lowercased.chars().count(), text.chars().count());
+}
+
+// ── Custom tab and pane names ────────────────────────────────────────
+
+#[test]
+fn custom_names_are_appended_after_the_hint_text() {
+    let mut search_string = "~ Completed just now".to_string();
+
+    append_custom_names(&mut search_string, ["PrepSheet", "logs"].into_iter());
+
+    assert_eq!(search_string, "~ Completed just now PrepSheet logs");
+}
+
+#[test]
+fn no_custom_names_leaves_the_string_unchanged() {
+    let mut search_string = "~ Completed just now".to_string();
+
+    append_custom_names(&mut search_string, std::iter::empty());
+
+    assert_eq!(search_string, "~ Completed just now");
+}
+
+#[test]
+fn session_is_found_by_its_tab_name() {
+    // Two idle sessions in the same directory that differ only in their tab name.
+    let mut renamed = "~ Completed just now".to_string();
+    append_custom_names(&mut renamed, std::iter::once("PrepSheet"));
+    let search_strings = vec!["~ Completed just now".to_string(), renamed];
+
+    let matches = search_session_strings(&search_strings, "prepsheet").unwrap();
+
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].index, 1);
+}
+
+#[test]
+fn tab_name_match_does_not_highlight_the_command_or_hint_text() {
+    let prompt = "~";
+    let command = "ls";
+    let hint_text = "Completed just now";
+    let mut search_string = format!("{prompt} {command} {hint_text}");
+    append_custom_names(&mut search_string, std::iter::once("PrepSheet"));
+
+    let prompt_end = prompt.chars().count();
+    let command_start = prompt_end + 1;
+    let command_end = command_start + command.chars().count();
+    let hint_start = command_end + 1;
+    let hint_end = hint_start + hint_text.chars().count();
+
+    let matches =
+        search_session_strings(std::slice::from_ref(&search_string), "prepsheet").unwrap();
+    assert_eq!(matches.len(), 1);
+
+    let highlight_indices = SessionHighlightIndices::new(
+        matches
+            .into_iter()
+            .next()
+            .expect("checked above")
+            .char_indices,
+        SearchableSessionStringRanges {
+            command_range: Some(command_start..command_end),
+            hint_text_range: hint_start..hint_end,
+        },
+    );
+
+    assert_eq!(highlight_indices.command_indices, Some(vec![]));
+    assert!(highlight_indices.hint_text_indices.is_empty());
 }
