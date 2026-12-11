@@ -124,8 +124,11 @@ where
         })
 }
 
-/// The searchable string format is: [prompt] [command] [hint text],
-/// where [command] may or may not be present.
+/// The searchable string format is: [prompt] [command] [hint text] [tab name] [pane name],
+/// where [command] and the names may or may not be present.
+///
+/// The names come last so that the command and hint text ranges, which are the only
+/// highlighted parts, stay where they are.
 fn searchable_session_string_and_ranges(
     session: &SessionNavigationData,
 ) -> (String, SearchableSessionStringRanges) {
@@ -182,6 +185,8 @@ fn searchable_session_string_and_ranges(
         }
     };
 
+    append_custom_names(&mut searchable_string, session.custom_names());
+
     (
         searchable_string,
         SearchableSessionStringRanges {
@@ -189,6 +194,18 @@ fn searchable_session_string_and_ranges(
             hint_text_range,
         },
     )
+}
+
+/// Appends the custom tab and pane names of a session to its searchable string, so the
+/// session can be found by the name the user gave it.
+fn append_custom_names<'a>(
+    searchable_string: &mut String,
+    custom_names: impl Iterator<Item = &'a str>,
+) {
+    for name in custom_names {
+        searchable_string.push(' ');
+        searchable_string.push_str(name);
+    }
 }
 
 struct SearchableSessionStringRanges {
