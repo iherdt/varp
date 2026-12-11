@@ -239,7 +239,12 @@ impl TerminalPane {
         app: &AppContext,
     ) -> SessionNavigationData {
         let view = self.terminal_view(app).as_ref(app);
-        SessionNavigationData::new(
+        let pane_name = self
+            .pane_configuration
+            .as_ref(app)
+            .custom_vertical_tabs_title()
+            .map(str::to_owned);
+        let mut session = SessionNavigationData::new(
             view.full_prompt(app),
             view.prompt_elements(app),
             view.session_command_context(app),
@@ -251,7 +256,9 @@ impl TerminalPane {
             view.is_read_only(),
             window_id,
             view.model.lock().shared_session_status().clone(),
-        )
+        );
+        session.set_pane_name(pane_name);
+        session
     }
 
     pub fn terminal_pane_id(&self) -> TerminalPaneId {
