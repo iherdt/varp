@@ -1,0 +1,17 @@
+#!/bin/bash
+#
+# Stand-in for create-dmg, used by script/personal/build when the real tool is
+# not installed. The personal build only needs the .app, but
+# script/macos/bundle always packs a disk image and copies it afterwards, so
+# leave an empty placeholder at the output path (the second-to-last argument).
+
+set -euo pipefail
+
+if [[ $# -lt 2 ]]; then
+  echo "create-dmg shim: expected an output path and a source folder" >&2
+  exit 1
+fi
+
+output_path="${*: -2:1}"
+echo "create-dmg shim: skipping disk image, leaving placeholder at $output_path"
+: > "$output_path"
