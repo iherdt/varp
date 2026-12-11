@@ -1,0 +1,48 @@
+#!/bin/bash
+#
+# Builds this fork's personal app: the stable channel, self-signed, for the
+# host architecture only (see PATCHES.md). The result is
+# target/<host-triple>/release-lto/bundle/osx/Warp.app.
+#
+# The version is derived from the upstream commit this branch is based on, so
+# the app reports the date of the Warp code it was built from.
+#
+# Usage: ./script/personal/build [extra script/macos/bundle flags]
+
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+# Prefer rustup's cargo (so rust-toolchain.toml is honored) and cargo-installed
+# tools such as cargo-bundle, when they are present.
+for dir in "$HOME/.cargo/bin" /opt/homebrew/opt/rustup/bin; do
+  if [[ -d "$dir" ]]; then
+    PATH="$dir:$PATH"
+  fi
+done
+export PATH
+
+UPSTREAM_REF="${WARP_UPSTREAM_REF:-upstream/master}"
+BASE_COMMIT="$(git merge-base HEAD "$UPSTREAM_REF")"
+RELEASE_TAG="$(TZ=UTC git log -1 --date='format-local:v0.%Y.%m.%d.%H.%M.stable_00' --format=%cd "$BASE_COMMIT")"
+
+# Sign with one fixed identity. A changing or ad-hoc signature makes macOS ask
+# again for the keychain and for privacy permissions, so fail instead of
+# falling back.
+SIGNING_IDENTITY="${WARP_SIGNING_IDENTITY:-$(security find-identity -p codesigning -v | awk '/Apple Development/ {print $2; exit}')}"
+if [[ -z "$SIGNING_IDENTITY" ]]; then
+  echo "No Apple Development signing identity found; set WARP_SIGNING_IDENTITY." >&2
+  exit 1
+fi
+
+echo "Building personal Warp from upstream ${BASE_COMMIT:0:10} as $RELEASE_TAG"
+./script/macos/bundle --channel stable --selfsign --nouniversal --release-tag "$RELEASE_TAG" "$@"
+
+# The bundler self-signs with the debug entitlements. Sign again with the
+# release-like set.
+HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+APP_PATH="target/$HOST_TARGET/release-lto/bundle/osx/Warp.app"
+codesign --force --deep --options runtime --sign "$SIGNING_IDENTITY" \
+  --entitlements script/personal/Entitlements.plist "$APP_PATH"
+codesign --verify --deep --strict "$APP_PATH"
+echo "Built and signed $APP_PATH"
