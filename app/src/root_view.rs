@@ -2745,6 +2745,11 @@ impl RootView {
                         onboarding_view,
                         target,
                     };
+                    // Varp has no account of its own: never stop at the sign-in slide.
+                    // This is the slide's own "Skip", taken at once.
+                    AuthManager::handle(ctx).update(ctx, |_, ctx| {
+                        ctx.emit(AuthManagerEvent::SkippedLogin);
+                    });
                     ctx.emit(RootViewEvent::AuthOnboardingStateChanged);
                     self.focus(ctx);
                     ctx.notify();
