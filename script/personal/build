@@ -67,6 +67,20 @@ xcrun actool \
   script/personal/icon/AppIcon.icon > /dev/null
 [[ -f "$APP_PATH/Contents/Resources/Assets.car" ]] || { echo "The Varp icon did not compile." >&2; exit 1; }
 
+# The texts macOS shows when a program in a tab asks for the camera, the
+# calendar and so on name the app. They are written by script/update_plist.
+python3 - "$APP_PATH/Contents/Info.plist" <<'PY'
+import plistlib, sys
+path = sys.argv[1]
+with open(path, "rb") as handle:
+    info = plistlib.load(handle)
+for key, value in info.items():
+    if key.endswith("UsageDescription") and isinstance(value, str):
+        info[key] = value.replace("in Warp ", "in Varp ")
+with open(path, "wb") as handle:
+    plistlib.dump(info, handle)
+PY
+
 # The bundler self-signs with the debug entitlements. Sign again with the
 # release-like set.
 codesign --force --deep --options runtime --sign "$SIGNING_IDENTITY" \
