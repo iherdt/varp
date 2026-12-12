@@ -6,9 +6,10 @@ The branch `personal` carries a small set of changes on top of upstream
 rebase can tell what is intentional, and so a change can be dropped once
 upstream has it.
 
-Build with `./script/personal/build`. The result is a self-signed `Warp.app`
-with the stable channel's identity (bundle ID `dev.warp.Warp-Stable`,
-`~/.warp`, `warp://`), so it can replace a stock install in place.
+Build with `./script/personal/build`. The result is a self-signed `Varp.app`
+(bundle ID `app.getvarp.mac`) built from the stable channel. It still uses
+`~/.warp`, `warp://` and the stable channel's local control port, so it and a
+stock Warp cannot run at the same time.
 
 | # | Change | Files | Upstream |
 |---|---|---|---|
@@ -18,6 +19,7 @@ with the stable channel's identity (bundle ID `dev.warp.Warp-Stable`,
 | 4 | Build script and this file. | `script/personal/`, `PATCHES.md` | Fork only. |
 | 5 | Warp Control (`warpctrl`, Settings > Scripting) switched on in the build. Upstream enables it for internal builds only. It stays off until enabled in Settings. | `script/macos/bundle` | Fork only. |
 | 6 | Remote bridge for a phone app: an owner-only Unix socket (reached over SSH) that lists tabs and groups, mirrors a pane's screen, types into it, runs commands, changes tab groups and passes Warp Control actions through. A viewer may ask a pane to use its own, smaller size while it looks (`pane.resize`, undone by `pane.restore` or when the viewer disconnects). Debug builds default Warp Control to on. | `app/src/local_control/remote/`, `app/src/workspace/view/remote_ops.rs`, `app/src/terminal/view/remote_size.rs` and one block in `SizeUpdateBuilder::build` (`terminal/view.rs`), small hooks in `local_control/{mod,bridge}.rs`, `lib.rs`, `terminal/model/terminal_model.rs`, `workspace/view.rs`, `settings/local_control.rs` | Fork only. Upstream keeps remote control out of scope (`specs/warp-control-cli/SECURITY.md`). |
+| 7 | The app is called Varp: `Varp.app`, bundle ID `app.getvarp.mac`, its own icon, and "Varp" in the Quit, Hide and About menu items, the quit question and the window title. On the first launch the app copies what it kept under the old identity `dev.warp.Warp-Stable` (the data folder in `~/Library/Application Support`, and the preferences); the old data stays in place and keychain entries are not touched. `~/.warp`, the `warp://` scheme, the binary name `stable` and every other mention of Warp in the interface are unchanged. | `app/src/bin/stable.rs`, `app/Cargo.toml`, `script/macos/bundle`, `script/personal/build`, `script/personal/icon/`, `crates/warpui/src/platform/mac/menus.rs`, `app/src/workspace/mod.rs`, `app/src/resource_center/utils.rs`, `app/src/quit_warning/mod.rs`, `app/src/root_view.rs` | Fork only. |
 
 ## Rebasing
 

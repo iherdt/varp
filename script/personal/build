@@ -1,8 +1,8 @@
 #!/bin/bash
 #
-# Builds this fork's personal app: the stable channel, self-signed, for the
+# Builds Varp, this fork's app: the stable channel, self-signed, for the
 # host architecture only (see PATCHES.md). The result is
-# target/<host-triple>/release-lto/bundle/osx/Warp.app.
+# target/<host-triple>/release-lto/bundle/osx/Varp.app.
 #
 # The version is derived from the upstream commit this branch is based on, so
 # the app reports the date of the Warp code it was built from.
@@ -44,13 +44,25 @@ fi
 # not distributed.
 export NO_LICENSES=1
 
-echo "Building personal Warp from upstream ${BASE_COMMIT:0:10} as $RELEASE_TAG"
+echo "Building Varp from upstream ${BASE_COMMIT:0:10} as $RELEASE_TAG"
 ./script/macos/bundle --channel stable --selfsign --nouniversal --release-tag "$RELEASE_TAG" "$@"
+
+HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+APP_PATH="target/$HOST_TARGET/release-lto/bundle/osx/Varp.app"
+
+# The bundler compiled the stable channel's icon. Put Varp's in its place
+# (the same actool call as script/compile_icon, with this fork's artwork).
+xcrun actool \
+  --compile "$APP_PATH/Contents/Resources" \
+  --platform macosx \
+  --minimum-deployment-target 10.14 \
+  --app-icon AppIcon \
+  --output-partial-info-plist "$(dirname "$APP_PATH")/partial-icon-info.plist" \
+  script/personal/icon/AppIcon.icon > /dev/null
+[[ -f "$APP_PATH/Contents/Resources/Assets.car" ]] || { echo "The Varp icon did not compile." >&2; exit 1; }
 
 # The bundler self-signs with the debug entitlements. Sign again with the
 # release-like set.
-HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
-APP_PATH="target/$HOST_TARGET/release-lto/bundle/osx/Warp.app"
 codesign --force --deep --options runtime --sign "$SIGNING_IDENTITY" \
   --entitlements script/personal/Entitlements.plist "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
