@@ -8,6 +8,7 @@ use warpui::{AppContext, ModelContext};
 
 use super::super::LocalControlBridge;
 use crate::tab::TabData;
+use crate::terminal::model::TerminalModel;
 use crate::workspace::Workspace;
 
 pub(super) fn app_state(ctx: &mut ModelContext<LocalControlBridge>) -> Value {
@@ -63,6 +64,57 @@ fn workspace_state(workspace: &Workspace, ctx: &AppContext) -> Value {
     json!({ "tabs": tabs, "groups": groups })
 }
 
+/// The command a pane ran last.
+pub(super) struct LastCommand {
+    /// As the pane shows it, with secrets hidden when the app hides them.
+    pub(super) shown: String,
+    /// As it was typed.
+    pub(super) typed: String,
+    /// The last line it printed. A tmux client that was detached says so there.
+    pub(super) last_line: String,
+}
+
+/// Longest command that is offered again.
+const MAX_LAST_COMMAND: usize = 4096;
+/// How many rows from the end of the output are searched for its last line.
+const LAST_LINE_ROWS: usize = 6;
+const MAX_LAST_LINE: usize = 200;
+
+/// The last command that ran to its end in the pane, if the pane still shows it.
+pub(super) fn last_command(model: &TerminalModel) -> Option<LastCommand> {
+    let block_list = model.block_list();
+    let transcript_scope = block_list.transcript_scope();
+    let block = block_list.blocks().iter().rev().find(|block| {
+        block.finished() && !block.is_command_empty() && block.is_visible(transcript_scope)
+    })?;
+    let typed = block.command_with_secrets_unobfuscated(false);
+    let typed = typed.trim();
+    if typed.is_empty() || typed.len() > MAX_LAST_COMMAND {
+        return None;
+    }
+    let output = block
+        .output_grid()
+        .contents_to_string(false, Some(LAST_LINE_ROWS));
+    Some(LastCommand {
+        shown: block.command_to_string().trim().to_owned(),
+        typed: typed.to_owned(),
+        last_line: last_line(&output),
+    })
+}
+
+/// The last line of `output` that has text, cut to a length that fits a state answer.
+fn last_line(output: &str) -> String {
+    output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(MAX_LAST_LINE)
+        .collect()
+}
+
 fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> Value {
     let pane_group = tab.pane_group.as_ref(ctx);
     let focused_pane_id = pane_group.focused_pane_id(ctx);
@@ -85,6 +137,15 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                 pane["cwd"] = json!(terminal_view.pwd());
                 // True while a viewer's `pane.resize` is in force.
                 pane["resized"] = json!(terminal_view.has_remote_size_override());
+                // At the prompt: what ran last, so a viewer can offer to run it again
+                // (`pane.rerun`), and how it ended.
+                if !terminal_view.is_long_running() {
+                    let model = terminal_view.model.lock();
+                    if let Some(last) = last_command(&model) {
+                        pane["last_command"] = json!(last.shown);
+                        pane["last_line"] = json!(last.last_line);
+                    }
+                }
             }
             pane
         })
