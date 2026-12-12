@@ -43,6 +43,7 @@ mod passive_suggestions;
 mod pending_user_query;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod plugin_instructions_block;
+mod remote_size;
 pub mod rich_content;
 mod shared_session;
 mod shell_terminated_banner;
@@ -1303,6 +1304,23 @@ impl SizeUpdateBuilder {
                     new_size
                 }
             }
+        };
+
+        // A remote viewer (the phone app) asked for a smaller size: it wins over the
+        // pane's own size until it is released, but never grows past what fits here.
+        let new_size = match view.remote_size_override {
+            Some((rows, cols))
+                if !matches!(
+                    self.update_reason,
+                    SizeUpdateReason::SharerSizeChanged { .. }
+                ) =>
+            {
+                new_size.with_rows_and_columns(
+                    rows.clamp(1, natural_rows.max(1)),
+                    cols.clamp(2, natural_cols.max(2)),
+                )
+            }
+            _ => new_size,
         };
 
         // Adjust the gap size to maintain the model invariant that the height of the
@@ -2999,6 +3017,11 @@ pub struct TerminalView {
     /// overriding the viewer-reported size back to the sharer's natural pane size.
     active_viewer_driven_size: Option<(usize, usize)>,
 
+    /// A size (rows, cols) asked for by a remote viewer of this pane through the
+    /// remote bridge (the phone app), so that the program draws for the phone's
+    /// screen. Never larger than the pane's own size. See `view/remote_size.rs`.
+    remote_size_override: Option<(usize, usize)>,
+
     /// State handle for the shimmering text animation in the remote server loading footer.
     /// Persisted across renders so the animation doesn't restart.
     remote_server_shimmer_handle: ShimmeringTextStateHandle,
@@ -4551,6 +4574,7 @@ impl TerminalView {
             pty_recorder: ctx
                 .add_model(|ctx| PtyRecorder::new(inactive_pty_reads_rx, window_id, ctx)),
             active_viewer_driven_size: None,
+            remote_size_override: None,
         };
         // Wire the ambient view model through the same helper the lazy `SessionJoined` viewer
         // path uses, so the field, event subscription, and input attach stay in one place and
