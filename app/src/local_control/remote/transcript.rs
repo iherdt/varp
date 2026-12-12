@@ -32,13 +32,6 @@ const HISTORY_ITEMS: usize = 160;
 /// Characters of one message at most.
 const TEXT_LIMIT: usize = 40_000;
 
-pub(super) fn valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 pub(super) fn valid_id(id: &str) -> bool {
     (8..=40).contains(&id.len())
         && id
@@ -46,68 +39,49 @@ pub(super) fn valid_id(id: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
 }
 
-/// The session file for a session id (or the start of one) or, failing that,
-/// for a name saved in `~/.claude/session-names.txt` (lines `NAME=id`, written
-/// by tools that give sessions names). The newest file wins.
-pub(super) fn session_file(home: &Path, name: Option<&str>, id: Option<&str>) -> Option<PathBuf> {
-    let projects = home.join(".claude").join("projects");
-    let mut wanted: Vec<String> = Vec::new();
-    if let Some(id) = id.filter(|id| valid_id(id)) {
-        wanted.push(id.to_owned());
+/// The file of a session, by its id or the start of it. Claude Code keeps one
+/// folder per project; the newest file with that id wins.
+pub(super) fn session_file(home: &Path, id: &str) -> Option<PathBuf> {
+    if !valid_id(id) {
+        return None;
     }
-    if let Some(name) = name.filter(|name| valid_name(name)) {
-        if let Ok(names) = std::fs::read_to_string(home.join(".claude").join("session-names.txt")) {
-            for line in names.lines() {
-                if let Some((key, value)) = line.trim().split_once('=') {
-                    if key == name && valid_id(value) {
-                        wanted.push(value.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    let dirs: Vec<PathBuf> = std::fs::read_dir(&projects)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_dir())
-        .collect();
-    for prefix in wanted {
-        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-        let mut consider = |path: PathBuf| {
-            let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) else {
-                return;
-            };
-            if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
-                newest = Some((modified, path));
-            }
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut consider = |path: PathBuf| {
+        let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) else {
+            return;
         };
-        for dir in &dirs {
-            // A whole id names the file; the start of one needs a look through the folder.
-            if prefix.len() >= 36 {
-                let path = dir.join(format!("{prefix}.jsonl"));
-                if path.is_file() {
-                    consider(path);
-                }
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let Some(file_name) = file_name.to_str() else {
-                    continue;
-                };
-                if file_name.starts_with(&prefix) && file_name.ends_with(".jsonl") {
-                    consider(entry.path());
-                }
-            }
+        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+            newest = Some((modified, path));
         }
-        if let Some((_, path)) = newest {
-            return Some(path);
+    };
+    let projects = std::fs::read_dir(home.join(".claude").join("projects")).ok()?;
+    for dir in projects
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+    {
+        // A whole id names the file; the start of one needs a look through the folder.
+        if id.len() >= 36 {
+            let path = dir.join(format!("{id}.jsonl"));
+            if path.is_file() {
+                consider(path);
+            }
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if file_name
+                .to_str()
+                .is_some_and(|name| name.starts_with(id) && name.ends_with(".jsonl"))
+            {
+                consider(entry.path());
+            }
         }
     }
-    None
+    newest.map(|(_, path)| path)
 }
 
 /// The history of a session file: its last items, the model and effort of the
@@ -553,27 +527,17 @@ mod tests {
     }
 
     #[test]
-    fn a_session_is_found_by_id_or_by_saved_name() {
+    fn a_session_file_is_found_by_its_id() {
         let home = std::env::temp_dir().join(format!("varp-home-test-{}", std::process::id()));
         let project = home.join(".claude/projects/-some-project");
         std::fs::create_dir_all(&project).unwrap();
         let id = "0a1b2c3d-1111-2222-3333-444455556666";
         std::fs::write(project.join(format!("{id}.jsonl")), "").unwrap();
-        std::fs::write(
-            home.join(".claude/session-names.txt"),
-            format!("OTHER=ffffffff-0000-0000-0000-000000000000\nWORK={id}\n"),
-        )
-        .unwrap();
         let expected = Some(project.join(format!("{id}.jsonl")));
-        assert_eq!(session_file(&home, None, Some("0a1b2c3d-1")), expected);
-        assert_eq!(session_file(&home, Some("WORK"), None), expected);
-        assert_eq!(
-            session_file(&home, Some("WORK"), Some("99999999")),
-            expected,
-            "an id that leads nowhere falls back to the name"
-        );
-        assert_eq!(session_file(&home, Some("NONE"), None), None);
-        assert_eq!(session_file(&home, Some("../x"), None), None);
+        assert_eq!(session_file(&home, id), expected);
+        assert_eq!(session_file(&home, "0a1b2c3d-1"), expected);
+        assert_eq!(session_file(&home, "99999999"), None);
+        assert_eq!(session_file(&home, "../../x"), None);
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
