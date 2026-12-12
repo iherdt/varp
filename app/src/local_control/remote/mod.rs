@@ -25,8 +25,9 @@
 //! `super`. Anything that can connect already runs as the user. The bridge is
 //! only up while Warp Control is compiled in and enabled in Settings > Scripting.
 //!
-//! Two things reach beyond the terminal. `chat.open` reads a Claude Code
-//! session's own file and sends it as a conversation, so a client can show an
+//! Two things reach beyond the terminal. `chat.open` finds the Claude Code
+//! session that runs in a pane (`sessions`), reads that session's own file
+//! and sends it as a conversation, so a client can show an
 //! agent's tab as messages instead of a grid of characters (`chat`,
 //! `transcript`). `file.put` stores a file the client hands over, for example
 //! a photo for a message (`files`).
@@ -39,6 +40,7 @@ mod chat;
 mod files;
 mod mirror;
 mod ops;
+mod sessions;
 mod state;
 mod transcript;
 
@@ -385,16 +387,18 @@ async fn handle_request(
                 .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
         }
         "chat.open" => {
-            let key = chat::key(&request.args)?;
+            let target = chat::Target::from_args(&request.args)?;
+            let key = target.key();
             if let Some(task) = tasks.subscriptions.remove(&key) {
                 task.abort();
             }
-            let (answer, task) = chat::open(&request.args, key.clone(), out_tx.clone()).await?;
+            let (answer, task) =
+                chat::open(target, key.clone(), spawner.clone(), out_tx.clone()).await?;
             tasks.subscriptions.insert(key, task);
             Ok(answer)
         }
         "chat.close" => {
-            let key = chat::key(&request.args)?;
+            let key = chat::Target::from_args(&request.args)?.key();
             let was_open = match tasks.subscriptions.remove(&key) {
                 Some(task) => {
                     task.abort();
