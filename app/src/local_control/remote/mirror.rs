@@ -15,6 +15,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use warp_terminal::model::TermMode;
 use warp_terminal::model::grid::{Dimensions as _, RespectDisplayedOutput};
 use warp_terminal::model::index::Point;
 use warp_terminal::model::secrets::RespectObfuscatedSecrets;
@@ -105,17 +106,55 @@ fn snapshot(model: &TerminalModel) -> Value {
     let size = model.block_list().size();
     let (rows, cols) = (size.rows(), size.columns());
     let alt_screen = model.is_alt_screen_active();
-    let data = if alt_screen {
+    let mut data = if alt_screen {
         alt_screen_bytes(model)
     } else {
         block_list_bytes(model)
     };
+    data.extend_from_slice(mode_bytes(model).as_bytes());
+    let mouse = [
+        TermMode::MOUSE_REPORT_CLICK,
+        TermMode::MOUSE_DRAG,
+        TermMode::MOUSE_MOTION,
+    ]
+    .into_iter()
+    .any(|mode| model.is_term_mode_set(mode));
     json!({
         "rows": rows,
         "cols": cols,
         "alt_screen": alt_screen,
+        "modes": {
+            "mouse": mouse,
+            "bracketed_paste": model.is_term_mode_set(TermMode::BRACKETED_PASTE),
+            "app_cursor": model.is_term_mode_set(TermMode::APP_CURSOR),
+        },
         "data": base64::engine::general_purpose::STANDARD.encode(data),
     })
+}
+
+/// The input modes the program in the pane has switched on, as the sequences
+/// that switch them on. A viewer's terminal that replays the snapshot then
+/// encodes arrow keys, pastes and the mouse wheel the way the program expects.
+/// They change nothing on screen, so they go after the picture.
+fn mode_bytes(model: &TerminalModel) -> String {
+    const MODES: &[(TermMode, u16)] = &[
+        (TermMode::APP_CURSOR, 1),
+        (TermMode::MOUSE_REPORT_CLICK, 1000),
+        (TermMode::MOUSE_DRAG, 1002),
+        (TermMode::MOUSE_MOTION, 1003),
+        (TermMode::SGR_MOUSE, 1006),
+        (TermMode::BRACKETED_PASTE, 2004),
+    ];
+    let mut out = String::new();
+    for (mode, number) in MODES {
+        let state = if model.is_term_mode_set(*mode) {
+            'h'
+        } else {
+            'l'
+        };
+        let _ = write!(out, "\x1b[?{number}{state}");
+    }
+    out
 }
 
 /// A full-screen program (tmux, vim, mosh): every visible row, placed by
