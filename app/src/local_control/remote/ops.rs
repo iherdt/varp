@@ -19,7 +19,8 @@ use crate::workspace::view::remote_ops::RemoteGroupOp;
 type Ctx<'a> = ModelContext<'a, LocalControlBridge>;
 
 /// The operations `handle` answers. `pane.subscribe`, `pane.unsubscribe`,
-/// `watch` and `unwatch` are handled by the connection, which owns their tasks.
+/// `watch` and `unwatch` are handled by the connection, which owns their tasks,
+/// and so are `pane.resize` and `pane.restore`, which it undoes when it ends.
 const OPERATIONS: &[&str] = &[
     "hello",
     "state",
@@ -28,6 +29,8 @@ const OPERATIONS: &[&str] = &[
     "pane.run",
     "pane.subscribe",
     "pane.unsubscribe",
+    "pane.resize",
+    "pane.restore",
     "group.collapse",
     "group.expand",
     "group.rename",
@@ -260,6 +263,33 @@ fn pane_write(args: &Value, ctx: &mut Ctx) -> OpResult {
         }
     });
     outcome.map(|()| json!({ "written": count }))
+}
+
+/// Largest size a viewer may ask for; the pane's own size is the real limit.
+const MAX_REMOTE_COLS: u64 = 500;
+const MAX_REMOTE_ROWS: u64 = 300;
+
+/// The (rows, cols) a `pane.resize` request asks for.
+pub(super) fn requested_size(args: &Value) -> Result<(usize, usize), OpError> {
+    let number = |key: &str, max: u64| match args.get(key).and_then(Value::as_u64) {
+        Some(value) if (2..=max).contains(&value) => Ok(value as usize),
+        _ => Err(OpError::bad_request(format!(
+            "{key} must be a number from 2 to {max}"
+        ))),
+    };
+    Ok((
+        number("rows", MAX_REMOTE_ROWS)?,
+        number("cols", MAX_REMOTE_COLS)?,
+    ))
+}
+
+/// Asks a pane to use a viewer's size, or with `None` to go back to its own.
+pub(super) fn pane_resize(pane: &PaneRef, size: Option<(usize, usize)>, ctx: &mut Ctx) -> OpResult {
+    let terminal_view = pane.terminal_view(ctx)?;
+    let (rows, cols) = terminal_view.update(ctx, |terminal_view, ctx| {
+        terminal_view.set_remote_size_override(size, ctx)
+    });
+    Ok(json!({ "rows": rows, "cols": cols, "resized": size.is_some() }))
 }
 
 fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
