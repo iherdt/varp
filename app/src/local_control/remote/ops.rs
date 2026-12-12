@@ -19,8 +19,10 @@ use crate::workspace::view::remote_ops::RemoteGroupOp;
 type Ctx<'a> = ModelContext<'a, LocalControlBridge>;
 
 /// The operations `handle` answers. `pane.subscribe`, `pane.unsubscribe`,
-/// `watch` and `unwatch` are handled by the connection, which owns their tasks,
-/// and so are `pane.resize` and `pane.restore`, which it undoes when it ends.
+/// `chat.open`, `chat.close`, `watch` and `unwatch` are handled by the
+/// connection, which owns their tasks, and so are `pane.resize` and
+/// `pane.restore`, which it undoes when it ends, and `file.put`, whose
+/// unfinished files it removes.
 const OPERATIONS: &[&str] = &[
     "hello",
     "state",
@@ -31,6 +33,9 @@ const OPERATIONS: &[&str] = &[
     "pane.unsubscribe",
     "pane.resize",
     "pane.restore",
+    "chat.open",
+    "chat.close",
+    "file.put",
     "group.collapse",
     "group.expand",
     "group.rename",

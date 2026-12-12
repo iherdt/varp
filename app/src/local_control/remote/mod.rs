@@ -17,6 +17,7 @@
 //! response  {"id": 7, "ok": true, "data": {...}}
 //! error     {"id": 7, "ok": false, "error": {"code": "...", "message": "..."}}
 //! event     {"event": "output", "sub": "...", "data": "<base64>"}
+//! event     {"event": "chat", "sub": "chat:...", "items": [...]}
 //! ```
 //!
 //! Security boundary: the socket is mode 0600 and every connection is checked
@@ -24,13 +25,22 @@
 //! `super`. Anything that can connect already runs as the user. The bridge is
 //! only up while Warp Control is compiled in and enabled in Settings > Scripting.
 //!
+//! Two things reach beyond the terminal. `chat.open` reads a Claude Code
+//! session's own file and sends it as a conversation, so a client can show an
+//! agent's tab as messages instead of a grid of characters (`chat`,
+//! `transcript`). `file.put` stores a file the client hands over, for example
+//! a photo for a message (`files`).
+//!
 //! Unlike the upstream catalog, this surface can type into a running program
 //! and run a command. That is the point of it, and it is why it stays behind
 //! the same protected setting and never listens on the network.
 
+mod chat;
+mod files;
 mod mirror;
 mod ops;
 mod state;
+mod transcript;
 
 use std::collections::HashMap;
 use std::fs::Permissions;
@@ -233,6 +243,8 @@ struct ConnectionTasks {
     /// Panes this client asked to use its own size. They get their size back
     /// when the client says so or goes away.
     resized: HashMap<String, ops::PaneRef>,
+    /// Files this client has begun to send.
+    uploads: HashMap<String, files::Upload>,
 }
 
 impl Drop for ConnectionTasks {
@@ -243,6 +255,7 @@ impl Drop for ConnectionTasks {
         if let Some(task) = self.watch.take() {
             task.abort();
         }
+        files::discard(&mut self.uploads);
     }
 }
 
@@ -371,6 +384,27 @@ async fn handle_request(
                 .await
                 .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
         }
+        "chat.open" => {
+            let key = chat::key(&request.args)?;
+            if let Some(task) = tasks.subscriptions.remove(&key) {
+                task.abort();
+            }
+            let (answer, task) = chat::open(&request.args, key.clone(), out_tx.clone()).await?;
+            tasks.subscriptions.insert(key, task);
+            Ok(answer)
+        }
+        "chat.close" => {
+            let key = chat::key(&request.args)?;
+            let was_open = match tasks.subscriptions.remove(&key) {
+                Some(task) => {
+                    task.abort();
+                    true
+                }
+                None => false,
+            };
+            chat::closed(was_open)
+        }
+        "file.put" => files::put(&request.args, &mut tasks.uploads),
         "watch" => {
             if let Some(task) = tasks.watch.take() {
                 task.abort();
