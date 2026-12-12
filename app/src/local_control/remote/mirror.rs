@@ -145,14 +145,17 @@ fn mode_bytes(model: &TerminalModel) -> String {
         (TermMode::SGR_MOUSE, 1006),
         (TermMode::BRACKETED_PASTE, 2004),
     ];
+    // Every reset comes before the first set: terminals keep the three mouse
+    // tracking modes as one setting, so resetting 1003 after setting 1002
+    // would switch the mouse off again.
     let mut out = String::new();
-    for (mode, number) in MODES {
-        let state = if model.is_term_mode_set(*mode) {
-            'h'
-        } else {
-            'l'
-        };
-        let _ = write!(out, "\x1b[?{number}{state}");
+    for wanted in [false, true] {
+        for (mode, number) in MODES {
+            if model.is_term_mode_set(*mode) == wanted {
+                let state = if wanted { 'h' } else { 'l' };
+                let _ = write!(out, "\x1b[?{number}{state}");
+            }
+        }
     }
     out
 }
