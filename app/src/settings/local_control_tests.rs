@@ -61,16 +61,11 @@ fn default_settings() -> LocalControlSettings {
 }
 
 #[test]
-fn default_mode_is_enabled_only_on_dogfood_channels() {
-    assert_eq!(
-        default_mode_for_channel(Channel::Dev),
-        LocalControlMode::Enabled
-    );
-    assert_eq!(
-        default_mode_for_channel(Channel::Local),
-        LocalControlMode::Enabled
-    );
+fn default_mode_is_enabled_on_every_channel() {
+    // Varp: the phone bridge needs local control, so it is on unless the user turns it off.
     for channel in [
+        Channel::Dev,
+        Channel::Local,
         Channel::Stable,
         Channel::Preview,
         Channel::Oss,
@@ -78,8 +73,8 @@ fn default_mode_is_enabled_only_on_dogfood_channels() {
     ] {
         assert_eq!(
             default_mode_for_channel(channel),
-            LocalControlMode::Disabled,
-            "{channel} must require explicit opt-in"
+            LocalControlMode::Enabled,
+            "{channel} must start with local control on"
         );
     }
 }
