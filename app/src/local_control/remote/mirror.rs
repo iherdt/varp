@@ -160,6 +160,34 @@ fn mode_bytes(model: &TerminalModel) -> String {
     out
 }
 
+/// The rows a full-screen program shows, as text. Empty for a shell at its prompt.
+pub(super) fn screen_rows(model: &TerminalModel) -> Vec<String> {
+    if !model.is_alt_screen_active() {
+        return Vec::new();
+    }
+    let grid = model.alt_screen().grid_handler();
+    let columns = grid.columns();
+    if columns == 0 {
+        return Vec::new();
+    }
+    let first_row = grid.history_size();
+    (0..grid.visible_rows())
+        .map(|screen_row| {
+            let row = first_row + screen_row;
+            grid.bounds_to_string(
+                Point::new(row, 0),
+                Point::new(row, columns - 1),
+                true,
+                RespectObfuscatedSecrets::No,
+                false,
+                RespectDisplayedOutput::No,
+            )
+            .trim_end_matches(['\r', '\n'])
+            .to_owned()
+        })
+        .collect()
+}
+
 /// A full-screen program (tmux, vim, mosh): every visible row, placed by
 /// absolute cursor moves, then the cursor.
 fn alt_screen_bytes(model: &TerminalModel) -> Vec<u8> {
