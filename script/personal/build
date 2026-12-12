@@ -44,6 +44,12 @@ fi
 # not distributed.
 export NO_LICENSES=1
 
+# The tree keeps Warp's wording so that it rebases cleanly. For the build, put
+# Varp's name into the interface text and its artwork in place of Warp's, and
+# put everything back afterwards, whether the build works or not.
+./script/personal/brand apply
+trap './script/personal/brand restore' EXIT
+
 echo "Building Varp from upstream ${BASE_COMMIT:0:10} as $RELEASE_TAG"
 ./script/macos/bundle --channel stable --selfsign --nouniversal --release-tag "$RELEASE_TAG" "$@"
 
