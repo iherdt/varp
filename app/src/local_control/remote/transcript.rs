@@ -15,8 +15,17 @@
 //! {"t":"done","id":..,"error":bool}           that step has ended
 //! {"t":"note","id":..,"text":..}              a line about the session
 //! {"t":"meta","model":..,"effort":..,"tokens":n}
+//! {"t":"rewind","id":..,"after":..}           the conversation went back
 //! ```
+//!
+//! A session file only grows. When the person restores the conversation to an
+//! earlier point (or stops a message and sends it again), the next message is
+//! written with that earlier record as its parent, and what came after the
+//! parent is no longer part of the conversation. `rewind` says so: every item
+//! after the one with the id `after` is gone (all of them when `after` is
+//! null or not among the items a client has).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -116,7 +125,13 @@ pub(super) fn history(path: &Path) -> std::io::Result<History> {
             rest = line;
             break;
         }
-        items.extend(reader.items(&line));
+        for item in reader.items(&line) {
+            if item["t"] == "rewind" {
+                rewind(&mut items, &item);
+            } else {
+                items.push(item);
+            }
+        }
     }
     drop(buffered);
     let meta = items.iter().rev().find(|item| item["t"] == "meta").cloned();
@@ -141,11 +156,34 @@ pub(super) fn history(path: &Path) -> std::io::Result<History> {
     })
 }
 
+/// Takes out of `items` what a `rewind` item says is gone. The model and
+/// effort of the last answer stay known.
+fn rewind(items: &mut Vec<Value>, rewind: &Value) {
+    let keep = rewind["after"]
+        .as_str()
+        .and_then(|id| {
+            items
+                .iter()
+                .rposition(|item| item["t"] != "done" && item["t"] != "meta" && item["id"] == id)
+        })
+        .map_or(0, |place| place + 1);
+    let gone = items.split_off(keep);
+    items.extend(gone.into_iter().filter(|item| item["t"] == "meta"));
+}
+
 /// Turns lines of a session file into items. It remembers the last `meta` it
-/// gave, so that one is only given again when it changes.
+/// gave, so that one is only given again when it changes, and how the records
+/// follow each other, so that it notices when the conversation went back.
 #[derive(Default)]
 pub(super) struct Reader {
     meta: Option<Value>,
+    /// The place in the file of every record read, by its uuid.
+    records: HashMap<String, usize>,
+    /// The record read last.
+    last: Option<String>,
+    /// The items given that a client keeps in order: the place of their record,
+    /// and their id.
+    given: Vec<(usize, String)>,
 }
 
 impl Reader {
@@ -153,6 +191,54 @@ impl Reader {
         let Ok(entry) = serde_json::from_slice::<Value>(line) else {
             return Vec::new();
         };
+        let mut found = Vec::new();
+        found.extend(self.link(&entry));
+        let place = self.records.len().saturating_sub(1);
+        let items = self.read(&entry);
+        for item in &items {
+            if matches!(item["t"].as_str(), Some("user" | "text" | "tool" | "note")) {
+                if let Some(id) = item["id"].as_str() {
+                    self.given.push((place, id.to_owned()));
+                }
+            }
+        }
+        found.extend(items);
+        found
+    }
+
+    /// Notes where a record hangs in the conversation. A message of the person
+    /// that follows an earlier record than the last one means the conversation
+    /// went back to there: the answer is the `rewind` item for it, if items
+    /// were given for what is gone. (Results of steps that ran side by side
+    /// hang off earlier records too, and take nothing back.)
+    fn link(&mut self, entry: &Value) -> Option<Value> {
+        if entry["isSidechain"].as_bool() == Some(true) {
+            return None;
+        }
+        let uuid = entry["uuid"].as_str()?;
+        let mut rewind = None;
+        if let Some(parent) = entry["parentUuid"].as_str() {
+            if self.last.as_deref() != Some(parent) && starts_a_turn(entry) {
+                if let Some(&place) = self.records.get(parent) {
+                    let keep = self.given.partition_point(|(at, _)| *at <= place);
+                    if keep < self.given.len() {
+                        self.given.truncate(keep);
+                        rewind = Some(json!({
+                            "t": "rewind",
+                            "id": uuid,
+                            "after": self.given.last().map(|(_, id)| id.clone()),
+                        }));
+                    }
+                }
+            }
+        }
+        let place = self.records.len();
+        self.records.insert(uuid.to_owned(), place);
+        self.last = Some(uuid.to_owned());
+        rewind
+    }
+
+    fn read(&mut self, entry: &Value) -> Vec<Value> {
         let kind = entry["type"].as_str().unwrap_or_default();
         if !matches!(kind, "user" | "assistant") || entry["isSidechain"].as_bool() == Some(true) {
             return Vec::new();
@@ -242,6 +328,28 @@ impl Reader {
         }
         found
     }
+}
+
+/// Whether a record is the person's doing: a message, or the start of a slash
+/// command. Results of steps and what Claude Code adds on its own are not.
+fn starts_a_turn(entry: &Value) -> bool {
+    if entry["type"] != "user" {
+        return false;
+    }
+    let content = &entry["message"]["content"];
+    if let Some(blocks) = content.as_array() {
+        if blocks.iter().any(|block| block["type"] == "tool_result") {
+            return false;
+        }
+    }
+    if entry["isMeta"].as_bool() == Some(true) {
+        let text = content
+            .as_str()
+            .or_else(|| content[0]["text"].as_str())
+            .unwrap_or_default();
+        return text.starts_with("<local-command-caveat>");
+    }
+    true
 }
 
 /// What the person typed, without what Claude Code wraps around it.
@@ -505,6 +613,91 @@ mod tests {
         let mut side = user(json!("from a helper agent"));
         side["isSidechain"] = json!(true);
         assert!(items(&mut reader, side).is_empty());
+    }
+
+    #[test]
+    fn a_restored_conversation_takes_back_what_came_after() {
+        let mut reader = Reader::default();
+        let user = |uuid: &str, parent: &str, text: &str| json!({"type": "user", "uuid": uuid, "parentUuid": parent, "message": {"content": text}});
+        let answer = |uuid: &str, parent: &str, content: Value| json!({"type": "assistant", "uuid": uuid, "parentUuid": parent, "message": {"content": content}});
+        let result = |uuid: &str, parent: &str, step: &str| json!({"type": "user", "uuid": uuid, "parentUuid": parent, "message": {"content": [{"type": "tool_result", "tool_use_id": step}]}});
+        let mut all: Vec<Value> = Vec::new();
+        fn take(all: &mut Vec<Value>, reader: &mut Reader, entry: Value) -> Vec<Value> {
+            let found = items(reader, entry);
+            for item in &found {
+                if item["t"] == "rewind" {
+                    rewind(all, item);
+                } else {
+                    all.push(item.clone());
+                }
+            }
+            found
+        }
+        take(&mut all, &mut reader, user("u1", "root", "first"));
+        take(
+            &mut all,
+            &mut reader,
+            answer("a1", "u1", json!([{"type": "text", "text": "one"}])),
+        );
+        // A record without items of its own, as a slash command's output is.
+        take(
+            &mut all,
+            &mut reader,
+            json!({"type": "system", "uuid": "s1", "parentUuid": "a1", "subtype": "turn_duration"}),
+        );
+        take(&mut all, &mut reader, user("u2", "s1", "look at this"));
+        // Two steps side by side: the second result hangs off an earlier record, which is no going back.
+        take(
+            &mut all,
+            &mut reader,
+            answer(
+                "a2",
+                "u2",
+                json!([{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]),
+            ),
+        );
+        take(
+            &mut all,
+            &mut reader,
+            answer(
+                "a3",
+                "a2",
+                json!([{"type": "tool_use", "id": "t2", "name": "Read", "input": {}}]),
+            ),
+        );
+        take(&mut all, &mut reader, result("r1", "a2", "t1"));
+        let side = take(&mut all, &mut reader, result("r2", "a3", "t2"));
+        assert!(side.iter().all(|item| item["t"] != "rewind"));
+        take(
+            &mut all,
+            &mut reader,
+            answer("a4", "r2", json!([{"type": "text", "text": "a picture"}])),
+        );
+        assert_eq!(all.iter().filter(|item| item["t"] != "done").count(), 6);
+
+        // Restored to the end of the first answer, and a new message from there.
+        let back = take(&mut all, &mut reader, user("u3", "s1", "status?"));
+        assert_eq!(back[0], json!({"t": "rewind", "id": "u3", "after": "a1:0"}));
+        let left: Vec<&str> = all.iter().filter_map(|item| item["id"].as_str()).collect();
+        assert_eq!(left, ["u1", "a1:0", "u3"]);
+
+        // The conversation goes on from there without another rewind.
+        let on = take(
+            &mut all,
+            &mut reader,
+            answer("a5", "u3", json!([{"type": "text", "text": "fine"}])),
+        );
+        assert!(on.iter().all(|item| item["t"] != "rewind"));
+
+        // Back to before the very first message: nothing is left to keep.
+        let mut reader = Reader::default();
+        items(
+            &mut reader,
+            json!({"type": "system", "uuid": "s0", "parentUuid": null, "subtype": "x"}),
+        );
+        items(&mut reader, user("u1", "s0", "first"));
+        let back = items(&mut reader, user("u2", "s0", "first, again"));
+        assert_eq!(back[0], json!({"t": "rewind", "id": "u2", "after": null}));
     }
 
     #[test]
