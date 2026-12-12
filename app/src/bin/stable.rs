@@ -100,8 +100,13 @@ fn carry_over_from_former_identity() {
 }
 
 fn main() -> Result<()> {
+    // Only for a plain launch of the app. The binary also runs for the
+    // command-line modes and, during the build, to write the settings schema,
+    // possibly while the app under the old identity is still open and writing.
     #[cfg(target_os = "macos")]
-    carry_over_from_former_identity();
+    if std::env::args_os().count() == 1 {
+        carry_over_from_former_identity();
+    }
 
     // The build does not enable `release_bundle` (that would switch on
     // autoupdate, which would try to install stock releases over this build),
