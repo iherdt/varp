@@ -29,6 +29,7 @@ const OPERATIONS: &[&str] = &[
     "control",
     "pane.write",
     "pane.run",
+    "pane.rerun",
     "pane.subscribe",
     "pane.unsubscribe",
     "pane.resize",
@@ -60,6 +61,7 @@ pub(super) fn handle(
         "control" => control(bridge, args, ctx),
         "pane.write" => pane_write(args, ctx),
         "pane.run" => pane_run(args, ctx),
+        "pane.rerun" => pane_rerun(args, ctx),
         "group.collapse" => group_op(args, ctx, |group_id, _| {
             Ok(RemoteGroupOp::SetCollapsed {
                 group_id,
@@ -312,6 +314,36 @@ fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
         }
         terminal_view.execute_command_or_set_pending(&command, ctx);
         Ok(json!({}))
+    })
+}
+
+/// Runs the pane's last command again: the one `state` reports as `last_command`.
+/// The command itself stays on this side, so one that holds a secret is run as it
+/// was typed while a viewer only ever sees it the way the pane shows it. With
+/// `expect`, nothing runs when the last command is no longer the one the viewer saw.
+fn pane_rerun(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let expect = args.get("expect").and_then(Value::as_str).map(str::to_owned);
+    let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
+    terminal_view.update(ctx, |terminal_view, ctx| {
+        if terminal_view.is_long_running() {
+            return Err(OpError::new(
+                "pane_busy",
+                "a program is running in the pane; use pane.write to type into it",
+            ));
+        }
+        let last = {
+            let model = terminal_view.model.lock();
+            state::last_command(&model)
+        }
+        .ok_or_else(|| OpError::not_found("no command has run in that pane"))?;
+        if expect.as_deref().is_some_and(|expect| expect != last.shown) {
+            return Err(OpError::new(
+                "changed",
+                "another command has run in the pane since",
+            ));
+        }
+        terminal_view.execute_command_or_set_pending(&last.typed, ctx);
+        Ok(json!({ "command": last.shown }))
     })
 }
 
