@@ -83,6 +83,8 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                 pane["rows"] = json!(size.rows());
                 pane["cols"] = json!(size.columns());
                 pane["cwd"] = json!(terminal_view.pwd());
+                // True while a viewer's `pane.resize` is in force.
+                pane["resized"] = json!(terminal_view.has_remote_size_override());
             }
             pane
         })
