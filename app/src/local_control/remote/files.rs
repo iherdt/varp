@@ -1,0 +1,161 @@
+//! Files a remote client hands over, for example a photo for a message to an
+//! agent. They are stored in `~/.varp/uploads`, the only place this writes,
+//! and the answer is the path of the new file. Files there are removed after
+//! 14 days.
+//!
+//! A request is one line of at most 1 MiB, so a file arrives in pieces:
+//! `file.put {"upload": "<any id>", "name": "photo.jpg", "data": "<base64>", "done": false}`
+//! as often as needed, the last one with `"done": true`.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+use super::{OpError, OpResult};
+
+/// One file at most.
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Files a client may have in flight at once.
+const MAX_OPEN_UPLOADS: usize = 4;
+
+const KEEP: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+pub(super) struct Upload {
+    path: PathBuf,
+    file: File,
+    bytes: u64,
+}
+
+/// Files that were begun and not finished when the connection ended.
+pub(super) fn discard(uploads: &mut HashMap<String, Upload>) {
+    for (_, upload) in uploads.drain() {
+        let _ = std::fs::remove_file(upload.path);
+    }
+}
+
+pub(super) fn put(args: &Value, uploads: &mut HashMap<String, Upload>) -> OpResult {
+    let id = args
+        .get("upload")
+        .and_then(Value::as_str)
+        .filter(|id| (1..=64).contains(&id.len()))
+        .ok_or_else(|| {
+            OpError::bad_request("upload is required: any id, the same for every piece of one file")
+        })?;
+    let data = args
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| OpError::bad_request("data is required (base64)"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|err| OpError::bad_request(format!("data is not base64: {err}")))?;
+    let done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
+
+    if !uploads.contains_key(id) {
+        if uploads.len() >= MAX_OPEN_UPLOADS {
+            return Err(OpError::new("busy", "too many files at once"));
+        }
+        let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
+        uploads.insert(id.to_owned(), begin(name)?);
+    }
+    let upload = uploads.get_mut(id).expect("inserted above");
+    let result = if upload.bytes + bytes.len() as u64 > MAX_FILE_BYTES {
+        Err(OpError::new(
+            "too_large",
+            "the file is too large (64 MB at most)",
+        ))
+    } else {
+        upload
+            .file
+            .write_all(&bytes)
+            .map_err(|err| OpError::new("unavailable", format!("could not store the file: {err}")))
+    };
+    if let Err(error) = result {
+        if let Some(upload) = uploads.remove(id) {
+            let _ = std::fs::remove_file(upload.path);
+        }
+        return Err(error);
+    }
+    upload.bytes += bytes.len() as u64;
+    if !done {
+        return Ok(json!({ "bytes": upload.bytes }));
+    }
+    let upload = uploads.remove(id).expect("present above");
+    Ok(json!({ "bytes": upload.bytes, "path": upload.path.to_string_lossy() }))
+}
+
+fn begin(name: &str) -> Result<Upload, OpError> {
+    let unavailable =
+        |what: &str, err: std::io::Error| OpError::new("unavailable", format!("{what}: {err}"));
+    let dir = dirs::home_dir()
+        .ok_or_else(|| OpError::new("unavailable", "no home folder"))?
+        .join(".varp")
+        .join("uploads");
+    std::fs::create_dir_all(&dir).map_err(|err| unavailable("no place to store the file", err))?;
+    std::fs::set_permissions(&dir, Permissions::from_mode(0o700))
+        .map_err(|err| unavailable("could not protect the folder", err))?;
+    remove_old(&dir);
+
+    let mut name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(80)
+        .collect();
+    if name.is_empty() || name.starts_with('.') {
+        name.insert_str(0, "file");
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    for attempt in 0..50 {
+        let file_name = match attempt {
+            0 => format!("{stamp}-{name}"),
+            n => format!("{stamp}-{n}-{name}"),
+        };
+        let path = dir.join(file_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                return Ok(Upload {
+                    path,
+                    file,
+                    bytes: 0,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(unavailable("could not store the file", err)),
+        }
+    }
+    Err(OpError::new(
+        "unavailable",
+        "could not find a free file name",
+    ))
+}
+
+fn remove_old(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > KEEP);
+        if meta.is_file() && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
