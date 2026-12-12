@@ -103,12 +103,14 @@ pub(super) fn last_command(model: &TerminalModel) -> Option<LastCommand> {
 }
 
 /// The last line of `output` that has text, cut to a length that fits a state answer.
+/// zsh marks output that ended without a newline with a `%` (`#` for root) on a line of
+/// its own; tmux's last words end that way, so the mark is not what is asked for.
 fn last_line(output: &str) -> String {
     output
         .lines()
         .rev()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| !line.is_empty() && !matches!(*line, "%" | "#"))
         .unwrap_or_default()
         .chars()
         .take(MAX_LAST_LINE)
