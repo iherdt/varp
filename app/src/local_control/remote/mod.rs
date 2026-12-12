@@ -230,6 +230,9 @@ async fn accept_loop(listener: tokio::net::UnixListener, spawner: BridgeSpawner)
 struct ConnectionTasks {
     subscriptions: HashMap<String, tokio::task::JoinHandle<()>>,
     watch: Option<tokio::task::JoinHandle<()>>,
+    /// Panes this client asked to use its own size. They get their size back
+    /// when the client says so or goes away.
+    resized: HashMap<String, ops::PaneRef>,
 }
 
 impl Drop for ConnectionTasks {
@@ -308,6 +311,12 @@ async fn serve_connection(
         }
     }
 
+    // A viewer that left without saying so must not leave panes at its size.
+    for (_, pane) in tasks.resized.drain() {
+        let _ = spawner
+            .spawn(move |_, ctx| ops::pane_resize(&pane, None, ctx))
+            .await;
+    }
     drop(tasks);
     drop(out_tx);
     let _ = writer.await;
@@ -342,6 +351,25 @@ async fn handle_request(
                 None => false,
             };
             Ok(json!({ "was_subscribed": was_subscribed }))
+        }
+        "pane.resize" => {
+            let pane = ops::PaneRef::from_args(&request.args)?;
+            let size = ops::requested_size(&request.args)?;
+            let target = pane.clone();
+            let result = spawner
+                .spawn(move |_, ctx| ops::pane_resize(&target, Some(size), ctx))
+                .await
+                .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))??;
+            tasks.resized.insert(pane.key(), pane);
+            Ok(result)
+        }
+        "pane.restore" => {
+            let pane = ops::PaneRef::from_args(&request.args)?;
+            tasks.resized.remove(&pane.key());
+            spawner
+                .spawn(move |_, ctx| ops::pane_resize(&pane, None, ctx))
+                .await
+                .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
         }
         "watch" => {
             if let Some(task) = tasks.watch.take() {
