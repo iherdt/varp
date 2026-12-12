@@ -10,50 +10,83 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::ops::PaneRef;
 use super::transcript::{self, History};
-use super::{OpError, OpResult};
+use super::{BridgeSpawner, OpError, OpResult, mirror, sessions};
 
 /// How often the session file is looked at for new lines.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
 
-/// The key of the subscription a `chat.open` or `chat.close` request means.
-pub(super) fn key(args: &Value) -> Result<String, OpError> {
-    let (name, id) = target(args)?;
-    Ok(format!("chat:{}", name.or(id).unwrap_or_default()))
+/// What a `chat.open` or `chat.close` request means: the session in a pane
+/// (`tab`, and `pane` for one that is not the tab's active one), or a session
+/// by its id or the start of it (`session`).
+pub(super) enum Target {
+    Pane(PaneRef),
+    Session(String),
 }
 
-fn target(args: &Value) -> Result<(Option<String>, Option<String>), OpError> {
-    let text = |key: &str| {
-        args.get(key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-    };
-    let name = text("name");
-    let id = text("id");
-    if name.is_none() && id.is_none() {
-        return Err(OpError::bad_request("give the session's name or id"));
+impl Target {
+    pub fn from_args(args: &Value) -> Result<Self, OpError> {
+        match args.get("session").and_then(Value::as_str) {
+            Some(id) if transcript::valid_id(id) => Ok(Self::Session(id.to_owned())),
+            Some(_) => Err(OpError::bad_request(
+                "session: a session id or the start of one, 8 characters or more",
+            )),
+            None => Ok(Self::Pane(PaneRef::from_args(args)?)),
+        }
     }
-    if name.is_some_and(|name| !transcript::valid_name(name)) {
-        return Err(OpError::bad_request("name: letters, digits, . _ - only"));
+
+    /// The key of the subscription.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Pane(pane) => format!("chat:{}", pane.key()),
+            Self::Session(id) => format!("chat:session:{id}"),
+        }
     }
-    if id.is_some_and(|id| !transcript::valid_id(id)) {
-        return Err(OpError::bad_request(
-            "id: the start of a session id, 8 characters or more",
-        ));
-    }
-    Ok((name.map(str::to_owned), id.map(str::to_owned)))
 }
 
 pub(super) async fn open(
-    args: &Value,
+    target: Target,
     key: String,
+    spawner: BridgeSpawner,
     out_tx: mpsc::Sender<String>,
 ) -> Result<(Value, tokio::task::JoinHandle<()>), OpError> {
-    let (name, id) = target(args)?;
+    // What the app knows about the pane: its shell and what it shows.
+    let seen = match &target {
+        Target::Session(_) => None,
+        Target::Pane(pane) => {
+            let pane = pane.clone();
+            Some(
+                spawner
+                    .spawn(move |_, ctx| {
+                        let terminal_view = pane.terminal_view(ctx)?;
+                        let model =
+                            terminal_view.read(ctx, |terminal_view, _| terminal_view.model.clone());
+                        let model = model.lock();
+                        let shell = model.shell_process_info().map(|info| info.pid);
+                        Ok::<_, OpError>((shell, mirror::screen_rows(&model)))
+                    })
+                    .await
+                    .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))??,
+            )
+        }
+    };
     let found = tokio::task::spawn_blocking(move || {
         let home = dirs::home_dir().ok_or_else(|| OpError::new("unavailable", "no home folder"))?;
-        let path = transcript::session_file(&home, name.as_deref(), id.as_deref())
-            .ok_or_else(|| OpError::not_found("no Claude Code session with that name or id"))?;
+        let id = match (target, seen) {
+            (Target::Session(id), _) => id,
+            (Target::Pane(_), Some((shell, rows))) => sessions::resolve(
+                shell,
+                &rows,
+                &sessions::records(&home),
+                &sessions::processes(),
+                sessions::tmux_location,
+            )
+            .ok_or_else(|| OpError::not_found("no Claude Code session was found in this pane"))?,
+            (Target::Pane(_), None) => return Err(OpError::not_found("the pane is gone")),
+        };
+        let path = transcript::session_file(&home, &id)
+            .ok_or_else(|| OpError::not_found("that session has no file on this Mac"))?;
         let history = transcript::history(&path).map_err(|err| {
             OpError::new(
                 "unavailable",
