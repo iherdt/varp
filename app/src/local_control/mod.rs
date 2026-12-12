@@ -89,13 +89,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 pub use bridge::LocalControlBridge;
-#[cfg(unix)]
-pub use remote::RemoteBridgeServer;
 #[cfg(any(unix, test))]
 use chrono::Duration;
 use permissions::ensure_feature_enabled;
 #[cfg(any(unix, test))]
 use permissions::{ensure_action_allowed, ensure_protocol_version};
+#[cfg(unix)]
+pub use remote::RemoteBridgeServer;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use warp_core::channel::ChannelState;
