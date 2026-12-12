@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Puts the name Varp into the app's interface text and artwork for a build.
+
+Warp's name is written into about a thousand pieces of interface text in
+several hundred source files. Changing them by hand would conflict with
+upstream on every rebase, so the tree keeps Warp's wording and this script
+rewrites it in place for the duration of a build (see PATCHES.md):
+
+    brand apply     rewrite the text and copy the Varp artwork over Warp's
+    brand restore   put every touched file back, byte for byte, with its old
+                    modification time
+    brand report    change nothing; print what `apply` would rewrite
+    brand status    say whether the tree is currently rewritten
+
+`apply` keeps the original of every file it touches under .git/varp-brand/,
+so `restore` does not depend on git and never discards other edits. If the
+tree is still rewritten from a build that died, `apply` restores it first.
+
+What is rewritten: the word "Warp" (also "Warpify", "Warpified",
+"Warpifying", "Warping") inside string literals of the Rust sources of the
+app and its crates, when the literal is prose (it contains a space), plus a
+short list of one-word labels. What is left alone: identifiers, paths, URLs,
+header names, environment variables, anything joined to the word by a
+character that marks a name (`/`, `.`, `_`, `-X`, `:`, `@`), byte strings,
+test files, telemetry event names, legal notices, and text the code compares
+with data from Warp's servers.
+
+The artwork is every file under script/personal/assets/, copied over the file
+of the same path under app/assets/ (`make_artwork` draws the logo files).
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+STATE_DIR = os.path.join(ROOT, ".git", "varp-brand")
+STATE = os.path.join(STATE_DIR, "state.json")
+ORIGINALS = os.path.join(STATE_DIR, "originals")
+ARTWORK = os.path.join(ROOT, "script", "personal", "assets")
+
+SOURCE_ROOTS = ("app/src", "crates")
+
+# One-word labels that are shown as they are. (file, literal body)
+ONE_WORD_LABELS = {
+    ("app/src/app_menus.rs", "Warp"),
+    ("app/src/root_view.rs", "Warp"),
+    ("app/src/settings_view/mod.rs", "Warpify"),
+    ("app/src/settings_view/warpify_page.rs", "Warpify"),
+    ("app/src/settings_view/appearance_page.rs", "Warp"),
+    ("app/src/settings_view/features/external_editor.rs", "Warp"),
+    ("app/src/terminal/view/ambient_agent/host_selector.rs", "Warp"),
+    ("app/src/ai/blocklist/block/view_impl/common.rs", "Warping..."),
+}
+
+# Literals that stay as they are even though they are prose.
+# Legal notices, and wording about terms that are Warp's own: the app still
+# signs in to Warp's service, and its terms and privacy policy apply there.
+KEEP_WHEN_CONTAINS = (
+    "Copyright", "\u00a9", "Denver Technologies", "trademark", "Trademark",
+    "agree to", "Terms of Service", "terms of service", "Privacy Policy", "privacy policy",
+)
+KEEP_EXACT = {
+    # Compared with the name of a plan as Warp's server sends it.
+    "Warp Plan",
+}
+
+TOKEN = re.compile(
+    r"""
+      (?P<line_comment>//[^\n]*)
+    | (?P<block_comment>/\*.*?\*/)
+    | (?P<raw>\bb?r(?P<hashes>\#*)"(?P<raw_body>.*?)"(?P=hashes))
+    | (?P<string>(?P<byte>\bb)?"(?P<body>(?:[^"\\]|\\.)*)")
+    | (?P<char>'(?:[^'\\\n]|\\[^\n]{1,8}?)')
+    """,
+    re.S | re.X,
+)
+
+ESCAPE = re.compile(r"(\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.))", re.S)
+
+# The word on its own, or with one of the endings Warp uses for its features.
+NAME = re.compile(
+    r"(?<![\w/.\-@:#$&=])Warp(?=(?:ify|ified|ifying|ing)?(?![\w/@:=]|-[A-Z0-9]|\.[A-Za-z0-9]))"
+)
+
+
+def is_test_file(path):
+    name = os.path.basename(path)
+    return (
+        name.endswith("_tests.rs")
+        or name.endswith("_test.rs")
+        or name in ("tests.rs", "test_util.rs", "test_utils.rs")
+        or "/tests/" in path
+        or "/test_util/" in path
+        or "/integration/" in path
+        or "/integration_testing/" in path
+        # Event names are identifiers for Warp's servers, not interface text.
+        or "telemetry" in path
+    )
+
+
+def source_files():
+    for root in SOURCE_ROOTS:
+        for folder, _, names in os.walk(os.path.join(ROOT, root)):
+            for name in names:
+                if not name.endswith(".rs"):
+                    continue
+                path = os.path.join(folder, name)
+                rel = os.path.relpath(path, ROOT)
+                if not is_test_file(rel):
+                    yield rel
+
+
+def rename_in_body(body, raw):
+    """Returns the body with the name replaced, leaving escapes untouched."""
+    if raw:
+        return NAME.sub("Varp", body)
+    parts = ESCAPE.split(body)
+    for index in range(0, len(parts), 2):
+        parts[index] = NAME.sub("Varp", parts[index])
+    return "".join(parts)
+
+
+def is_prose(body):
+    return " " in body
+
+
+def rewrite(rel, text, changes):
+    """Returns the rewritten source text; appends (file, before, after) to changes."""
+
+    def replace(match):
+        if match.group("string") is not None:
+            if match.group("byte"):
+                return match.group(0)
+            body, raw = match.group("body"), False
+        elif match.group("raw") is not None:
+            if match.group(0).startswith("b"):
+                return match.group(0)
+            body, raw = match.group("raw_body"), True
+        else:
+            return match.group(0)
+        if "Warp" not in body:
+            return match.group(0)
+        if body in KEEP_EXACT or any(mark in body for mark in KEEP_WHEN_CONTAINS):
+            return match.group(0)
+        if not is_prose(body) and (rel, body) not in ONE_WORD_LABELS:
+            return match.group(0)
+        renamed = rename_in_body(body, raw)
+        if renamed == body:
+            return match.group(0)
+        changes.append((rel, body, renamed))
+        whole = match.group(0)
+        start = match.start("raw_body" if raw else "body") - match.start(0)
+        return whole[:start] + renamed + whole[start + len(body):]
+
+    return TOKEN.sub(replace, text)
+
+
+def planned_text_changes():
+    """Yields (relative path, new text, changes) for every source file to rewrite."""
+    for rel in sorted(source_files()):
+        path = os.path.join(ROOT, rel)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                text = handle.read()
+        except (UnicodeDecodeError, OSError):
+            continue
+        if "Warp" not in text:
+            continue
+        changes = []
+        new_text = rewrite(rel, text, changes)
+        if changes:
+            yield rel, new_text, changes
+
+
+def artwork_files():
+    """Yields (artwork path, relative target path) for every file under assets/."""
+    for folder, _, names in os.walk(ARTWORK):
+        for name in sorted(names):
+            if name.startswith("."):
+                continue
+            source = os.path.join(folder, name)
+            yield source, os.path.join("app", "assets", os.path.relpath(source, ARTWORK))
+
+
+def keep_original(rel, state):
+    path = os.path.join(ROOT, rel)
+    kept = os.path.join(ORIGINALS, rel)
+    os.makedirs(os.path.dirname(kept), exist_ok=True)
+    shutil.copy2(path, kept)
+    stat = os.stat(path)
+    state["files"][rel] = {"atime_ns": stat.st_atime_ns, "mtime_ns": stat.st_mtime_ns}
+    with open(STATE, "w") as handle:
+        json.dump(state, handle)
+
+
+def restore():
+    if not os.path.exists(STATE):
+        return 0
+    with open(STATE) as handle:
+        state = json.load(handle)
+    for rel, times in state["files"].items():
+        kept = os.path.join(ORIGINALS, rel)
+        if not os.path.exists(kept):
+            print(f"brand: the kept original of {rel} is missing", file=sys.stderr)
+            return 1
+        shutil.copyfile(kept, os.path.join(ROOT, rel))
+        os.utime(os.path.join(ROOT, rel), ns=(times["atime_ns"], times["mtime_ns"]))
+    shutil.rmtree(STATE_DIR)
+    print(f"brand: restored {len(state['files'])} files")
+    return 0
+
+
+def apply():
+    if os.path.exists(STATE):
+        print("brand: the tree is still rewritten from an earlier run; restoring it first")
+        if restore() != 0:
+            return 1
+    os.makedirs(ORIGINALS, exist_ok=True)
+    state = {"files": {}}
+    with open(STATE, "w") as handle:
+        json.dump(state, handle)
+    literals = 0
+    for rel, new_text, changes in planned_text_changes():
+        keep_original(rel, state)
+        with open(os.path.join(ROOT, rel), "w", encoding="utf-8") as handle:
+            handle.write(new_text)
+        literals += len(changes)
+    text_files = len(state["files"])
+    pictures = 0
+    for source, rel in artwork_files():
+        if not os.path.exists(os.path.join(ROOT, rel)):
+            print(f"brand: {rel} is no longer in the tree; its Varp artwork was not used", file=sys.stderr)
+            continue
+        keep_original(rel, state)
+        shutil.copyfile(source, os.path.join(ROOT, rel))
+        pictures += 1
+    print(f"brand: rewrote {literals} pieces of text in {text_files} files and replaced {pictures} pictures")
+    return 0
+
+
+def report():
+    total = 0
+    files = 0
+    for rel, _, changes in planned_text_changes():
+        files += 1
+        for _, before, after in changes:
+            total += 1
+            print(f"{rel}\t{before[:110]!r}\t->\t{after[:110]!r}")
+    print(f"brand: {total} pieces of text in {files} files", file=sys.stderr)
+    for source, rel in artwork_files():
+        print(f"{rel}\t<- {os.path.relpath(source, ROOT)}")
+    return 0
+
+
+def status():
+    if os.path.exists(STATE):
+        with open(STATE) as handle:
+            print(f"brand: rewritten ({len(json.load(handle)['files'])} files); run `brand restore`")
+        return 2
+    dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"],
+                           capture_output=True, text=True).stdout.strip()
+    print("brand: not rewritten" + ("" if not dirty else "; the tree has other changes"))
+    return 0
+
+
+def main():
+    commands = {"apply": apply, "restore": restore, "report": report, "status": status}
+    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+        print(__doc__.strip().split("\n\n")[1], file=sys.stderr)
+        return 64
+    return commands[sys.argv[1]]()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
