@@ -38,14 +38,13 @@ pub enum LocalControlMode {
 
 /// Channel-based default: local control is on for internal dogfood builds and
 /// off for public channels, where users must opt in through Settings > Scripting.
-fn default_mode_for_channel(channel: Channel) -> LocalControlMode {
-    // Fork: debug builds are development copies that never reach users, so they
-    // default to enabled like the internal channels. Release builds are unchanged.
-    if channel.is_dogfood() || cfg!(debug_assertions) {
-        LocalControlMode::Enabled
-    } else {
-        LocalControlMode::Disabled
-    }
+fn default_mode_for_channel(_channel: Channel) -> LocalControlMode {
+    // Varp: on by default on every channel. The phone app reaches the terminal
+    // through the bridge, which is only up while local control is enabled, and a
+    // fresh install must work with the phone without a visit to Settings. The
+    // socket stays owner-only, and a phone gets in only with an SSH key the user
+    // added to this Mac. Settings > Scripting still turns it off.
+    LocalControlMode::Enabled
 }
 
 impl LocalControlMode {
