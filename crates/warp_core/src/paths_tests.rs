@@ -39,7 +39,7 @@ fn test_config_local_dir_path() {
 #[cfg(target_os = "macos")]
 #[test]
 fn test_macos_config_dir_name_scopes_to_data_profile() {
-    assert_eq!(macos_config_dir_name_for(Channel::Stable, None), ".warp");
+    assert_eq!(macos_config_dir_name_for(Channel::Stable, None), ".varp");
     assert_eq!(
         macos_config_dir_name_for(Channel::Local, None),
         ".warp-local"
@@ -53,7 +53,7 @@ fn test_macos_config_dir_name_scopes_to_data_profile() {
     );
     assert_eq!(
         macos_config_dir_name_for(Channel::Stable, Some("myprofile")),
-        ".warp-myprofile"
+        ".varp-myprofile"
     );
 }
 

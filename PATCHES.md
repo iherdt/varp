@@ -7,9 +7,10 @@ rebase can tell what is intentional, and so a change can be dropped once
 upstream has it.
 
 Build with `./script/personal/build`. The result is a self-signed `Varp.app`
-(bundle ID `app.getvarp.mac`) built from the stable channel. It still uses
-`~/.warp`, `warp://` and the stable channel's local control port, so it and a
-stock Warp cannot run at the same time.
+(bundle ID `app.getvarp.mac`) built from the stable channel. It has its own
+folder in the home directory (`~/.varp`), its own link scheme (`varp://`) and
+its own local port (8277), so it shares nothing with a Warp installed next to
+it.
 
 | # | Change | Files | Upstream |
 |---|---|---|---|
@@ -23,6 +24,7 @@ stock Warp cannot run at the same time.
 | 8 | No sign-in. Varp has no account of its own, so onboarding never stops at the sign-in slide (the root view takes the slide's own "Skip" at once, which is upstream's signed-out path: AI and Drive stay off) and the welcome page has no "Log in" link. Sign-in prompts inside the app (Settings > Account, the AI panel, Drive) are still there. | `app/src/root_view.rs`, `crates/onboarding/src/slides/intro_slide.rs` | Fork only. |
 | 9 | Scripting (local control) is on by default on every channel, because the phone app reaches the terminal through the bridge and the bridge is only up while local control is enabled. The stored choice still wins, and Settings > Scripting still turns it off. The socket stays owner-only; a phone gets in only with an SSH key the user added to the Mac. | `app/src/settings/local_control.rs`, `app/src/settings/local_control_tests.rs` | Fork only. |
 | 10 | A note on top of the README that says what this repository is: Varp for Mac, built from Warp, not affiliated with Warp. Warp's README follows unchanged. | `README.md` | Fork only. |
+| 11 | Varp has its own places on the Mac instead of Warp's: the folder `~/.varp` in the home directory (settings, keybindings, launch configurations, the local control folder with the phone bridge's socket), the link scheme `varp://`, and the local port 8277. On the first launch the app copies what it finds in `~/.warp` into `~/.varp` once (never replacing a file, leaving out the local control folder) and leaves `~/.warp` as it is. Folders inside a repository keep Warp's name (`.warp/workflows`, `.warp/skills`, `.warp/.mcp.json`), and so do the other channels, the log file (`warp.log`) and the `warp://cli-agent` marker that command-line agents print. Sign-in pages of Warp's service redirect to `warp://`, which this build no longer answers; it has no sign-in (patch 8). | `crates/warp_core/src/paths.rs`, `paths_tests.rs`, `crates/warp_core/src/channel/state.rs`, `crates/local_control/src/discovery.rs`, `crates/http_server/src/lib.rs`, `app/src/bin/stable.rs`, `script/macos/bundle` | Fork only. |
 
 ## Rebasing
 
