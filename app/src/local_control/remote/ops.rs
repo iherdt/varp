@@ -322,7 +322,10 @@ fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
 /// was typed while a viewer only ever sees it the way the pane shows it. With
 /// `expect`, nothing runs when the last command is no longer the one the viewer saw.
 fn pane_rerun(args: &Value, ctx: &mut Ctx) -> OpResult {
-    let expect = args.get("expect").and_then(Value::as_str).map(str::to_owned);
+    let expect = args
+        .get("expect")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
     terminal_view.update(ctx, |terminal_view, ctx| {
         if terminal_view.is_long_running() {

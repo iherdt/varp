@@ -3,6 +3,11 @@
 //! and the answer is the path of the new file. Files there are removed after
 //! 14 days.
 //!
+//! A file may be meant for a pane (`tab`, and `pane`, on the last piece). When
+//! that pane shows another machine over ssh or mosh and no session of this
+//! Mac, the file is passed on to that machine and the answer is its path
+//! there; see `far`.
+//!
 //! A request is one line of at most 1 MiB, so a file arrives in pieces:
 //! `file.put {"upload": "<any id>", "name": "photo.jpg", "data": "<base64>", "done": false}`
 //! as often as needed, the last one with `"done": true`.
@@ -17,7 +22,8 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::{OpError, OpResult};
+use super::ops::PaneRef;
+use super::{BridgeSpawner, OpError, OpResult, chat, far, sessions};
 
 /// One file at most.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -88,6 +94,55 @@ pub(super) fn put(args: &Value, uploads: &mut HashMap<String, Upload>) -> OpResu
     }
     let upload = uploads.remove(id).expect("present above");
     Ok(json!({ "bytes": upload.bytes, "path": upload.path.to_string_lossy() }))
+}
+
+/// For the answer to the last piece of a file that names a pane: passes the
+/// file on when the pane shows another machine, and answers its path there.
+pub(super) async fn pass_on(answer: Value, args: &Value, spawner: &BridgeSpawner) -> OpResult {
+    let Some(path) = answer
+        .get("path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+    else {
+        return Ok(answer);
+    };
+    if args.get("tab").is_none() {
+        return Ok(answer);
+    }
+    let pane = PaneRef::from_args(args)?;
+    // A pane that is gone or is no terminal: the file stays here.
+    let Ok((Some(shell), rows)) = chat::seen(&pane, spawner).await else {
+        return Ok(answer);
+    };
+    tokio::task::spawn_blocking(move || {
+        let processes = sessions::processes();
+        let here = dirs::home_dir().and_then(|home| {
+            sessions::resolve(
+                Some(shell),
+                &rows,
+                &sessions::records(&home),
+                &processes,
+                sessions::tmux_location,
+            )
+        });
+        if here.is_some() {
+            return Ok(answer);
+        }
+        let Some(route) = far::route(shell, &processes, far::args_of) else {
+            return Ok(answer);
+        };
+        let passed = far::put(&route, &path);
+        let _ = std::fs::remove_file(&path);
+        match passed {
+            Some(there) => Ok(json!({ "bytes": answer["bytes"], "path": there, "far": true })),
+            None => Err(OpError::new(
+                "unavailable",
+                "the file could not be passed on to the machine this pane is connected to",
+            )),
+        }
+    })
+    .await
+    .map_err(|_| OpError::new("unavailable", "the file could not be passed on"))?
 }
 
 fn begin(name: &str) -> Result<Upload, OpError> {
