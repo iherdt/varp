@@ -16,8 +16,12 @@
 //!    session file of this Mac. The copy and the `ssh` process go away with
 //!    the [`Feed`].
 //!
-//! Nothing is installed or changed on the other machine: it needs a POSIX
-//! shell, `ps`, `tail`, `head` and `wc`. `ssh` runs in batch mode, so it only
+//! A file a client hands over for such a pane (see `files`) is passed on the
+//! same way, into `~/.varp/uploads` on the other machine: that is where the
+//! session can read it. It is the only thing written there.
+//!
+//! Nothing is installed on the other machine: it needs a POSIX shell, `ps`,
+//! `tail`, `head`, `wc` and `find`. `ssh` runs in batch mode, so it only
 //! works where the person can already log in without typing a password, and
 //! never asks for one.
 
@@ -43,6 +47,8 @@ const HISTORY_BYTES: u64 = 5_500_000;
 /// How long the list of sessions may take, and the first part of the file.
 const LIST_TIMEOUT: Duration = Duration::from_secs(12);
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long passing a file on may take (64 MB at most).
+const PUT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The line between the records and the process ids in the answer to [`LIST`].
 const RUNNING: &str = "==running==";
@@ -50,6 +56,11 @@ const RUNNING: &str = "==running==";
 /// Every record of a running session, one per line, then the ids of the
 /// running processes. (No single quote in here: it is sent inside a pair.)
 const LIST: &str = r#"for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && cat "$f" && echo; done; echo ==running==; ps -axo pid="#;
+
+/// Stores what comes in as the file `NAME` in `~/.varp/uploads` (under a free
+/// name), removes files there that are older than 14 days, and prints the
+/// size and the path of the new file.
+const PUT: &str = r#"umask 077; d="$HOME/.varp/uploads"; mkdir -p "$d" && chmod 700 "$d" || exit 45; find "$d" -type f -mtime +14 -exec rm -f {} + 2>/dev/null; f="$d/NAME"; n=0; while [ -e "$f" ]; do n=$((n+1)); f="$d/$n-NAME"; done; cat > "$f" || exit 46; echo "$(wc -c < "$f" | tr -d " ") $f""#;
 
 /// The road to the machine a pane is connected to: the arguments for `ssh`
 /// up to and including the destination.
@@ -281,13 +292,23 @@ fn named_sessions(listing: &str, name: &str) -> Vec<String> {
 /// The id of the one running session called `name` on the far machine. `None`
 /// when the machine does not answer, or has no such session or several.
 pub(super) fn session(route: &Route, name: &str) -> Option<String> {
-    let (file, path) = temporary_file("list").ok()?;
-    let listing = (|| {
-        let mut child = ssh(route, LIST).stdout(file).spawn().ok()?;
-        let deadline = Instant::now() + LIST_TIMEOUT;
+    let listing = printed(ssh(route, LIST), LIST_TIMEOUT)?;
+    let mut found = named_sessions(&listing, name).into_iter();
+    match (found.next(), found.next()) {
+        (Some(id), None) if transcript::valid_id(&id) => Some(id),
+        _ => None,
+    }
+}
+
+/// What a call prints. `None` when it fails or takes longer than `timeout`.
+fn printed(mut command: Command, timeout: Duration) -> Option<String> {
+    let (file, path) = temporary_file("out").ok()?;
+    let printed = (|| {
+        let mut child = command.stdout(file).spawn().ok()?;
+        let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) if status.success() => break,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(40));
                 }
@@ -301,11 +322,35 @@ pub(super) fn session(route: &Route, name: &str) -> Option<String> {
         std::fs::read_to_string(&path).ok()
     })();
     let _ = std::fs::remove_file(&path);
-    let mut found = named_sessions(&listing?, name).into_iter();
-    match (found.next(), found.next()) {
-        (Some(id), None) if transcript::valid_id(&id) => Some(id),
-        _ => None,
-    }
+    printed
+}
+
+fn put_script(name: &str) -> Option<String> {
+    let fits = !name.is_empty()
+        && !name.starts_with(['.', '-'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    fits.then(|| PUT.replace("NAME", name))
+}
+
+/// The path in the answer to [`PUT`], when the whole file arrived.
+fn put_path(answer: &str, bytes: u64) -> Option<String> {
+    let (stored, path) = answer.trim_end_matches(['\r', '\n']).split_once(' ')?;
+    (stored.parse() == Ok(bytes) && path.starts_with('/') && !path.contains('\n'))
+        .then(|| path.to_owned())
+}
+
+/// Passes the file at `path` on to the far machine, under its own name, and
+/// answers its path there. `None` when that did not work; nothing is left
+/// half-done here, and at most an unfinished file there.
+pub(super) fn put(route: &Route, path: &Path) -> Option<String> {
+    let script = put_script(path.file_name()?.to_str()?)?;
+    let file = File::open(path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let mut command = ssh(route, &script);
+    command.stdin(file);
+    put_path(&printed(command, PUT_TIMEOUT)?, bytes)
 }
 
 /// Sends, for the session `id`: the number of bytes of history that follow
@@ -454,9 +499,49 @@ mod tests {
         assert!(named_sessions("", "WORK").is_empty());
     }
 
+    /// The script that stores a file, run by this machine's own shell.
+    #[test]
+    fn a_file_is_stored_under_a_free_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = std::env::temp_dir().join(format!("varp-far-put-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let source = home.join("source");
+        std::fs::write(&source, b"a picture").unwrap();
+        let store = || {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", &put_script("20261212-photo.jpg").unwrap()])
+                .env("HOME", &home)
+                .stdin(File::open(&source).unwrap())
+                .stderr(Stdio::null());
+            put_path(&printed(command, Duration::from_secs(10)).unwrap(), 9).unwrap()
+        };
+        let uploads = home.join(".varp").join("uploads");
+        let first = store();
+        assert_eq!(Path::new(&first), uploads.join("20261212-photo.jpg"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"a picture");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(Path::new(&first)), 0o600);
+        assert_eq!(mode(&uploads), 0o700);
+        assert_eq!(Path::new(&store()), uploads.join("1-20261212-photo.jpg"));
+        let _ = std::fs::remove_dir_all(&home);
+
+        // A name that could leave the folder or end the script is not sent.
+        assert_eq!(put_script("../x"), None);
+        assert_eq!(put_script("a b"), None);
+        assert_eq!(put_script("x';id;'"), None);
+        assert_eq!(put_script(".hidden"), None);
+        // Fewer bytes arrived than were sent, or no path came back.
+        assert_eq!(put_path("5 /home/me/.varp/uploads/x\n", 9), None);
+        assert_eq!(put_path("9 relative", 9), None);
+        assert_eq!(put_path("", 0), None);
+    }
+
     #[test]
     fn the_scripts_fit_between_single_quotes() {
         assert!(!LIST.contains('\''));
+        assert!(!put_script("a.jpg").unwrap().contains('\''));
         assert!(!feed_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29").contains('\''));
     }
 

@@ -47,31 +47,33 @@ impl Target {
     }
 }
 
+/// What the app knows about a pane: its shell and the rows it shows.
+pub(super) async fn seen(
+    pane: &PaneRef,
+    spawner: &BridgeSpawner,
+) -> Result<(Option<u32>, Vec<String>), OpError> {
+    let pane = pane.clone();
+    spawner
+        .spawn(move |_, ctx| {
+            let terminal_view = pane.terminal_view(ctx)?;
+            let model = terminal_view.read(ctx, |terminal_view, _| terminal_view.model.clone());
+            let model = model.lock();
+            let shell = model.shell_process_info().map(|info| info.pid);
+            Ok::<_, OpError>((shell, mirror::screen_rows(&model)))
+        })
+        .await
+        .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
+}
+
 pub(super) async fn open(
     target: Target,
     key: String,
     spawner: BridgeSpawner,
     out_tx: mpsc::Sender<String>,
 ) -> Result<(Value, tokio::task::JoinHandle<()>), OpError> {
-    // What the app knows about the pane: its shell and what it shows.
     let seen = match &target {
         Target::Session(_) => None,
-        Target::Pane(pane) => {
-            let pane = pane.clone();
-            Some(
-                spawner
-                    .spawn(move |_, ctx| {
-                        let terminal_view = pane.terminal_view(ctx)?;
-                        let model =
-                            terminal_view.read(ctx, |terminal_view, _| terminal_view.model.clone());
-                        let model = model.lock();
-                        let shell = model.shell_process_info().map(|info| info.pid);
-                        Ok::<_, OpError>((shell, mirror::screen_rows(&model)))
-                    })
-                    .await
-                    .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))??,
-            )
-        }
+        Target::Pane(pane) => Some(seen(pane, &spawner).await?),
     };
     let found = tokio::task::spawn_blocking(move || {
         let home = dirs::home_dir().ok_or_else(|| OpError::new("unavailable", "no home folder"))?;
