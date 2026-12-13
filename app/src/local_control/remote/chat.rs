@@ -7,6 +7,7 @@
 //! For a pane that shows a session on another machine, a copy of that
 //! machine's file is read; see `far`.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -179,6 +180,9 @@ pub(super) struct Source {
     /// The sessions it continues, the nearest first, as far as they have been
     /// looked up.
     before: Arc<Mutex<Vec<String>>>,
+    /// What the start of a file repeats of the session before it (see
+    /// `transcript::ids_of`), by how many sessions back that file is.
+    repeated: Arc<Mutex<HashMap<usize, Arc<HashSet<String>>>>>,
 }
 
 /// The file of a session.
@@ -237,6 +241,7 @@ impl Source {
         Self {
             file,
             before: Arc::default(),
+            repeated: Arc::default(),
         }
     }
 
@@ -269,6 +274,30 @@ impl Source {
         Some(file)
     }
 
+    /// The ids of the items at the start of the file `back` sessions back.
+    fn repeated(&self, back: usize) -> Arc<HashSet<String>> {
+        if let Some(known) = self
+            .repeated
+            .lock()
+            .ok()
+            .and_then(|known| known.get(&back).cloned())
+        {
+            return known;
+        }
+        let Some(lines) = self
+            .file(back)
+            .and_then(|file| file.lines_between(0, transcript::START_BYTES).ok())
+        else {
+            // Not kept: the next part asks again.
+            return Arc::default();
+        };
+        let found = Arc::new(transcript::ids_of(&lines.1));
+        if let Ok(mut known) = self.repeated.lock() {
+            known.insert(back, found.clone());
+        }
+        found
+    }
+
     /// The place a client asks with for what is before the start of the file
     /// `back` sessions back, when that session continues another one.
     fn before_the_start(&self, back: usize) -> Option<u64> {
@@ -291,7 +320,14 @@ pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
                 "the session this conversation continues was not found",
             )
         })?;
-        let page = transcript::earlier(before, |from, before| file.lines_between(from, before))?;
+        let mut page =
+            transcript::earlier(before, |from, before| file.lines_between(from, before))?;
+        if back > 0 {
+            // The session that continues this one has its last messages again.
+            let repeated = source.repeated(back - 1);
+            page.items
+                .retain(|item| !item["id"].as_str().is_some_and(|id| repeated.contains(id)));
+        }
         let earlier = match page.earlier {
             Some(place) => transcript::place(back, place),
             None => source.before_the_start(back),
