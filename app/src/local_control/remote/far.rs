@@ -42,6 +42,7 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -337,9 +338,9 @@ fn temporary_file(kind: &str) -> std::io::Result<(File, PathBuf)> {
     Ok((options.open(&path)?, path))
 }
 
-/// The session ids of the running sessions on the far machine that carry
-/// `name`, from the answer to [`LIST`].
-fn named_sessions(listing: &str, name: &str) -> Vec<String> {
+/// The records of the sessions that run on the far machine, from the answer
+/// to [`LIST`].
+fn running(listing: &str) -> Vec<Record> {
     let (records, running) = listing.split_once(RUNNING).unwrap_or((listing, ""));
     let running: HashSet<u32> = running
         .split_whitespace()
@@ -349,9 +350,44 @@ fn named_sessions(listing: &str, name: &str) -> Vec<String> {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|value| sessions::record(&value))
-        .filter(|record: &Record| record.name == name && running.contains(&record.pid))
+        .filter(|record: &Record| running.contains(&record.pid))
+        .collect()
+}
+
+/// The session ids of the running sessions on the far machine that carry
+/// `name`, from the answer to [`LIST`].
+fn named_sessions(listing: &str, name: &str) -> Vec<String> {
+    running(listing)
+        .into_iter()
+        .filter(|record| record.name == name)
         .map(|record| record.session)
         .collect()
+}
+
+/// How long the list of a far machine's sessions answers the next question
+/// too.
+const SESSIONS_FRESH: Duration = Duration::from_secs(20);
+
+/// The sessions that run on the far machine. `None` when it does not answer.
+/// Asked once for many panes, and again at the earliest after
+/// [`SESSIONS_FRESH`].
+pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
+    static KNOWN: Mutex<Vec<(Route, Instant, Vec<Record>)>> = Mutex::new(Vec::new());
+    if let Ok(mut known) = KNOWN.lock() {
+        known.retain(|(_, at, _)| at.elapsed() < SESSIONS_FRESH);
+        if let Some((_, _, records)) = known.iter().find(|(at, _, _)| at == route) {
+            return Some(records.clone());
+        }
+    }
+    let listing = reach(route, |options, timeout| {
+        printed(ssh_with(route, LIST, options), timeout).ok_or(Missing::Machine)
+    })
+    .ok()?;
+    let records = running(&listing);
+    if let Ok(mut known) = KNOWN.lock() {
+        known.push((route.clone(), Instant::now(), records.clone()));
+    }
+    Some(records)
 }
 
 /// What a call prints. `None` when it fails or takes longer than `timeout`.
@@ -463,15 +499,30 @@ fn shared_socket(route: &Route) -> Option<String> {
     Some(format!("{place}/{:016x}", hasher.finish()))
 }
 
-/// Finds the one running session called `name` on the far machine, starts
-/// the copy of its file and waits until its history is here. Answers the
-/// session's id with the copy.
-pub(super) fn open(route: &Route, name: &str) -> Result<(String, Feed), Missing> {
+/// Makes `call` over the connection that is kept for `route`, and on a
+/// connection of its own when there is none to keep or the kept one gives no
+/// answer. `call` gets the options for `ssh` and the time the machine has to
+/// answer.
+fn reach<T>(
+    route: &Route,
+    call: impl Fn(&[&str], Duration) -> Result<T, Missing>,
+) -> Result<T, Missing> {
     if let Some(socket) = shared_socket(route) {
         let path = format!("ControlPath={socket}");
         let keep = format!("ControlPersist={SHARED_SECONDS}");
-        let options = ["-o", "ControlMaster=auto", "-o", &path, "-o", &keep];
-        match open_with(route, name, &options, SHARED_LIST_TIMEOUT) {
+        // Compressed, whichever call makes the connection: what is sent over
+        // it is text.
+        let options = [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &path,
+            "-o",
+            &keep,
+            "-o",
+            "Compression=yes",
+        ];
+        match call(&options, SHARED_LIST_TIMEOUT) {
             // The kept connection is of no use (any more): it is told to end
             // and its socket goes, so that the next call makes a new one. This
             // call is made on a connection of its own.
@@ -489,7 +540,16 @@ pub(super) fn open(route: &Route, name: &str) -> Result<(String, Feed), Missing>
             other => return other,
         }
     }
-    open_with(route, name, &["-o", "ControlPath=none"], LIST_TIMEOUT)
+    call(&["-o", "ControlPath=none"], LIST_TIMEOUT)
+}
+
+/// Finds the one running session called `name` on the far machine, starts
+/// the copy of its file and waits until its history is here. Answers the
+/// session's id with the copy.
+pub(super) fn open(route: &Route, name: &str) -> Result<(String, Feed), Missing> {
+    reach(route, |options, timeout| {
+        open_with(route, name, options, timeout)
+    })
 }
 
 fn open_with(
@@ -652,7 +712,7 @@ mod tests {
     fn the_far_session_is_the_running_one_with_the_name() {
         let listing = "{\"pid\":10,\"sessionId\":\"0cf8fd38-3e6b-49d2-a58f-d901af602c29\",\"name\":\"WORK\"}\n\
                        {\"pid\":11,\"sessionId\":\"1cf8fd38-3e6b-49d2-a58f-d901af602c29\",\"name\":\"WORK\"}\n\
-                       {\"pid\":12,\"sessionId\":\"2cf8fd38-3e6b-49d2-a58f-d901af602c29\",\"name\":\"OTHER\"}\n\
+                       {\"pid\":12,\"sessionId\":\"2cf8fd38-3e6b-49d2-a58f-d901af602c29\",\"name\":\"OTHER\",\"cwd\":\"/home/me/side\"}\n\
                        not a record\n==running==\n    1\n   10\n   12\n";
         assert_eq!(
             named_sessions(listing, "WORK"),
@@ -660,6 +720,18 @@ mod tests {
         );
         assert!(named_sessions(listing, "GONE").is_empty());
         assert!(named_sessions("", "WORK").is_empty());
+        // The running ones, with the folder each runs in.
+        let folders: Vec<(String, String)> = running(listing)
+            .into_iter()
+            .map(|record| (record.name, record.cwd))
+            .collect();
+        assert_eq!(
+            folders,
+            [
+                ("WORK".to_owned(), String::new()),
+                ("OTHER".to_owned(), "/home/me/side".to_owned())
+            ]
+        );
     }
 
     /// The script that stores a file, run by this machine's own shell.

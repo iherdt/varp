@@ -42,6 +42,7 @@ mod files;
 mod mirror;
 mod ops;
 mod sessions;
+mod shown;
 mod state;
 mod transcript;
 
@@ -248,6 +249,8 @@ struct ConnectionTasks {
     resized: HashMap<String, ops::PaneRef>,
     /// Files this client has begun to send.
     uploads: HashMap<String, files::Upload>,
+    /// The look for the sessions the panes show, while it runs.
+    sessions: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for ConnectionTasks {
@@ -256,6 +259,9 @@ impl Drop for ConnectionTasks {
             task.abort();
         }
         if let Some(task) = self.watch.take() {
+            task.abort();
+        }
+        if let Some(task) = self.sessions.take() {
             task.abort();
         }
         files::discard(&mut self.uploads);
@@ -412,6 +418,27 @@ async fn handle_request(
         "file.put" => {
             let answer = files::put(&request.args, &mut tasks.uploads)?;
             files::pass_on(answer, &request.args, &spawner).await
+        }
+        // Answered at once; what is found follows as an event, since other
+        // machines may have to be asked and the client goes on meanwhile.
+        "sessions" => {
+            if let Some(task) = tasks.sessions.take() {
+                task.abort();
+            }
+            let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
+            tasks.sessions = Some(tokio::spawn(async move {
+                let Ok(panes) = spawner.spawn(|_, ctx| shown::panes(ctx)).await else {
+                    return;
+                };
+                let Ok(found) = tokio::task::spawn_blocking(move || shown::places(panes)).await
+                else {
+                    return;
+                };
+                let _ = out_tx
+                    .send(format!(r#"{{"event":"sessions","data":{found}}}"#))
+                    .await;
+            }));
+            Ok(json!({}))
         }
         "watch" => {
             if let Some(task) = tasks.watch.take() {
