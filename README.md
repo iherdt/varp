@@ -1,3 +1,15 @@
+# Varp for Mac
+
+This repository holds the source of **Varp for Mac**, the Mac half of [Varp](https://getvarp.app): a terminal for the Mac and an app for the phone that work as one. Varp is in development and there is nothing to download yet.
+
+Varp for Mac is built from the open-source code of the [Warp](https://github.com/warpdotdev/warp) terminal. The branch `personal` carries Varp's changes on top of Warp's `master` and is rebased onto it regularly. Every change is listed in [PATCHES.md](PATCHES.md), and `./script/personal/build` builds the app.
+
+Varp is an independent project. It is not affiliated with or endorsed by Warp. Warp is a trademark of Denver Technologies, Inc. The licenses are unchanged: see [LICENSE-AGPL](LICENSE-AGPL) and [LICENSE-MIT](LICENSE-MIT).
+
+Everything below this line is Warp's own README, kept as it is.
+
+---
+
 <a href="https://www.warp.dev">
     <img width="1024" alt="Warp Agentic Development Environment product preview" src="https://github.com/user-attachments/assets/9976b2da-2edd-4604-a36c-8fd53719c6d4" />
 </a>
