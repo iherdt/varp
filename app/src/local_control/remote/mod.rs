@@ -216,7 +216,7 @@ impl Drop for RemoteBridgeServer {
     }
 }
 
-/// `~/.warp/local-control/remote-<channel>.sock`, next to the discovery
+/// `~/.varp/local-control/remote-<channel>.sock`, next to the discovery
 /// records, so one directory holds everything local control publishes.
 fn socket_path() -> PathBuf {
     let channel = ChannelState::channel().to_string().to_lowercase();

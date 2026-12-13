@@ -416,7 +416,8 @@ impl ChannelState {
 
     pub fn url_scheme() -> &'static str {
         match Self::channel() {
-            Channel::Stable => "warp",
+            // Varp's own scheme (this fork; see PATCHES.md).
+            Channel::Stable => "varp",
             Channel::Preview => "warppreview",
             Channel::Dev => "warpdev",
             // Dummy value--integration tests shouldn't support URL schemes.
