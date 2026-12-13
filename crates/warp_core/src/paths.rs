@@ -409,6 +409,15 @@ fn project_dirs_for_app_id(
 /// * [`containerURLForSecurityApplicationGroupIdentifier`](https://developer.apple.com/documentation/foundation/filemanager/containerurl(forsecurityapplicationgroupidentifier:)?language=objc)
 #[cfg(target_os = "macos")]
 pub fn app_group_container_path() -> Option<PathBuf> {
+    // Varp (the stable channel of this fork; see PATCHES.md) is not signed by
+    // Warp's team, so this app group is another app's data. Reaching for it
+    // makes macOS ask whether the app may access data from other apps, and
+    // the launch waits for the answer. Varp keeps its state in its own
+    // Application Support folder instead.
+    if ChannelState::channel() == Channel::Stable {
+        return None;
+    }
+
     use std::sync::LazyLock;
     static CONTAINER_PATH: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
         use objc2_foundation::{NSFileManager, NSString};
