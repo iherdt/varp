@@ -4,8 +4,9 @@
 //! a session that is not always where the work happens: the session may have
 //! been started from elsewhere, or it runs on another machine and the pane
 //! only shows it over `ssh` or `mosh`. `sessions` answers, for every pane in
-//! which a program runs, the session it shows: its name, its id and the
-//! folder it runs in, as Claude Code's own record of the session says.
+//! which a program runs, the session it shows: its name, its id, the folder
+//! it runs in, whether it works or waits and since when, as Claude Code's own
+//! record of the session says.
 //!
 //! A session of this Mac is found as `chat.open` finds it. For a pane
 //! connected to another machine, that machine's records are asked for once
@@ -93,6 +94,8 @@ pub(super) fn places(shown: Vec<Shown>) -> Value {
             "name": record.name,
             "session": record.session,
             "cwd": record.cwd,
+            "status": record.status,
+            "updated": record.updated,
             "far": far,
         }));
     }

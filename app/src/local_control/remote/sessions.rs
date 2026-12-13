@@ -32,6 +32,11 @@ pub(super) struct Record {
     pub name: String,
     /// The folder it runs in.
     pub cwd: String,
+    /// What it is doing, in Claude Code's word (`busy`, `idle`). Empty when the record does
+    /// not say.
+    pub status: String,
+    /// When that last changed, in milliseconds since 1970. 0 when the record does not say.
+    pub updated: u64,
 }
 
 /// A process: its parent and the path it was started from.
@@ -58,6 +63,11 @@ pub(super) fn record(value: &Value) -> Option<Record> {
         tmux: value["tmux"].as_str().unwrap_or_default().to_owned(),
         name: value["name"].as_str().unwrap_or_default().to_owned(),
         cwd: value["cwd"].as_str().unwrap_or_default().to_owned(),
+        status: value["status"].as_str().unwrap_or_default().to_owned(),
+        updated: value["statusUpdatedAt"]
+            .as_u64()
+            .or_else(|| value["updatedAt"].as_u64())
+            .unwrap_or_default(),
     })
 }
 
@@ -301,6 +311,8 @@ mod tests {
             tmux: tmux.to_owned(),
             name: name.to_owned(),
             cwd: String::new(),
+            status: String::new(),
+            updated: 0,
         }
     }
 
