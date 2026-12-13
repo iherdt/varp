@@ -8,6 +8,7 @@
 //! machine's file is read; see `far`.
 
 use std::io::Read as _;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -127,7 +128,7 @@ pub(super) async fn open(
                             })?;
                         let history =
                             transcript::history(feed.path(), Places::Marked).map_err(unreadable)?;
-                        let source = Source::Far(route, id.clone());
+                        let source = Source::new(File::Far(route, id.clone()));
                         return Ok((id, history, Some(feed), source));
                     }
                 }
@@ -142,55 +143,164 @@ pub(super) async fn open(
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_owned();
-        Ok::<_, OpError>((session, history, None, Source::Here(path)))
+        let source = Source::new(File::Here(path, session.clone()));
+        Ok::<_, OpError>((session, history, None, source))
     })
     .await
     .map_err(|_| OpError::new("unavailable", "the session file could not be read"))??;
     let (session, mut history, feed, source) = found;
+    // A short conversation that continues another session goes on in that one.
+    let earlier = match history.earlier {
+        Some(place) => Some(place),
+        None => {
+            let source = source.clone();
+            tokio::task::spawn_blocking(move || source.before_the_start(0))
+                .await
+                .ok()
+                .flatten()
+        }
+    };
     let answer = json!({
         "sub": key,
         "session": session,
         "items": std::mem::take(&mut history.items),
         "meta": history.meta.take(),
-        "earlier": history.earlier,
+        "earlier": earlier,
     });
     let task = tokio::spawn(follow(key, history, feed, out_tx));
     Ok((answer, task, source))
 }
 
-/// Where the file of an open conversation is: what `chat.earlier` reads.
+/// Where the file of an open conversation is, and the files of the sessions
+/// it continues: what `chat.earlier` reads.
 #[derive(Clone)]
-pub(super) enum Source {
-    Here(std::path::PathBuf),
+pub(super) struct Source {
+    file: File,
+    /// The sessions it continues, the nearest first, as far as they have been
+    /// looked up.
+    before: Arc<Mutex<Vec<String>>>,
+}
+
+/// The file of a session.
+#[derive(Clone)]
+enum File {
+    /// On this Mac, the session with this id.
+    Here(std::path::PathBuf, String),
     /// On the machine this road leads to, the session with this id.
     Far(far::Route, String),
 }
 
-/// `chat.earlier`: the part of the history that ends before the place
-/// `before`, which the answer to `chat.open` or to the last `chat.earlier`
-/// gave as `earlier`.
-pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
-    let page = tokio::task::spawn_blocking(move || match source {
-        Source::Here(path) => transcript::earlier(before, |from, before| {
-            transcript::lines_between(&path, from, before).map_err(|err| {
+impl File {
+    /// The session this one continues, and the place in its file up to which
+    /// it is the same conversation (`transcript::origin`).
+    fn origin(&self) -> Option<(String, u64)> {
+        match self {
+            Self::Here(path, id) => {
+                let home = dirs::home_dir()?;
+                transcript::origin(path, id, |id| transcript::session_file(&home, id))
+            }
+            Self::Far(route, id) => far::origin(route, id),
+        }
+    }
+
+    /// The file of another session of the same machine.
+    fn of(&self, id: &str) -> Option<Self> {
+        match self {
+            Self::Here(..) => {
+                let path = transcript::session_file(&dirs::home_dir()?, id)?;
+                Some(Self::Here(path, id.to_owned()))
+            }
+            Self::Far(route, _) => Some(Self::Far(route.clone(), id.to_owned())),
+        }
+    }
+
+    fn lines_between(&self, from: u64, before: u64) -> Result<(u64, Vec<(u64, Vec<u8>)>), OpError> {
+        match self {
+            Self::Here(path, _) => transcript::lines_between(path, from, before).map_err(|err| {
                 OpError::new(
                     "unavailable",
                     format!("the session file could not be read: {err}"),
                 )
-            })
-        }),
-        Source::Far(route, id) => transcript::earlier(before, |from, before| {
-            far::lines_between(&route, &id, from, before).ok_or_else(|| {
+            }),
+            Self::Far(route, id) => far::lines_between(route, id, from, before).ok_or_else(|| {
                 OpError::new(
                     "unavailable",
                     "the machine this session runs on did not give the earlier part",
                 )
-            })
-        }),
+            }),
+        }
+    }
+}
+
+impl Source {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            before: Arc::default(),
+        }
+    }
+
+    fn known(&self, back: usize) -> Option<String> {
+        self.before.lock().ok()?.get(back).cloned()
+    }
+
+    fn learned(&self, back: usize, id: &str) {
+        if let Ok(mut before) = self.before.lock() {
+            if before.len() == back {
+                before.push(id.to_owned());
+            }
+        }
+    }
+
+    /// The file `back` sessions back: 0 is the conversation's own.
+    fn file(&self, back: usize) -> Option<File> {
+        let mut file = self.file.clone();
+        for step in 0..back {
+            let id = match self.known(step) {
+                Some(id) => id,
+                None => {
+                    let (id, _) = file.origin()?;
+                    self.learned(step, &id);
+                    id
+                }
+            };
+            file = file.of(&id)?;
+        }
+        Some(file)
+    }
+
+    /// The place a client asks with for what is before the start of the file
+    /// `back` sessions back, when that session continues another one.
+    fn before_the_start(&self, back: usize) -> Option<u64> {
+        let (id, before) = self.file(back)?.origin()?;
+        self.learned(back, &id);
+        transcript::place(back + 1, before)
+    }
+}
+
+/// `chat.earlier`: the part of the history that ends before the place
+/// `before`, which the answer to `chat.open` or to the last `chat.earlier`
+/// gave as `earlier`. Where a session's file begins with the summary of the
+/// session it continues, the history goes on in that session's file.
+pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
+    let (items, earlier) = tokio::task::spawn_blocking(move || {
+        let (back, before) = transcript::place_parts(before);
+        let file = source.file(back).ok_or_else(|| {
+            OpError::new(
+                "unavailable",
+                "the session this conversation continues was not found",
+            )
+        })?;
+        let page = transcript::earlier(before, |from, before| file.lines_between(from, before))?;
+        let earlier = match page.earlier {
+            Some(place) => transcript::place(back, place),
+            None => source.before_the_start(back),
+        };
+        Ok::<_, OpError>((page.items, earlier))
     })
     .await
     .map_err(|_| OpError::new("unavailable", "the session file could not be read"))??;
-    Ok(json!({ "items": page.items, "earlier": page.earlier }))
+    Ok(json!({ "items": items, "earlier": earlier }))
 }
 
 /// `_feed` keeps the copy of a far session's file growing for as long as it
