@@ -30,6 +30,8 @@ pub(super) struct Record {
     /// `session:@window.%pane` when it runs in tmux.
     pub tmux: String,
     pub name: String,
+    /// The folder it runs in.
+    pub cwd: String,
 }
 
 /// A process: its parent and the path it was started from.
@@ -55,6 +57,7 @@ pub(super) fn record(value: &Value) -> Option<Record> {
         session: value["sessionId"].as_str()?.to_owned(),
         tmux: value["tmux"].as_str().unwrap_or_default().to_owned(),
         name: value["name"].as_str().unwrap_or_default().to_owned(),
+        cwd: value["cwd"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
@@ -168,6 +171,17 @@ pub(super) fn resolve(
     processes: &Processes,
     tmux_location: impl Fn(u32, &str) -> Option<String>,
 ) -> Option<String> {
+    resolve_record(shell, rows, records, processes, tmux_location).map(|record| record.session)
+}
+
+/// As [`resolve`], with the whole record of the session.
+pub(super) fn resolve_record(
+    shell: Option<u32>,
+    rows: &[String],
+    records: &[Record],
+    processes: &Processes,
+    tmux_location: impl Fn(u32, &str) -> Option<String>,
+) -> Option<Record> {
     let live: Vec<&Record> = records
         .iter()
         .filter(|record| processes.contains_key(&record.pid))
@@ -175,7 +189,7 @@ pub(super) fn resolve(
     if let Some(shell) = shell {
         let inside = descendants(shell, processes);
         if let Some(record) = live.iter().find(|record| inside.contains(&record.pid)) {
-            return Some(record.session.clone());
+            return Some((*record).clone());
         }
         for pid in &inside {
             let Some((_, command)) = processes.get(pid) else {
@@ -191,14 +205,14 @@ pub(super) fn resolve(
                 continue;
             };
             if let Some(record) = live.iter().find(|record| record.tmux == location) {
-                return Some(record.session.clone());
+                return Some((*record).clone());
             }
         }
     }
     let name = name_on_screen(rows)?;
     let mut named = live.iter().filter(|record| record.name == name);
     match (named.next(), named.next()) {
-        (Some(record), None) => Some(record.session.clone()),
+        (Some(record), None) => Some((*record).clone()),
         _ => None,
     }
 }
@@ -286,6 +300,7 @@ mod tests {
             session: session.to_owned(),
             tmux: tmux.to_owned(),
             name: name.to_owned(),
+            cwd: String::new(),
         }
     }
 
