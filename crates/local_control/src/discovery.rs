@@ -285,7 +285,8 @@ pub fn discovery_dir() -> PathBuf {
         return PathBuf::from(path).join("warp").join("local-control");
     }
     let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(".warp").join("local-control")
+    // Varp's own directory (this fork; see PATCHES.md), not Warp's `.warp`.
+    PathBuf::from(home).join(".varp").join("local-control")
 }
 
 /// Returns compatible live instances from `channel` that pass an authenticated app ping.
