@@ -110,6 +110,55 @@ pub(super) fn name_in_border(row: &str) -> Option<&str> {
     (drawn && !name.is_empty() && !name.contains('\u{2500}')).then_some(name)
 }
 
+/// The name in the border of the prompt on a screen, given its rows. The
+/// rows may carry colours and other escape sequences; the name is looked for
+/// in their plain text. The lowest border with a name wins.
+pub(super) fn name_on_screen(rows: &[String]) -> Option<String> {
+    rows.iter()
+        .rev()
+        .find_map(|row| name_in_border(&plain(row)).map(str::to_owned))
+}
+
+/// A row without its escape sequences.
+fn plain(row: &str) -> String {
+    let mut text = String::with_capacity(row.len());
+    let mut chars = row.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            // CSI: parameters, then one final character.
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // OSC: up to BEL or ESC \.
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // A character set: one more character.
+            Some('(' | ')') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
 /// The session id for a pane whose shell is `shell` and whose screen shows
 /// `rows`. `tmux_location` answers where a tmux client (by pid) is looking.
 pub(super) fn resolve(
@@ -146,7 +195,7 @@ pub(super) fn resolve(
             }
         }
     }
-    let name = rows.iter().rev().find_map(|row| name_in_border(row))?;
+    let name = name_on_screen(rows)?;
     let mut named = live.iter().filter(|record| record.name == name);
     match (named.next(), named.next()) {
         (Some(record), None) => Some(record.session.clone()),
@@ -262,6 +311,25 @@ mod tests {
         );
         assert_eq!(name_in_border("some text ─ more"), None);
         assert_eq!(name_in_border("❯ hello"), None);
+    }
+
+    #[test]
+    fn the_name_is_found_in_rows_with_colours() {
+        // Every cell with its own colour, as the app gives a screen's rows.
+        let coloured: String = "──────────── HFUSION ─"
+            .chars()
+            .map(|c| format!("\u{1b}[38;5;244m{c}\u{1b}[0m"))
+            .collect();
+        let rows = vec![
+            "\u{1b}[1m● Working\u{1b}[0m".to_owned(),
+            coloured,
+            "\u{1b}[39m❯\u{a0}".to_owned(),
+            "\u{1b}[2m──────────────────────\u{1b}[0m".to_owned(),
+            "  status \u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\ ".to_owned(),
+        ];
+        assert_eq!(name_on_screen(&rows).as_deref(), Some("HFUSION"));
+        assert_eq!(name_on_screen(&rows[2..]), None);
+        assert_eq!(plain(&rows[4]), "  status link ");
     }
 
     #[test]
