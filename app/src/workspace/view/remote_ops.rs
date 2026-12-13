@@ -1,4 +1,4 @@
-//! Fork (remote bridge): tab-group and tab-pin operations that need no desktop UI.
+//! Fork (remote bridge): tab-group, tab-pin, tab-rename and tab-move operations that need no desktop UI.
 //!
 //! The stock tab-group methods are driven by menus and the inline rename
 //! editor. The phone app needs the same operations as plain calls, so this
@@ -122,6 +122,91 @@ impl Workspace {
         Ok(())
     }
 
+    /// Gives a tab a name of its own, or (`None`) takes it away so that the tab
+    /// shows what runs in it again. In whichever window the tab is, in front or
+    /// not, and without moving the keyboard there. The tab list is drawn again:
+    /// the pane group that holds the name does not see to that.
+    pub(crate) fn apply_remote_tab_rename(
+        &mut self,
+        tab_index: usize,
+        title: Option<&str>,
+        ctx: &mut ViewContext<Self>,
+    ) -> Result<(), String> {
+        self.remote_check_tab_index(tab_index)?;
+        let title = title
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned);
+        self.tabs[tab_index]
+            .pane_group
+            .update(ctx, |pane_group, ctx| {
+                pane_group.set_custom_title_only(title);
+                ctx.notify();
+            });
+        ctx.dispatch_global_action("workspace:save_app", ());
+        ctx.notify();
+        Ok(())
+    }
+
+    /// Puts a tab right before or right after another tab of the same window.
+    /// `group` says which group it belongs to there (`Some(None)`: none); left
+    /// out, it is the other tab's group. Refused when the place would cut a
+    /// group in two, and between the pinned tabs and the rest.
+    pub(crate) fn apply_remote_tab_move(
+        &mut self,
+        tab_index: usize,
+        anchor_index: usize,
+        after: bool,
+        group: Option<Option<TabGroupId>>,
+        ctx: &mut ViewContext<Self>,
+    ) -> Result<(), String> {
+        self.remote_check_tab_index(tab_index)?;
+        self.remote_check_tab_index(anchor_index)?;
+        if tab_index == anchor_index {
+            return Err("a tab cannot be put next to itself".to_owned());
+        }
+        let group = group.unwrap_or(self.tabs[anchor_index].group_id);
+        if let Some(group_id) = group {
+            if !FeatureFlag::GroupedTabs.is_enabled() {
+                return Err("tab groups are not enabled in this build".to_owned());
+            }
+            self.remote_group_mut(group_id)?;
+        }
+        if self.tabs[tab_index].pinned != self.tabs[anchor_index].pinned {
+            return Err(
+                "a pinned tab stays with the pinned tabs: pin or unpin it first".to_owned(),
+            );
+        }
+        // The row as it would be.
+        let mut row = self.tabs.iter().map(|tab| tab.group_id).collect::<Vec<_>>();
+        row.remove(tab_index);
+        row.insert(remote_slot(tab_index, anchor_index, after), group);
+        if !groups_are_runs(&row) {
+            return Err(
+                "a tab of another group, or of none, cannot stand inside a group".to_owned(),
+            );
+        }
+
+        let tab = self.tabs[tab_index].pane_group.id();
+        let anchor = self.tabs[anchor_index].pane_group.id();
+        if self.tabs[tab_index].group_id != group {
+            // These see to the pin, to a group that is left empty, and to a folded group.
+            match group {
+                Some(group_id) => self.move_tab_to_group(tab_index, group_id, ctx),
+                None => self.remove_tab_from_group(tab_index, ctx),
+            }
+        }
+        let place = |id| self.tabs.iter().position(|tab| tab.pane_group.id() == id);
+        let (Some(from), Some(anchor)) = (place(tab), place(anchor)) else {
+            return Err("the tab is gone".to_owned());
+        };
+        // Counted as `Vec::insert` counts, before the tab is taken out.
+        self.move_tab_to_index(from, if after { anchor + 1 } else { anchor }, ctx);
+        ctx.dispatch_global_action("workspace:save_app", ());
+        ctx.notify();
+        Ok(())
+    }
+
     fn remote_group_mut(&mut self, group_id: TabGroupId) -> Result<&mut TabGroup, String> {
         self.tab_groups
             .get_mut(&group_id)
@@ -170,5 +255,97 @@ impl Workspace {
         ctx.dispatch_global_action("workspace:save_app", ());
         ctx.notify();
         Ok(group_id)
+    }
+}
+
+/// Where the tab at `from` stands once it is taken out and put right before
+/// (or `after`) the tab that stood at `anchor`.
+fn remote_slot(from: usize, anchor: usize, after: bool) -> usize {
+    let before_taking_out = if after { anchor + 1 } else { anchor };
+    if before_taking_out > from {
+        before_taking_out - 1
+    } else {
+        before_taking_out
+    }
+}
+
+/// Every group is one run of tabs: none comes up again after another tab.
+fn groups_are_runs<T: PartialEq>(row: &[Option<T>]) -> bool {
+    let mut closed: Vec<&T> = Vec::new();
+    let mut open: Option<&T> = None;
+    for group in row {
+        let group = group.as_ref();
+        if group == open {
+            continue;
+        }
+        if let Some(left) = open {
+            closed.push(left);
+        }
+        if group.is_some_and(|group| closed.contains(&group)) {
+            return false;
+        }
+        open = group;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{groups_are_runs, remote_slot};
+
+    /// The row after the move, as `apply_remote_tab_move` works it out.
+    fn moved(
+        row: &[Option<u8>],
+        from: usize,
+        anchor: usize,
+        after: bool,
+        group: Option<u8>,
+    ) -> Vec<Option<u8>> {
+        let mut row = row.to_vec();
+        row.remove(from);
+        row.insert(remote_slot(from, anchor, after), group);
+        row
+    }
+
+    #[test]
+    fn a_tab_lands_next_to_the_other() {
+        // Tabs a b c d e, by place.
+        let order = |from, anchor, after| {
+            let mut tabs = vec!['a', 'b', 'c', 'd', 'e'];
+            let tab = tabs.remove(from);
+            tabs.insert(remote_slot(from, anchor, after), tab);
+            tabs.into_iter().collect::<String>()
+        };
+        assert_eq!(order(0, 3, false), "bcade");
+        assert_eq!(order(0, 3, true), "bcdae");
+        assert_eq!(order(4, 1, false), "aebcd");
+        assert_eq!(order(4, 1, true), "abecd");
+        assert_eq!(order(2, 1, true), "abcde");
+        assert_eq!(order(2, 3, false), "abcde");
+        assert_eq!(order(0, 4, true), "bcdea");
+        assert_eq!(order(4, 0, false), "eabcd");
+    }
+
+    #[test]
+    fn a_group_stays_one_run() {
+        let row = [None, Some(1), Some(1), None, Some(2), Some(2), None];
+        assert!(groups_are_runs(&row));
+        assert!(groups_are_runs::<u8>(&[]));
+        assert!(!groups_are_runs(&[Some(1), None, Some(1)]));
+        assert!(!groups_are_runs(&[Some(1), Some(2), Some(1)]));
+        // Within its group, and to either end of it.
+        assert!(groups_are_runs(&moved(&row, 2, 1, false, Some(1))));
+        assert!(groups_are_runs(&moved(&row, 0, 2, true, Some(1))));
+        assert!(groups_are_runs(&moved(&row, 0, 1, false, Some(1))));
+        // Out of it, to right behind it; and between two groups that touch.
+        assert!(groups_are_runs(&moved(&row, 1, 2, true, None)));
+        let touching = [Some(1), Some(1), Some(2), Some(2), None];
+        assert!(groups_are_runs(&moved(&touching, 4, 1, true, None)));
+        assert!(groups_are_runs(&moved(&touching, 4, 1, true, Some(1))));
+        assert!(groups_are_runs(&moved(&touching, 4, 2, false, Some(2))));
+        // Not into the middle of a group it does not belong to.
+        assert!(!groups_are_runs(&moved(&row, 0, 1, true, None)));
+        assert!(!groups_are_runs(&moved(&row, 4, 1, true, Some(2))));
+        assert!(!groups_are_runs(&moved(&row, 0, 4, true, Some(1))));
     }
 }
