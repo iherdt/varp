@@ -68,12 +68,25 @@ const HISTORY_END: &[u8] = b"\n{\"varp\":\"history\"}\n";
 /// records that have a `uuid` (the conversation; the others are bookkeeping
 /// that `transcript` passes over), without the long runs of encoded data in
 /// them (pictures, signatures; `perl` does that ten times faster than `sed`,
-/// so it is used where there is one); then an empty line and the
+/// so it is used where there is one). Where there is a `perl`, every one of
+/// these lines has its place in the file in front of it, as a number and a
+/// tab, and a line `{"varp":"start"}` with the place the look began at comes
+/// first: with that, the part before can be asked for later ([`PAGE`]).
+/// Then an empty line and the
 /// line [`HISTORY_END`]; then every byte the file grows by, as it is. A line
 /// that is being written at that moment is waited for, for a second at most.
 /// Ends with status 43 when no id comes and 44 when the session has no file
 /// there. (No single quote in here: it is sent inside a pair.)
-const FEED: &str = r#"bare() { if command -v perl >/dev/null 2>&1; then perl -pe "s/[A-Za-z0-9+\/=]{200,}//g"; elif echo aaa | sed -E "s/a{2,}//" >/dev/null 2>&1; then LC_ALL=C sed -E "s/[A-Za-z0-9+\/=]{200,}//g"; else cat; fi; }; { @LIST@; echo; echo ==listed==; } >&2; read id || exit 43; [ -n "$id" ] || exit 43; f=$(ls -t "$HOME"/.claude/projects/*/"$id".jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; s=$(wc -c < "$f" | tr -d " "); i=0; while [ "$s" -gt 0 ] && [ $i -lt 20 ] && [ "$(tail -c +$s "$f" | head -c 1 | wc -l | tr -d " ")" != 1 ]; do sleep 0.05; i=$((i+1)); s=$(wc -c < "$f" | tr -d " "); done; start=1; if [ "$s" -gt @LIMIT@ ]; then l=$(tail -c +$((s - @LIMIT@ + 1)) "$f" | head -n 1 | wc -c | tr -d " "); start=$((s - @LIMIT@ + l + 1)); fi; n=$((s - start + 1)); if [ "$n" -gt 0 ]; then tail -c +$start "$f" | head -c $n | LC_ALL=C grep -F "\"uuid\":\"" | bare; fi; echo; echo "{\"varp\":\"history\"}"; exec tail -c +$((s + 1)) -f "$f""#;
+const FEED: &str = r#"bare() { if command -v perl >/dev/null 2>&1; then perl -pe "s/[A-Za-z0-9+\/=]{200,}//g"; elif echo aaa | sed -E "s/a{2,}//" >/dev/null 2>&1; then LC_ALL=C sed -E "s/[A-Za-z0-9+\/=]{200,}//g"; else cat; fi; }; { @LIST@; echo; echo ==listed==; } >&2; read id || exit 43; [ -n "$id" ] || exit 43; f=$(ls -t "$HOME"/.claude/projects/*/"$id".jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; s=$(wc -c < "$f" | tr -d " "); i=0; while [ "$s" -gt 0 ] && [ $i -lt 20 ] && [ "$(tail -c +$s "$f" | head -c 1 | wc -l | tr -d " ")" != 1 ]; do sleep 0.05; i=$((i+1)); s=$(wc -c < "$f" | tr -d " "); done; start=1; if [ "$s" -gt @LIMIT@ ]; then l=$(tail -c +$((s - @LIMIT@ + 1)) "$f" | head -n 1 | wc -c | tr -d " "); start=$((s - @LIMIT@ + l + 1)); fi; n=$((s - start + 1)); if command -v perl >/dev/null 2>&1; then if [ "$n" -gt 0 ]; then tail -c +$start "$f" | head -c $n; fi | perl -ne "BEGIN{\$o=$((start - 1)); print \$o,qq(\\t{\"varp\":\"start\"}\\n)} \$l=length(\$_); if(index(\$_,q(\"uuid\":\"))>=0){s/[A-Za-z0-9+\/=]{200,}//g; print \$o,qq(\\t),\$_} \$o+=\$l"; elif [ "$n" -gt 0 ]; then tail -c +$start "$f" | head -c $n | LC_ALL=C grep -F "\"uuid\":\"" | bare; fi; echo; echo "{\"varp\":\"history\"}"; exec tail -c +$((s + 1)) -f "$f""#;
+
+/// The lines of the session `@ID@` that begin at the place `@FROM@` or later
+/// and before `@BEFORE@`, as [`FEED`] sends its history: the records of the
+/// conversation without their encoded data, each with its place in front.
+/// The first line is the place of the first line looked at, the last one
+/// [`PAGE_END`]. Status 44 when the session has no file there, 47 without a
+/// `perl`. (No single quote in here: it is sent inside a pair.)
+const PAGE: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; command -v perl >/dev/null 2>&1 || exit 47; exec perl -e "open(F,q(<),\$ARGV[0]) or exit 44; binmode(F); \$o=@FROM@; if(\$o>0){seek(F,\$o-1,0); \$_=<F>; \$o+=length(\$_)-1 if defined(\$_)} print \$o,qq(\\n); while(\$o<@BEFORE@ and defined(\$_=<F>)){\$l=length(\$_); last unless /\\n\\z/; if(index(\$_,q(\"uuid\":\"))>=0){s/[A-Za-z0-9+\/=]{200,}//g; print \$o,qq(\\t),\$_} \$o+=\$l} print qq(==page==\\n)" "$f""#;
+const PAGE_END: &str = "==page==";
 
 /// How long a connection to a far machine is kept for the next call, in
 /// seconds, and how long a call over a kept connection may take to list the
@@ -460,6 +473,48 @@ pub(super) fn put(route: &Route, path: &Path) -> Option<String> {
     put_path(&printed(command, PUT_TIMEOUT)?, bytes)
 }
 
+fn page_script(id: &str, from: u64, before: u64) -> String {
+    PAGE.replace("@ID@", id)
+        .replace("@FROM@", &from.to_string())
+        .replace("@BEFORE@", &before.to_string())
+}
+
+/// What [`PAGE`] printed, as `transcript::lines_between` answers.
+fn page_lines(printed: &str) -> Option<(u64, Vec<(u64, Vec<u8>)>)> {
+    let body = printed.strip_suffix('\n')?.strip_suffix(PAGE_END)?;
+    let (first, body) = body.split_once('\n')?;
+    let first = first.parse().ok()?;
+    let mut lines = Vec::new();
+    for line in body.split_inclusive('\n') {
+        let (place, record) = line.split_once('\t')?;
+        lines.push((place.parse().ok()?, record.as_bytes().to_vec()));
+    }
+    Some((first, lines))
+}
+
+/// The lines of the session `id` on the far machine between two places of
+/// its file (see `transcript::lines_between`). `None` when the machine does
+/// not answer, has no `perl`, or no file for that session.
+pub(super) fn lines_between(
+    route: &Route,
+    id: &str,
+    from: u64,
+    before: u64,
+) -> Option<(u64, Vec<(u64, Vec<u8>)>)> {
+    if !transcript::valid_id(id) {
+        return None;
+    }
+    let script = page_script(id, from, before);
+    // As for the list of sessions: a call that fails says nothing about the
+    // kept connection, over which the conversation is followed.
+    let printed = reach(route, false, |options, _| {
+        let options = [options, &["-o", "Compression=yes"]].concat();
+        printed(ssh_with(route, &script, &options), HISTORY_TIMEOUT).ok_or(Missing::Machine)
+    })
+    .ok()?;
+    page_lines(&printed)
+}
+
 fn feed_script() -> String {
     FEED.replace("@LIST@", LIST)
         .replace("@LIMIT@", &HISTORY_BYTES.to_string())
@@ -798,6 +853,7 @@ mod tests {
         assert!(!LIST.contains('\''));
         assert!(!put_script("a.jpg").unwrap().contains('\''));
         assert!(!feed_script().contains('\''));
+        assert!(!page_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29", 1, 2).contains('\''));
     }
 
     /// Runs the script with this machine's own shell in the home folder
@@ -878,10 +934,17 @@ mod tests {
             assert!(Instant::now() < deadline, "the history did not arrive");
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Five whole lines fit, and the last line without what it carried.
-        let history = format!(
-            "{}{{\"uuid\":\"u\",\"data\":\"\",\"n\":\"last\"}}\n\n{{\"varp\":\"history\"}}\n",
-            line.repeat(5)
+        // Five whole lines fit, and the last line without what it carried;
+        // each with its place in the file in front, after the line that says
+        // where the look began.
+        let long = line.len();
+        let mut history = format!("{long}\t{{\"varp\":\"start\"}}\n");
+        for index in 1..=5 {
+            history += &format!("{}\t{line}", index * long);
+        }
+        history += &format!(
+            "{}\t{{\"uuid\":\"u\",\"data\":\"\",\"n\":\"last\"}}\n\n{{\"varp\":\"history\"}}\n",
+            6 * long + 29
         );
         let copy = std::fs::read(&path).unwrap();
         assert_eq!(copy.len(), history.len());
@@ -895,6 +958,40 @@ mod tests {
         }
         let copy = std::fs::read(&path).unwrap();
         assert!(copy.ends_with(b"{\"varp\":\"history\"}\n{\"n\":\"new\"}\n"));
+
+        // The part before, asked for by places: the whole lines that begin in
+        // there, and where the first of them is.
+        let page = |from: usize, before: usize| {
+            let mut call = Command::new("/bin/sh");
+            call.args(["-c", &page_script(id, from as u64, before as u64)])
+                .env("HOME", &home)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            page_lines(&printed(call, Duration::from_secs(10)).unwrap()).unwrap()
+        };
+        let (first, lines) = page(0, long);
+        assert_eq!(first, 0);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, 0);
+        assert!(lines[0].1 == line.as_bytes());
+        // From inside the first line on: it belongs to what is before.
+        let (first, lines) = page(10, 2 * long + 5);
+        assert_eq!(first, long as u64);
+        assert_eq!(
+            lines.iter().map(|(place, _)| *place).collect::<Vec<_>>(),
+            vec![long as u64, 2 * long as u64]
+        );
+        // From the start of a line on: that line is there.
+        let (first, lines) = page(long, long + 1);
+        assert_eq!((first, lines.len()), (long as u64, 1));
+        // Nothing begins in a stretch inside one line.
+        let (first, lines) = page(10, 20);
+        assert_eq!((first, lines.len()), (long as u64, 0));
+        // Bookkeeping is passed over, the encoded data is gone.
+        let (_, lines) = page(6 * long, 7 * long);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, (6 * long + 29) as u64);
+        assert!(lines[0].1 == b"{\"uuid\":\"u\",\"data\":\"\",\"n\":\"last\"}\n");
 
         let _ = child.kill();
         let _ = child.wait();
@@ -922,10 +1019,13 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(std::fs::read(&path).unwrap(), HISTORY_END);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [b"0\t{\"varp\":\"start\"}\n", HISTORY_END].concat()
+        );
         written.write_all(b"{\"n\":\"first\"}\n").unwrap();
         written.flush().unwrap();
-        while std::fs::metadata(&path).unwrap().len() < (HISTORY_END.len() + 14) as u64 {
+        while std::fs::metadata(&path).unwrap().len() < (HISTORY_END.len() + 19 + 14) as u64 {
             assert!(Instant::now() < deadline, "the first line did not arrive");
             std::thread::sleep(Duration::from_millis(20));
         }
