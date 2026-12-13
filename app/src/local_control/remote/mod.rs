@@ -50,6 +50,8 @@ use std::collections::HashMap;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -165,7 +167,10 @@ impl RemoteBridgeServer {
     }
 
     fn stop(&mut self) {
-        self.runtime = None;
+        // Not waited for: a call to another machine may still be on its way.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
         if let Some(path) = self.socket_path.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -212,6 +217,9 @@ impl RemoteBridgeServer {
 
 impl Drop for RemoteBridgeServer {
     fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
         if let Some(path) = self.socket_path.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -251,6 +259,8 @@ struct ConnectionTasks {
     uploads: HashMap<String, files::Upload>,
     /// The look for the sessions the panes show, while it runs.
     sessions: Option<tokio::task::JoinHandle<()>>,
+    /// Asked again while that look ran: it looks once more when it is done.
+    sessions_again: Arc<AtomicBool>,
 }
 
 impl Drop for ConnectionTasks {
@@ -422,21 +432,39 @@ async fn handle_request(
         // Answered at once; what is found follows as an event, since other
         // machines may have to be asked and the client goes on meanwhile.
         "sessions" => {
-            if let Some(task) = tasks.sessions.take() {
-                task.abort();
+            // A look that still runs is left to finish, and looks once more
+            // afterwards: a look that is cut short by every new question
+            // never answers when one machine is slow, and the part of it that
+            // asks other machines cannot be cut short at all.
+            if tasks
+                .sessions
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+            {
+                tasks.sessions_again.store(true, Ordering::Relaxed);
+                return Ok(json!({}));
             }
+            tasks.sessions_again.store(false, Ordering::Relaxed);
             let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
+            let again = tasks.sessions_again.clone();
             tasks.sessions = Some(tokio::spawn(async move {
-                let Ok(panes) = spawner.spawn(|_, ctx| shown::panes(ctx)).await else {
-                    return;
-                };
-                let Ok(found) = tokio::task::spawn_blocking(move || shown::places(panes)).await
-                else {
-                    return;
-                };
-                let _ = out_tx
-                    .send(format!(r#"{{"event":"sessions","data":{found}}}"#))
-                    .await;
+                loop {
+                    let Ok(panes) = spawner.spawn(|_, ctx| shown::panes(ctx)).await else {
+                        return;
+                    };
+                    let Ok(found) = tokio::task::spawn_blocking(move || shown::places(panes)).await
+                    else {
+                        return;
+                    };
+                    if out_tx
+                        .send(format!(r#"{{"event":"sessions","data":{found}}}"#))
+                        .await
+                        .is_err()
+                        || !again.swap(false, Ordering::Relaxed)
+                    {
+                        return;
+                    }
+                }
             }));
             Ok(json!({}))
         }
