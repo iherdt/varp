@@ -97,17 +97,24 @@ pub(super) async fn open(
                     None => {
                         // Not a session of this Mac. The pane may show one of
                         // the machine it is connected to.
-                        let none =
-                            || OpError::not_found("no Claude Code session was found in this pane");
-                        let name = rows
-                            .iter()
-                            .rev()
-                            .find_map(|row| sessions::name_in_border(row))
-                            .ok_or_else(none)?;
+                        let name = sessions::name_on_screen(&rows).ok_or_else(|| {
+                            OpError::not_found("no Claude Code session was found in this pane")
+                        })?;
                         let route = shell
                             .and_then(|shell| far::route(shell, &processes, far::args_of))
-                            .ok_or_else(none)?;
-                        let id = far::session(&route, name).ok_or_else(none)?;
+                            .ok_or_else(|| {
+                                OpError::not_found(format!(
+                                    "the session {name} does not run on this Mac, and the pane \
+                                     shows no ssh or mosh connection to follow"
+                                ))
+                            })?;
+                        let id = far::session(&route, &name).ok_or_else(|| {
+                            OpError::not_found(format!(
+                                "no running session {name} was found on the machine this pane \
+                                 is connected to (this Mac must be able to log in there with \
+                                 ssh without a password)"
+                            ))
+                        })?;
                         let feed = far::feed(&route, &id).ok_or_else(|| {
                             OpError::not_found("that session has no file on its machine")
                         })?;
