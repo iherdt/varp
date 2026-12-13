@@ -107,7 +107,7 @@ pub(super) fn route(
 /// The command line of a process, as `ps` shows it.
 pub(super) fn args_of(pid: u32) -> Option<String> {
     let output = Command::new("/bin/ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
         .output()
         .ok()?;
     let args = String::from_utf8_lossy(&output.stdout).trim().to_owned();

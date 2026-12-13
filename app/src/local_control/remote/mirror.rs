@@ -160,7 +160,7 @@ fn mode_bytes(model: &TerminalModel) -> String {
     out
 }
 
-/// The rows a full-screen program shows, as text. Empty for a shell at its prompt.
+/// The rows a full-screen program shows, as plain text. Empty for a shell at its prompt.
 pub(super) fn screen_rows(model: &TerminalModel) -> Vec<String> {
     if !model.is_alt_screen_active() {
         return Vec::new();
@@ -177,7 +177,7 @@ pub(super) fn screen_rows(model: &TerminalModel) -> Vec<String> {
             grid.bounds_to_string(
                 Point::new(row, 0),
                 Point::new(row, columns - 1),
-                true,
+                false, /* include_esc_sequences */
                 RespectObfuscatedSecrets::No,
                 false,
                 RespectDisplayedOutput::No,
