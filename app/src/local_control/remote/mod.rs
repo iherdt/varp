@@ -37,6 +37,7 @@
 //! the same protected setting and never listens on the network.
 
 mod chat;
+mod far;
 mod files;
 mod mirror;
 mod ops;
