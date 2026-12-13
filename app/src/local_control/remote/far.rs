@@ -7,29 +7,41 @@
 //!
 //! 1. The `ssh` or `mosh-client` process in the pane says where the pane is
 //!    connected to (the destination and the ssh options it was started with).
-//! 2. One `ssh` call there lists Claude Code's records of running sessions
+//! 2. One `ssh` call there does the rest, so that the other machine is logged
+//!    in to once. It first lists Claude Code's records of running sessions
 //!    (`~/.claude/sessions/*.json`) and the running processes. The session is
-//!    the one whose name is drawn in the border of the prompt on the screen.
-//! 3. A second `ssh` call sends the end of that session's file and then every
-//!    line that is added to it (`tail -f`), into a file in the temporary
-//!    folder here. `transcript` and `chat` read that copy as they read a
-//!    session file of this Mac. The copy and the `ssh` process go away with
-//!    the [`Feed`].
+//!    the one whose name is drawn in the border of the prompt on the screen;
+//!    its id is sent back to the same call.
+//! 3. The call then sends the end of that session's file and after it every
+//!    line that is added (`tail -f`), into a file in the temporary folder
+//!    here. `transcript` and `chat` read that copy as they read a session
+//!    file of this Mac. The copy and the `ssh` process go away with the
+//!    [`Feed`]. The end of the file is sent without the pictures and other
+//!    encoded data in it, which nothing here reads and which are most of its
+//!    bytes, and the connection is compressed: a conversation opens in the
+//!    time of a few hundred kilobytes, not of several megabytes.
+//!
+//! Logging in is what takes longest then, so the connection such a call makes
+//! is kept for some minutes (ssh's own connection sharing, with its socket in
+//! `~/.varp/far`): the next conversation on the same machine opens over it
+//! without logging in again. A kept connection that does not answer is given
+//! up and the call is made afresh.
 //!
 //! A file a client hands over for such a pane (see `files`) is passed on the
 //! same way, into `~/.varp/uploads` on the other machine: that is where the
 //! session can read it. It is the only thing written there.
 //!
 //! Nothing is installed on the other machine: it needs a POSIX shell, `ps`,
-//! `tail`, `head`, `wc` and `find`. `ssh` runs in batch mode, so it only
+//! `tail`, `head`, `wc`, `grep` and `find`, and to leave the encoded data out
+//! `perl` or a `sed` that knows `-E` (without either it is sent along). `ssh` runs in batch mode, so it only
 //! works where the person can already log in without typing a password, and
 //! never asks for one.
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -40,9 +52,33 @@ use super::transcript;
 
 const SSH: &str = "/usr/bin/ssh";
 
-/// How much of the end of the session file is sent first. Less than what
+/// How much of the end of the session file is looked at first. Less than what
 /// `transcript::history` reads, so that it reads all of the copy.
 const HISTORY_BYTES: u64 = 5_500_000;
+
+/// The line that follows the history in the copy of a far session's file (see
+/// [`FEED`]), with the end of the line before it.
+const HISTORY_END: &[u8] = b"\n{\"varp\":\"history\"}\n";
+
+/// One call for a far session's conversation. It answers [`LIST`] and the line
+/// [`LISTED`] where errors go, and waits for the id of the session that is
+/// wanted, on a line. For that session it then sends the end of its file from
+/// the start of a line on, out of at most `@LIMIT@` bytes of the file: the
+/// records that have a `uuid` (the conversation; the others are bookkeeping
+/// that `transcript` passes over), without the long runs of encoded data in
+/// them (pictures, signatures; `perl` does that ten times faster than `sed`,
+/// so it is used where there is one); then an empty line and the
+/// line [`HISTORY_END`]; then every byte the file grows by, as it is. A line
+/// that is being written at that moment is waited for, for a second at most.
+/// Ends with status 43 when no id comes and 44 when the session has no file
+/// there. (No single quote in here: it is sent inside a pair.)
+const FEED: &str = r#"bare() { if command -v perl >/dev/null 2>&1; then perl -pe "s/[A-Za-z0-9+\/=]{200,}//g"; elif echo aaa | sed -E "s/a{2,}//" >/dev/null 2>&1; then LC_ALL=C sed -E "s/[A-Za-z0-9+\/=]{200,}//g"; else cat; fi; }; { @LIST@; echo; echo ==listed==; } >&2; read id || exit 43; [ -n "$id" ] || exit 43; f=$(ls -t "$HOME"/.claude/projects/*/"$id".jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; s=$(wc -c < "$f" | tr -d " "); i=0; while [ "$s" -gt 0 ] && [ $i -lt 20 ] && [ "$(tail -c +$s "$f" | head -c 1 | wc -l | tr -d " ")" != 1 ]; do sleep 0.05; i=$((i+1)); s=$(wc -c < "$f" | tr -d " "); done; start=1; if [ "$s" -gt @LIMIT@ ]; then l=$(tail -c +$((s - @LIMIT@ + 1)) "$f" | head -n 1 | wc -c | tr -d " "); start=$((s - @LIMIT@ + l + 1)); fi; n=$((s - start + 1)); if [ "$n" -gt 0 ]; then tail -c +$start "$f" | head -c $n | LC_ALL=C grep -F "\"uuid\":\"" | bare; fi; echo; echo "{\"varp\":\"history\"}"; exec tail -c +$((s + 1)) -f "$f""#;
+
+/// How long a connection to a far machine is kept for the next call, in
+/// seconds, and how long a call over a kept connection may take to list the
+/// sessions before it is made afresh.
+const SHARED_SECONDS: u32 = 300;
+const SHARED_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the list of sessions may take, and the first part of the file.
 const LIST_TIMEOUT: Duration = Duration::from_secs(12);
@@ -50,8 +86,10 @@ const HISTORY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long passing a file on may take (64 MB at most).
 const PUT_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// The line between the records and the process ids in the answer to [`LIST`].
+/// The line between the records and the process ids in the answer to [`LIST`],
+/// and the line after them.
 const RUNNING: &str = "==running==";
+const LISTED: &str = "==listed==";
 
 /// Every record of a running session, one per line, then the ids of the
 /// running processes. (No single quote in here: it is sent inside a pair.)
@@ -71,6 +109,20 @@ pub(super) struct Route(pub Vec<String>);
 pub(super) struct Feed {
     child: Child,
     path: PathBuf,
+    /// Where the call was told which session is wanted; held for as long as
+    /// the call runs.
+    input: Option<ChildStdin>,
+}
+
+/// Why the conversation of a far session did not open.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Missing {
+    /// The machine did not answer.
+    Machine,
+    /// It runs no session of that name, or several.
+    Session,
+    /// The session has no file there.
+    File,
 }
 
 impl Feed {
@@ -238,9 +290,15 @@ fn mosh_route(args: &str) -> Option<Route> {
 }
 
 fn ssh(route: &Route, script: &str) -> Command {
+    ssh_with(route, script, &[])
+}
+
+/// As [`ssh`], with more options of this module's own in front.
+fn ssh_with(route: &Route, script: &str, options: &[&str]) -> Command {
     debug_assert!(!script.contains('\''));
     let mut command = Command::new(SSH);
     command
+        .args(options)
         .args([
             "-T",
             "-o",
@@ -296,17 +354,6 @@ fn named_sessions(listing: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// The id of the one running session called `name` on the far machine. `None`
-/// when the machine does not answer, or has no such session or several.
-pub(super) fn session(route: &Route, name: &str) -> Option<String> {
-    let listing = printed(ssh(route, LIST), LIST_TIMEOUT)?;
-    let mut found = named_sessions(&listing, name).into_iter();
-    match (found.next(), found.next()) {
-        (Some(id), None) if transcript::valid_id(&id) => Some(id),
-        _ => None,
-    }
-}
-
 /// What a call prints. `None` when it fails or takes longer than `timeout`.
 fn printed(mut command: Command, timeout: Duration) -> Option<String> {
     let (file, path) = temporary_file("out").ok()?;
@@ -360,55 +407,157 @@ pub(super) fn put(route: &Route, path: &Path) -> Option<String> {
     put_path(&printed(command, PUT_TIMEOUT)?, bytes)
 }
 
-/// Sends, for the session `id`: the number of bytes of history that follow
-/// (a line of its own), that history from the start of a line on, and then
-/// every byte the file grows by. Ends with status 44 when the session has no
-/// file there.
-fn feed_script(id: &str) -> String {
-    format!(
-        r#"f=$(ls -t "$HOME"/.claude/projects/*/{id}.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; s=$(wc -c < "$f" | tr -d " "); start=1; if [ "$s" -gt {HISTORY_BYTES} ]; then l=$(tail -c {HISTORY_BYTES} "$f" | head -n 1 | wc -c | tr -d " "); start=$((s - {HISTORY_BYTES} + l + 1)); fi; echo $((s - start + 1)); exec tail -c +$start -f "$f""#
-    )
+fn feed_script() -> String {
+    FEED.replace("@LIST@", LIST)
+        .replace("@LIMIT@", &HISTORY_BYTES.to_string())
 }
 
-/// How many bytes the copy holds once the history is in: the first line says
-/// how many follow it. `None` while that line is not there yet.
-fn history_end(path: &Path) -> Option<u64> {
-    let mut start = [0u8; 32];
-    let count = File::open(path).ok()?.read(&mut start).ok()?;
-    let line = start[..count].iter().position(|byte| *byte == b'\n')?;
-    let bytes: u64 = std::str::from_utf8(&start[..line]).ok()?.parse().ok()?;
-    Some(line as u64 + 1 + bytes)
+/// Whether the copy holds the whole history: the line that ends it is there.
+/// `seen` is how far the copy has been looked through.
+fn history_here(path: &Path, seen: &mut u64) -> bool {
+    let from = seen.saturating_sub(HISTORY_END.len() as u64);
+    let mut added = Vec::new();
+    let read = File::open(path).and_then(|mut file| {
+        file.seek(SeekFrom::Start(from))?;
+        file.read_to_end(&mut added)
+    });
+    if read.is_err() {
+        return false;
+    }
+    *seen = from + added.len() as u64;
+    added
+        .windows(HISTORY_END.len())
+        .any(|part| part == HISTORY_END)
 }
 
-/// Starts the copy of the far session's file and waits until its history is
-/// here. `None` when the machine does not answer or has no file for it.
-pub(super) fn feed(route: &Route, id: &str) -> Option<Feed> {
-    if !transcript::valid_id(id) {
+/// What the call has listed so far, once the whole list is there.
+fn listed(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let (listing, _) = text.split_once(LISTED)?;
+    Some(listing.to_owned())
+}
+
+/// Where the socket of the connection that calls over `route` share is, when
+/// there is a place for it.
+fn shared_socket(route: &Route) -> Option<String> {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let dir = PathBuf::from(std::env::var_os("HOME")?)
+        .join(".varp")
+        .join("far");
+    let place = dir.to_str()?;
+    // A socket's path is short, and ssh adds to it while it makes one; the
+    // value of an option cannot hold a blank, and `%` means something in it.
+    if place.len() > 60 || place.contains(|c: char| c.is_whitespace() || c == '"' || c == '%') {
         return None;
     }
-    let (file, path) = temporary_file("feed").ok()?;
-    let child = match ssh(route, &feed_script(id)).stdout(file).spawn() {
+    std::fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    route.0.hash(&mut hasher);
+    Some(format!("{place}/{:016x}", hasher.finish()))
+}
+
+/// Finds the one running session called `name` on the far machine, starts
+/// the copy of its file and waits until its history is here. Answers the
+/// session's id with the copy.
+pub(super) fn open(route: &Route, name: &str) -> Result<(String, Feed), Missing> {
+    if let Some(socket) = shared_socket(route) {
+        let path = format!("ControlPath={socket}");
+        let keep = format!("ControlPersist={SHARED_SECONDS}");
+        let options = ["-o", "ControlMaster=auto", "-o", &path, "-o", &keep];
+        match open_with(route, name, &options, SHARED_LIST_TIMEOUT) {
+            // The kept connection is of no use (any more): it is told to end
+            // and its socket goes, so that the next call makes a new one. This
+            // call is made on a connection of its own.
+            Err(Missing::Machine) => {
+                let mut close = Command::new(SSH);
+                close
+                    .args(options)
+                    .args(["-O", "exit"])
+                    .args(&route.0)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = printed(close, Duration::from_secs(1));
+                let _ = std::fs::remove_file(&socket);
+            }
+            other => return other,
+        }
+    }
+    open_with(route, name, &["-o", "ControlPath=none"], LIST_TIMEOUT)
+}
+
+fn open_with(
+    route: &Route,
+    name: &str,
+    options: &[&str],
+    list_timeout: Duration,
+) -> Result<(String, Feed), Missing> {
+    let (file, path) = temporary_file("feed").map_err(|_| Missing::Machine)?;
+    let Ok((list, list_path)) = temporary_file("list") else {
+        let _ = std::fs::remove_file(&path);
+        return Err(Missing::Machine);
+    };
+    // Compressed: what is sent is text, and several times smaller that way.
+    let options = [options, &["-o", "Compression=yes"]].concat();
+    let mut call = ssh_with(route, &feed_script(), &options);
+    let child = match call.stdin(Stdio::piped()).stdout(file).stderr(list).spawn() {
         Ok(child) => child,
         Err(_) => {
             let _ = std::fs::remove_file(&path);
-            return None;
+            let _ = std::fs::remove_file(&list_path);
+            return Err(Missing::Machine);
         }
     };
-    let mut feed = Feed { child, path };
+    let mut feed = Feed {
+        child,
+        path,
+        input: None,
+    };
+    let deadline = Instant::now() + list_timeout;
+    let listing = loop {
+        if let Some(listing) = listed(&list_path) {
+            break Some(listing);
+        }
+        if Instant::now() >= deadline || !matches!(feed.child.try_wait(), Ok(None)) {
+            // The call may have ended right after its last line.
+            break listed(&list_path);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = std::fs::remove_file(&list_path);
+    let mut found = named_sessions(&listing.ok_or(Missing::Machine)?, name).into_iter();
+    let id = match (found.next(), found.next()) {
+        (Some(id), None) if transcript::valid_id(&id) => id,
+        _ => return Err(Missing::Session),
+    };
+    let mut input = feed.child.stdin.take().ok_or(Missing::Machine)?;
+    writeln!(input, "{id}")
+        .and_then(|()| input.flush())
+        .map_err(|_| Missing::Machine)?;
+    feed.input = Some(input);
+
     let deadline = Instant::now() + HISTORY_TIMEOUT;
+    let mut seen = 0;
     loop {
-        let size = std::fs::metadata(&feed.path).map_or(0, |meta| meta.len());
-        match history_end(&feed.path) {
-            Some(end) if size >= end => return Some(feed),
-            // Slow, but coming: what is still missing arrives as new lines.
-            Some(_) if Instant::now() >= deadline => return Some(feed),
-            _ => {}
+        if history_here(&feed.path, &mut seen) {
+            return Ok((id, feed));
+        }
+        let late = Instant::now() >= deadline;
+        // Slow, but coming: what is still missing arrives as new lines.
+        if late && seen > 0 {
+            return Ok((id, feed));
         }
         // The call ended (no such file, no connection) or nothing came.
-        if !matches!(feed.child.try_wait(), Ok(None)) || Instant::now() >= deadline {
-            return None;
+        if late || !matches!(feed.child.try_wait(), Ok(None)) {
+            return Err(Missing::File);
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -556,12 +705,55 @@ mod tests {
     fn the_scripts_fit_between_single_quotes() {
         assert!(!LIST.contains('\''));
         assert!(!put_script("a.jpg").unwrap().contains('\''));
-        assert!(!feed_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29").contains('\''));
+        assert!(!feed_script().contains('\''));
     }
 
-    /// The scripts themselves, run by this machine's own shell on a session
-    /// file made for the test: the history starts at a line, its length is
-    /// announced, and what is added later follows.
+    /// Runs the script with this machine's own shell in the home folder
+    /// `home`, waits for its list and asks for the session `id`. Answers the
+    /// call, the copy it writes, and its input.
+    fn started(home: &Path, id: &str) -> (Child, PathBuf, ChildStdin) {
+        let sessions = home.join(".claude").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("1.json"),
+            format!(
+                "{{\"pid\":{},\"sessionId\":\"{id}\",\"name\":\"WORK\"}}",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let (out, path) = temporary_file("test").unwrap();
+        let (list, list_path) = temporary_file("test-list").unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", &feed_script()])
+            .env("HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(out)
+            .stderr(list)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let listing = loop {
+            if let Some(listing) = listed(&list_path) {
+                break listing;
+            }
+            assert!(Instant::now() < deadline, "the list did not arrive");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = std::fs::remove_file(&list_path);
+        // The record of the session, and this process among the running ones.
+        assert_eq!(named_sessions(&listing, "WORK"), vec![id.to_owned()]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{id}").unwrap();
+        input.flush().unwrap();
+        (child, path, input)
+    }
+
+    /// The script itself, run by this machine's own shell on a session file
+    /// made for the test: the history starts at a line and comes without the
+    /// encoded data, the line that ends it follows, and then what is added
+    /// later.
     #[test]
     fn the_feed_sends_the_history_and_what_follows() {
         use std::io::Write as _;
@@ -571,45 +763,85 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let id = "0cf8fd38-3e6b-49d2-a58f-d901af602c29";
         let file = project.join(format!("{id}.jsonl"));
-        let line = format!("{{\"n\":\"{}\"}}\n", "x".repeat(1_000_000));
+        let line = format!("{{\"uuid\":\"u\",\"n\":\"{}\"}}\n", "x.".repeat(500_000));
         let mut written = std::fs::File::create(&file).unwrap();
-        for _ in 0..7 {
+        for _ in 0..6 {
             written.write_all(line.as_bytes()).unwrap();
         }
+        // Bookkeeping between the records of the conversation is left out.
+        written
+            .write_all(b"{\"type\":\"api-request\",\"n\":1}\n")
+            .unwrap();
+        let picture = format!(
+            "{{\"uuid\":\"u\",\"data\":\"{}\",\"n\":\"last\"}}\n",
+            "iVBORw0KGgo+/A9=".repeat(20_000)
+        );
+        written.write_all(picture.as_bytes()).unwrap();
         written.flush().unwrap();
 
-        let (out, path) = temporary_file("test").unwrap();
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", &feed_script(id)])
-            .env("HOME", &home)
-            .stdin(Stdio::null())
-            .stdout(out)
-            .spawn()
-            .unwrap();
+        let (mut child, path, _input) = started(&home, id);
         let deadline = Instant::now() + Duration::from_secs(10);
-        let end = loop {
-            if let Some(end) = history_end(&path) {
-                if std::fs::metadata(&path).unwrap().len() >= end {
-                    break end;
-                }
-            }
+        let mut seen = 0;
+        while !history_here(&path, &mut seen) {
             assert!(Instant::now() < deadline, "the history did not arrive");
             std::thread::sleep(Duration::from_millis(20));
-        };
-        // Five whole lines fit into the history.
-        let header = format!("{}\n", 5 * line.len());
-        assert_eq!(end, (header.len() + 5 * line.len()) as u64);
+        }
+        // Five whole lines fit, and the last line without what it carried.
+        let history = format!(
+            "{}{{\"uuid\":\"u\",\"data\":\"\",\"n\":\"last\"}}\n\n{{\"varp\":\"history\"}}\n",
+            line.repeat(5)
+        );
+        let copy = std::fs::read(&path).unwrap();
+        assert_eq!(copy.len(), history.len());
+        assert!(copy == history.as_bytes());
 
         written.write_all(b"{\"n\":\"new\"}\n").unwrap();
         written.flush().unwrap();
-        while std::fs::metadata(&path).unwrap().len() < end + 12 {
+        while std::fs::metadata(&path).unwrap().len() < (history.len() + 12) as u64 {
             assert!(Instant::now() < deadline, "the new line did not arrive");
             std::thread::sleep(Duration::from_millis(20));
         }
         let copy = std::fs::read(&path).unwrap();
-        assert!(copy.starts_with(format!("{header}{{\"n\":\"x").as_bytes()));
-        assert!(copy.ends_with(b"x\"}\n{\"n\":\"new\"}\n"));
+        assert!(copy.ends_with(b"{\"varp\":\"history\"}\n{\"n\":\"new\"}\n"));
 
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An empty session file, and one whose last line is still being written.
+    #[test]
+    fn the_feed_of_a_short_file() {
+        use std::io::Write as _;
+
+        let home = std::env::temp_dir().join(format!("varp-far-short-{}", std::process::id()));
+        let project = home.join(".claude").join("projects").join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let id = "1cf8fd38-3e6b-49d2-a58f-d901af602c29";
+        let mut written = std::fs::File::create(project.join(format!("{id}.jsonl"))).unwrap();
+        let (mut child, path, _input) = started(&home, id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = 0;
+        while !history_here(&path, &mut seen) {
+            assert!(
+                Instant::now() < deadline,
+                "the end of the history did not arrive"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), HISTORY_END);
+        written.write_all(b"{\"n\":\"first\"}\n").unwrap();
+        written.flush().unwrap();
+        while std::fs::metadata(&path).unwrap().len() < (HISTORY_END.len() + 14) as u64 {
+            assert!(Instant::now() < deadline, "the first line did not arrive");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            std::fs::read(&path)
+                .unwrap()
+                .ends_with(b"}\n{\"n\":\"first\"}\n")
+        );
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);

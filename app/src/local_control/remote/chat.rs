@@ -110,16 +110,20 @@ pub(super) async fn open(
                                      shows no ssh or mosh connection to follow"
                                 ))
                             })?;
-                        let id = far::session(&route, &name).ok_or_else(|| {
-                            OpError::not_found(format!(
-                                "no running session {name} was found on the machine this pane \
-                                 is connected to (this Mac must be able to log in there with \
-                                 ssh without a password)"
-                            ))
-                        })?;
-                        let feed = far::feed(&route, &id).ok_or_else(|| {
-                            OpError::not_found("that session has no file on its machine")
-                        })?;
+                        let (id, feed) =
+                            far::open(&route, &name).map_err(|missing| match missing {
+                                far::Missing::Machine => OpError::not_found(
+                                    "the machine this pane is connected to did not answer (this \
+                                     Mac must be able to log in there with ssh without a password)",
+                                ),
+                                far::Missing::Session => OpError::not_found(format!(
+                                    "no running session {name} was found on the machine this \
+                                     pane is connected to"
+                                )),
+                                far::Missing::File => {
+                                    OpError::not_found("that session has no file on its machine")
+                                }
+                            })?;
                         let history = transcript::history(feed.path()).map_err(unreadable)?;
                         return Ok((id, history, Some(feed)));
                     }
