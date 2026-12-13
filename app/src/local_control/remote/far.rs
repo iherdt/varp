@@ -368,26 +368,43 @@ fn named_sessions(listing: &str, name: &str) -> Vec<String> {
 /// too.
 const SESSIONS_FRESH: Duration = Duration::from_secs(4);
 
+/// How long a far machine that did not answer is not asked again: every try
+/// waits for its timeouts, and a machine that refuses the login would see a
+/// new attempt with every look.
+const SESSIONS_AWAY: Duration = Duration::from_secs(30);
+
 /// The sessions that run on the far machine. `None` when it does not answer.
 /// Asked once for many panes, and again at the earliest after
 /// [`SESSIONS_FRESH`].
 pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
-    static KNOWN: Mutex<Vec<(Route, Instant, Vec<Record>)>> = Mutex::new(Vec::new());
+    static KNOWN: Mutex<Vec<(Route, Instant, Option<Vec<Record>>)>> = Mutex::new(Vec::new());
     if let Ok(mut known) = KNOWN.lock() {
-        known.retain(|(_, at, _)| at.elapsed() < SESSIONS_FRESH);
+        known.retain(|(_, at, records)| at.elapsed() < fresh_for(records.is_some()));
         if let Some((_, _, records)) = known.iter().find(|(at, _, _)| at == route) {
-            return Some(records.clone());
+            return records.clone();
         }
     }
-    let listing = reach(route, |options, timeout| {
+    // A list that takes long says nothing about the kept connection, over
+    // which a conversation may be followed: it is left as it is.
+    let records = reach(route, false, |options, timeout| {
         printed(ssh_with(route, LIST, options), timeout).ok_or(Missing::Machine)
     })
-    .ok()?;
-    let records = running(&listing);
+    .ok()
+    .map(|listing| running(&listing));
     if let Ok(mut known) = KNOWN.lock() {
         known.push((route.clone(), Instant::now(), records.clone()));
     }
-    Some(records)
+    records
+}
+
+/// How long an answer about a far machine's sessions stands: its list for
+/// [`SESSIONS_FRESH`], "it does not answer" for [`SESSIONS_AWAY`].
+fn fresh_for(answered: bool) -> Duration {
+    if answered {
+        SESSIONS_FRESH
+    } else {
+        SESSIONS_AWAY
+    }
 }
 
 /// What a call prints. `None` when it fails or takes longer than `timeout`.
@@ -505,6 +522,7 @@ fn shared_socket(route: &Route) -> Option<String> {
 /// answer.
 fn reach<T>(
     route: &Route,
+    end_kept: bool,
     call: impl Fn(&[&str], Duration) -> Result<T, Missing>,
 ) -> Result<T, Missing> {
     if let Some(socket) = shared_socket(route) {
@@ -526,6 +544,7 @@ fn reach<T>(
             // The kept connection is of no use (any more): it is told to end
             // and its socket goes, so that the next call makes a new one. This
             // call is made on a connection of its own.
+            Err(Missing::Machine) if !end_kept => {}
             Err(Missing::Machine) => {
                 let mut close = Command::new(SSH);
                 close
@@ -547,7 +566,7 @@ fn reach<T>(
 /// the copy of its file and waits until its history is here. Answers the
 /// session's id with the copy.
 pub(super) fn open(route: &Route, name: &str) -> Result<(String, Feed), Missing> {
-    reach(route, |options, timeout| {
+    reach(route, true, |options, timeout| {
         open_with(route, name, options, timeout)
     })
 }
