@@ -255,6 +255,8 @@ struct ConnectionTasks {
     /// Panes this client asked to use its own size. They get their size back
     /// when the client says so or goes away.
     resized: HashMap<String, ops::PaneRef>,
+    /// Where the files of the conversations are that this client has open.
+    chats: HashMap<String, chat::Source>,
     /// Files this client has begun to send.
     uploads: HashMap<String, files::Upload>,
     /// The look for the sessions the panes show, while it runs.
@@ -409,13 +411,30 @@ async fn handle_request(
             if let Some(task) = tasks.subscriptions.remove(&key) {
                 task.abort();
             }
-            let (answer, task) =
+            tasks.chats.remove(&key);
+            let (answer, task, source) =
                 chat::open(target, key.clone(), spawner.clone(), out_tx.clone()).await?;
-            tasks.subscriptions.insert(key, task);
+            tasks.subscriptions.insert(key.clone(), task);
+            tasks.chats.insert(key, source);
             Ok(answer)
+        }
+        "chat.earlier" => {
+            let key = chat::Target::from_args(&request.args)?.key();
+            let before = request
+                .args
+                .get("before")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    OpError::bad_request("before: the place an answer gave as earlier")
+                })?;
+            let source = tasks.chats.get(&key).cloned().ok_or_else(|| {
+                OpError::not_found("that conversation is not open: chat.open comes first")
+            })?;
+            chat::earlier(source, before).await
         }
         "chat.close" => {
             let key = chat::Target::from_args(&request.args)?.key();
+            tasks.chats.remove(&key);
             let was_open = match tasks.subscriptions.remove(&key) {
                 Some(task) => {
                     task.abort();

@@ -2,7 +2,8 @@
 //!
 //! `chat.open` answers with the end of the session's history and then sends
 //! every new item as an event, until `chat.close` or the end of the
-//! connection. The session file is read, never written; see `transcript`.
+//! connection. `chat.earlier` gives the part before what a client has, a page
+//! at a time. The session file is read, never written; see `transcript`.
 //! For a pane that shows a session on another machine, a copy of that
 //! machine's file is read; see `far`.
 
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::ops::PaneRef;
-use super::transcript::{self, History};
+use super::transcript::{self, History, Places};
 use super::{BridgeSpawner, OpError, OpResult, far, mirror, sessions};
 
 /// How often the session file is looked at for new lines.
@@ -70,7 +71,7 @@ pub(super) async fn open(
     key: String,
     spawner: BridgeSpawner,
     out_tx: mpsc::Sender<String>,
-) -> Result<(Value, tokio::task::JoinHandle<()>), OpError> {
+) -> Result<(Value, tokio::task::JoinHandle<()>, Source), OpError> {
     let seen = match &target {
         Target::Session(_) => None,
         Target::Pane(pane) => Some(seen(pane, &spawner).await?),
@@ -124,8 +125,10 @@ pub(super) async fn open(
                                     OpError::not_found("that session has no file on its machine")
                                 }
                             })?;
-                        let history = transcript::history(feed.path()).map_err(unreadable)?;
-                        return Ok((id, history, Some(feed)));
+                        let history =
+                            transcript::history(feed.path(), Places::Marked).map_err(unreadable)?;
+                        let source = Source::Far(route, id.clone());
+                        return Ok((id, history, Some(feed), source));
                     }
                 }
             }
@@ -133,25 +136,61 @@ pub(super) async fn open(
         };
         let path = transcript::session_file(&home, &id)
             .ok_or_else(|| OpError::not_found("that session has no file on this Mac"))?;
-        let history = transcript::history(&path).map_err(unreadable)?;
+        let history = transcript::history(&path, Places::Own).map_err(unreadable)?;
         let session = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_owned();
-        Ok::<_, OpError>((session, history, None))
+        Ok::<_, OpError>((session, history, None, Source::Here(path)))
     })
     .await
     .map_err(|_| OpError::new("unavailable", "the session file could not be read"))??;
-    let (session, mut history, feed) = found;
+    let (session, mut history, feed, source) = found;
     let answer = json!({
         "sub": key,
         "session": session,
         "items": std::mem::take(&mut history.items),
         "meta": history.meta.take(),
+        "earlier": history.earlier,
     });
     let task = tokio::spawn(follow(key, history, feed, out_tx));
-    Ok((answer, task))
+    Ok((answer, task, source))
+}
+
+/// Where the file of an open conversation is: what `chat.earlier` reads.
+#[derive(Clone)]
+pub(super) enum Source {
+    Here(std::path::PathBuf),
+    /// On the machine this road leads to, the session with this id.
+    Far(far::Route, String),
+}
+
+/// `chat.earlier`: the part of the history that ends before the place
+/// `before`, which the answer to `chat.open` or to the last `chat.earlier`
+/// gave as `earlier`.
+pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
+    let page = tokio::task::spawn_blocking(move || match source {
+        Source::Here(path) => transcript::earlier(before, |from, before| {
+            transcript::lines_between(&path, from, before).map_err(|err| {
+                OpError::new(
+                    "unavailable",
+                    format!("the session file could not be read: {err}"),
+                )
+            })
+        }),
+        Source::Far(route, id) => transcript::earlier(before, |from, before| {
+            far::lines_between(&route, &id, from, before).ok_or_else(|| {
+                OpError::new(
+                    "unavailable",
+                    "the machine this session runs on did not give the earlier part",
+                )
+            })
+        }),
+    })
+    .await
+    .map_err(|_| OpError::new("unavailable", "the session file could not be read"))??;
+    Ok(json!({ "items": page.items, "earlier": page.earlier }))
 }
 
 /// `_feed` keeps the copy of a far session's file growing for as long as it
