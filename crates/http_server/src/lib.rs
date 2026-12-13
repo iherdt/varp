@@ -69,7 +69,8 @@ impl HttpServer {
 
     pub fn port() -> u16 {
         match ChannelState::channel() {
-            Channel::Stable => PORT_BASE,
+            // Varp's own port (this fork; see PATCHES.md): 8277 spells "Varp".
+            Channel::Stable => 8277,
             Channel::Preview => PORT_BASE + 1,
             Channel::Dev => PORT_BASE + 2,
             Channel::Local => PORT_BASE + 3,
