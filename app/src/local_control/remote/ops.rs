@@ -49,6 +49,8 @@ const OPERATIONS: &[&str] = &[
     "group.close",
     "tab.pin",
     "tab.unpin",
+    "tab.rename",
+    "tab.move",
     "watch",
     "unwatch",
 ];
@@ -117,6 +119,8 @@ pub(super) fn handle(
         }
         "tab.pin" => tab_pin(args, true, ctx),
         "tab.unpin" => tab_pin(args, false, ctx),
+        "tab.rename" => tab_rename(args, ctx),
+        "tab.move" => tab_move(args, ctx),
         other => Err(OpError::new(
             "unknown_op",
             format!("unknown operation {other:?}"),
@@ -373,6 +377,53 @@ fn tab_pin(args: &Value, pinned: bool, ctx: &mut Ctx) -> OpResult {
     workspace
         .update(ctx, |workspace, ctx| {
             workspace.apply_remote_tab_pin(tab_index, pinned, ctx)
+        })
+        .map(|()| json!({}))
+        .map_err(|message| OpError::new("tab_error", message))
+}
+
+/// Names the tab `tab`; with no `title`, or an empty one, the tab shows what
+/// runs in it again. The control action `tab.rename` wants the window in front
+/// and leaves the tab list as it was drawn; this one does neither.
+fn tab_rename(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let (workspace, tab_index) = find_tab(required_str(args, "tab")?, ctx)?;
+    let title = optional_str(args, "title")?;
+    workspace
+        .update(ctx, |workspace, ctx| {
+            workspace.apply_remote_tab_rename(tab_index, title.as_deref(), ctx)
+        })
+        .map(|()| json!({}))
+        .map_err(|message| OpError::new("tab_error", message))
+}
+
+/// Puts the tab `tab` right `before` or right `after` another tab of its
+/// window. `group` names the group it belongs to there, null for none; left
+/// out, it is the other tab's group.
+fn tab_move(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let (workspace, tab_index) = find_tab(required_str(args, "tab")?, ctx)?;
+    let (anchor, after) = match (optional_str(args, "before")?, optional_str(args, "after")?) {
+        (Some(anchor), None) => (anchor, false),
+        (None, Some(anchor)) => (anchor, true),
+        _ => {
+            return Err(OpError::bad_request("one of before and after is required"));
+        }
+    };
+    let (anchor_workspace, anchor_index) = find_tab(&anchor, ctx)?;
+    if anchor_workspace.id() != workspace.id() {
+        return Err(OpError::new(
+            "tab_error",
+            "the two tabs are in different windows",
+        ));
+    }
+    let group = match args.get("group") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(id)) => Some(Some(parse_group_id(id)?)),
+        Some(_) => return Err(OpError::bad_request("group must be a group id or null")),
+    };
+    workspace
+        .update(ctx, |workspace, ctx| {
+            workspace.apply_remote_tab_move(tab_index, anchor_index, after, group, ctx)
         })
         .map(|()| json!({}))
         .map_err(|message| OpError::new("tab_error", message))
