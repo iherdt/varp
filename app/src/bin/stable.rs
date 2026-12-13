@@ -13,8 +13,9 @@ use warp_features::{FeatureFlag, RELEASE_FLAGS};
 // `warp-channel-config` generator. This fork uses a fixed configuration
 // instead: production servers, and no telemetry, crash reporting or
 // autoupdate. The app has its own name and identity (`Varp.app`, bundle ID
-// `app.getvarp.mac`). It still shares `~/.warp`, `warp://` and the local
-// control port with a stock Warp, so the two cannot run at once.
+// `app.getvarp.mac`), its own folder in the home directory (`~/.varp`), its
+// own link scheme (`varp://`) and its own local port, so it shares nothing
+// with a Warp installed next to it.
 
 /// The parts of the app's identity. Keep in step with `BUNDLE_ID` for the
 /// stable channel in `script/macos/bundle` and the bundle metadata in
@@ -71,8 +72,13 @@ fn carry_over_from_former_identity() {
     // is not taken for the real folder on the next launch.
     let staging = support.join(format!("{app_id}.carrying-over"));
     let _ = std::fs::remove_dir_all(&staging);
-    if let Err(err) = copy_dir(&old_data, &staging).and_then(|()| std::fs::rename(&staging, &new_data)) {
-        eprintln!("Could not bring the app's data along from {}: {err}", old_data.display());
+    if let Err(err) =
+        copy_dir(&old_data, &staging).and_then(|()| std::fs::rename(&staging, &new_data))
+    {
+        eprintln!(
+            "Could not bring the app's data along from {}: {err}",
+            old_data.display()
+        );
         let _ = std::fs::remove_dir_all(&staging);
         return;
     }
@@ -99,6 +105,84 @@ fn carry_over_from_former_identity() {
     }
 }
 
+/// The folder in the home directory this build used while it still shared
+/// Warp's, and the file that marks its contents as brought along.
+#[cfg(target_os = "macos")]
+const FORMER_HOME_DIR: &str = ".warp";
+#[cfg(target_os = "macos")]
+const HOME_DIR_CARRIED_MARKER: &str = ".carried-over-from-warp";
+
+/// On the first launch with a home folder of its own (`~/.varp`), brings
+/// along what the app kept in `~/.warp`: settings, keybindings, launch
+/// configurations, tab configurations, themes, workflows. Everything is
+/// copied, nothing in `~/.warp` is changed, and a file that already exists in
+/// `~/.varp` is never replaced. The local control folder is left out: it
+/// holds sockets and records of running apps.
+///
+/// A marker file in `~/.varp` says it is done. If a copy stops halfway there
+/// is no marker, and the next launch copies what is still missing.
+#[cfg(target_os = "macos")]
+fn carry_over_home_folder() {
+    use std::path::Path;
+
+    fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let target = to.join(entry.file_name());
+            if kind.is_dir() {
+                copy_missing(&entry.path(), &target)?;
+            } else if kind.is_file() && !target.exists() {
+                // Copy under another name first, so a copy that stops halfway
+                // is not taken for the whole file on the next launch.
+                let mut partial = target.clone().into_os_string();
+                partial.push(".carrying-over");
+                std::fs::copy(entry.path(), &partial)?;
+                std::fs::rename(&partial, &target)?;
+            }
+        }
+        Ok(())
+    }
+
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let old_dir = home.join(FORMER_HOME_DIR);
+    let new_dir = home.join(warp_core::paths::VARP_HOME_CONFIG_DIR);
+    let marker = new_dir.join(HOME_DIR_CARRIED_MARKER);
+    if marker.exists() || !old_dir.is_dir() {
+        return;
+    }
+
+    let copied = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&new_dir)?;
+        for entry in std::fs::read_dir(&old_dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let target = new_dir.join(entry.file_name());
+            if kind.is_dir() {
+                if entry.file_name() == "local-control" {
+                    continue;
+                }
+                copy_missing(&entry.path(), &target)?;
+            } else if kind.is_file() && !target.exists() {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+        std::fs::write(
+            &marker,
+            "The contents of ~/.warp were copied here on the first launch.\n",
+        )
+    })();
+    if let Err(err) = copied {
+        eprintln!(
+            "Could not bring the app's files along from {}: {err}",
+            old_dir.display()
+        );
+    }
+}
+
 fn main() -> Result<()> {
     // Only for a plain launch of the app. The binary also runs for the
     // command-line modes and, during the build, to write the settings schema,
@@ -106,6 +190,7 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     if std::env::args_os().count() == 1 {
         carry_over_from_former_identity();
+        carry_over_home_folder();
     }
 
     // The build does not enable `release_bundle` (that would switch on
