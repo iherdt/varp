@@ -3,6 +3,8 @@
 //! `chat.open` answers with the end of the session's history and then sends
 //! every new item as an event, until `chat.close` or the end of the
 //! connection. The session file is read, never written; see `transcript`.
+//! For a pane that shows a session on another machine, a copy of that
+//! machine's file is read; see `far`.
 
 use std::io::Read as _;
 use std::time::Duration;
@@ -12,7 +14,7 @@ use tokio::sync::mpsc;
 
 use super::ops::PaneRef;
 use super::transcript::{self, History};
-use super::{BridgeSpawner, OpError, OpResult, mirror, sessions};
+use super::{BridgeSpawner, OpError, OpResult, far, mirror, sessions};
 
 /// How often the session file is looked at for new lines.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
@@ -73,47 +75,80 @@ pub(super) async fn open(
     };
     let found = tokio::task::spawn_blocking(move || {
         let home = dirs::home_dir().ok_or_else(|| OpError::new("unavailable", "no home folder"))?;
-        let id = match (target, seen) {
-            (Target::Session(id), _) => id,
-            (Target::Pane(_), Some((shell, rows))) => sessions::resolve(
-                shell,
-                &rows,
-                &sessions::records(&home),
-                &sessions::processes(),
-                sessions::tmux_location,
-            )
-            .ok_or_else(|| OpError::not_found("no Claude Code session was found in this pane"))?,
-            (Target::Pane(_), None) => return Err(OpError::not_found("the pane is gone")),
-        };
-        let path = transcript::session_file(&home, &id)
-            .ok_or_else(|| OpError::not_found("that session has no file on this Mac"))?;
-        let history = transcript::history(&path).map_err(|err| {
+        let unreadable = |err: std::io::Error| {
             OpError::new(
                 "unavailable",
                 format!("the session file could not be read: {err}"),
             )
-        })?;
+        };
+        let id = match (target, seen) {
+            (Target::Session(id), _) => id,
+            (Target::Pane(_), Some((shell, rows))) => {
+                let processes = sessions::processes();
+                let here = sessions::resolve(
+                    shell,
+                    &rows,
+                    &sessions::records(&home),
+                    &processes,
+                    sessions::tmux_location,
+                );
+                match here {
+                    Some(id) => id,
+                    None => {
+                        // Not a session of this Mac. The pane may show one of
+                        // the machine it is connected to.
+                        let none =
+                            || OpError::not_found("no Claude Code session was found in this pane");
+                        let name = rows
+                            .iter()
+                            .rev()
+                            .find_map(|row| sessions::name_in_border(row))
+                            .ok_or_else(none)?;
+                        let route = shell
+                            .and_then(|shell| far::route(shell, &processes, far::args_of))
+                            .ok_or_else(none)?;
+                        let id = far::session(&route, name).ok_or_else(none)?;
+                        let feed = far::feed(&route, &id).ok_or_else(|| {
+                            OpError::not_found("that session has no file on its machine")
+                        })?;
+                        let history = transcript::history(feed.path()).map_err(unreadable)?;
+                        return Ok((id, history, Some(feed)));
+                    }
+                }
+            }
+            (Target::Pane(_), None) => return Err(OpError::not_found("the pane is gone")),
+        };
+        let path = transcript::session_file(&home, &id)
+            .ok_or_else(|| OpError::not_found("that session has no file on this Mac"))?;
+        let history = transcript::history(&path).map_err(unreadable)?;
         let session = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_owned();
-        Ok::<_, OpError>((session, history))
+        Ok::<_, OpError>((session, history, None))
     })
     .await
     .map_err(|_| OpError::new("unavailable", "the session file could not be read"))??;
-    let (session, mut history) = found;
+    let (session, mut history, feed) = found;
     let answer = json!({
         "sub": key,
         "session": session,
         "items": std::mem::take(&mut history.items),
         "meta": history.meta.take(),
     });
-    let task = tokio::spawn(follow(key, history, out_tx));
+    let task = tokio::spawn(follow(key, history, feed, out_tx));
     Ok((answer, task))
 }
 
-async fn follow(key: String, mut history: History, out_tx: mpsc::Sender<String>) {
+/// `_feed` keeps the copy of a far session's file growing for as long as it
+/// is followed.
+async fn follow(
+    key: String,
+    mut history: History,
+    _feed: Option<far::Feed>,
+    out_tx: mpsc::Sender<String>,
+) {
     let mut chunk = vec![0u8; 256 * 1024];
     loop {
         // The first look comes after the answer to `chat.open` has been queued.
