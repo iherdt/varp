@@ -46,6 +46,8 @@ const OPERATIONS: &[&str] = &[
     "group.remove_tab",
     "group.ungroup",
     "group.close",
+    "tab.pin",
+    "tab.unpin",
     "watch",
     "unwatch",
 ];
@@ -112,6 +114,8 @@ pub(super) fn handle(
             let (workspace, tab_index) = find_tab(required_str(args, "tab")?, ctx)?;
             apply_group_op(&workspace, RemoteGroupOp::RemoveTab { tab_index }, ctx)
         }
+        "tab.pin" => tab_pin(args, true, ctx),
+        "tab.unpin" => tab_pin(args, false, ctx),
         other => Err(OpError::new(
             "unknown_op",
             format!("unknown operation {other:?}"),
@@ -360,6 +364,17 @@ fn group_op(
     let workspace = find_group(group_id, ctx)?;
     let op = build(group_id, args)?;
     apply_group_op(&workspace, op, ctx)
+}
+
+/// Pins the tab `tab`, or takes its pin away.
+fn tab_pin(args: &Value, pinned: bool, ctx: &mut Ctx) -> OpResult {
+    let (workspace, tab_index) = find_tab(required_str(args, "tab")?, ctx)?;
+    workspace
+        .update(ctx, |workspace, ctx| {
+            workspace.apply_remote_tab_pin(tab_index, pinned, ctx)
+        })
+        .map(|()| json!({}))
+        .map_err(|message| OpError::new("tab_error", message))
 }
 
 fn apply_group_op(workspace: &ViewHandle<Workspace>, op: RemoteGroupOp, ctx: &mut Ctx) -> OpResult {
