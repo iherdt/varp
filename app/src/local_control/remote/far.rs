@@ -366,7 +366,7 @@ fn named_sessions(listing: &str, name: &str) -> Vec<String> {
 
 /// How long the list of a far machine's sessions answers the next question
 /// too.
-const SESSIONS_FRESH: Duration = Duration::from_secs(20);
+const SESSIONS_FRESH: Duration = Duration::from_secs(4);
 
 /// The sessions that run on the far machine. `None` when it does not answer.
 /// Asked once for many panes, and again at the earliest after
@@ -712,7 +712,7 @@ mod tests {
     fn the_far_session_is_the_running_one_with_the_name() {
         let listing = "{\"pid\":10,\"sessionId\":\"0cf8fd38-3e6b-49d2-a58f-d901af602c29\",\"name\":\"WORK\"}\n\
                        {\"pid\":11,\"sessionId\":\"1cf8fd38-3e6b-49d2-a58f-d901af602c29\",\"name\":\"WORK\"}\n\
-                       {\"pid\":12,\"sessionId\":\"2cf8fd38-3e6b-49d2-a58f-d901af602c29\",\"name\":\"OTHER\",\"cwd\":\"/home/me/side\"}\n\
+                       {\"pid\":12,\"sessionId\":\"2cf8fd38-3e6b-49d2-a58f-d901af602c29\",\"name\":\"OTHER\",\"cwd\":\"/home/me/side\",\"status\":\"busy\",\"statusUpdatedAt\":1797142340315,\"updatedAt\":1797142340999}\n\
                        not a record\n==running==\n    1\n   10\n   12\n";
         assert_eq!(
             named_sessions(listing, "WORK"),
@@ -721,16 +721,17 @@ mod tests {
         assert!(named_sessions(listing, "GONE").is_empty());
         assert!(named_sessions("", "WORK").is_empty());
         // The running ones, with the folder each runs in.
-        let folders: Vec<(String, String)> = running(listing)
-            .into_iter()
-            .map(|record| (record.name, record.cwd))
+        let running = running(listing);
+        let folders: Vec<(&str, &str)> = running
+            .iter()
+            .map(|record| (record.name.as_str(), record.cwd.as_str()))
             .collect();
+        assert_eq!(folders, [("WORK", ""), ("OTHER", "/home/me/side")]);
+        // What each is doing and since when, where the record says so.
+        assert_eq!((running[0].status.as_str(), running[0].updated), ("", 0));
         assert_eq!(
-            folders,
-            [
-                ("WORK".to_owned(), String::new()),
-                ("OTHER".to_owned(), "/home/me/side".to_owned())
-            ]
+            (running[1].status.as_str(), running[1].updated),
+            ("busy", 1_797_142_340_315)
         );
     }
 
