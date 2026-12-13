@@ -11,6 +11,8 @@
 //! ```text
 //! {"t":"user","id":..,"text":..,"images":n}   what the person sent
 //! {"t":"text","id":..,"text":..}              the agent's words (Markdown)
+//!     (`user`, `text` and `note` also carry `at`, the time of their record,
+//!     when the file has one)
 //! {"t":"tool","id":..,"name":..,"label":..}   a step the agent takes
 //! {"t":"done","id":..,"error":bool}           that step has ended
 //! {"t":"note","id":..,"text":..}              a line about the session
@@ -37,6 +39,18 @@ const HISTORY_BYTES: u64 = 6_000_000;
 
 /// Items of that history a client is sent.
 const HISTORY_ITEMS: usize = 160;
+
+/// Items of an earlier part of the history a client is sent at a time.
+const EARLIER_ITEMS: usize = 120;
+
+/// How many stretches of [`HISTORY_BYTES`] one look for an earlier part goes
+/// back at most when it finds none of the conversation in them (pictures and
+/// bookkeeping fill megabytes of a session file).
+const EARLIER_LOOKS: usize = 12;
+
+/// Under this key an item carries the place in the file of the line it came
+/// from, while a part of the history is put together. It is not sent.
+const PLACE: &str = "@";
 
 /// Characters of one message at most.
 const TEXT_LIMIT: usize = 40_000;
@@ -102,41 +116,160 @@ pub(super) struct History {
     pub reader: Reader,
     /// The start of a line that was not finished when the history was read.
     pub rest: Vec<u8>,
+    /// Where in the session file `items` begin, when there is more before
+    /// them: what [`earlier`] is asked with.
+    pub earlier: Option<u64>,
 }
 
-pub(super) fn history(path: &Path) -> std::io::Result<History> {
-    let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut buffered = BufReader::new(&mut file);
-    if size > HISTORY_BYTES {
-        buffered.seek(SeekFrom::Start(size - HISTORY_BYTES))?;
-        let mut skipped = Vec::new();
-        buffered.read_until(b'\n', &mut skipped)?; // the rest of a line that began earlier
+/// Where the lines of a file that is read are in the session file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Places {
+    /// It is the session file.
+    Own,
+    /// It is a copy of a part of it (see `far`): a line says where it is in
+    /// front of itself, as a number and a tab, or its place is not known.
+    Marked,
+}
+
+/// The place a line of a copy carries in front of itself, and the line.
+fn marked(line: &[u8]) -> (Option<u64>, &[u8]) {
+    let digits = line.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits == 0 || digits > 19 || line.get(digits) != Some(&b'\t') {
+        return (None, line);
     }
+    let place = std::str::from_utf8(&line[..digits])
+        .ok()
+        .and_then(|digits| digits.parse().ok());
+    (place, &line[digits + 1..])
+}
+
+/// A part of the history that lies before what a client has.
+pub(super) struct Page {
+    pub items: Vec<Value>,
+    /// Where in the file these items begin, when there is more before them.
+    pub earlier: Option<u64>,
+}
+
+/// Whether a line of a session file is a record of the conversation; the
+/// others are bookkeeping, and some of them very long.
+fn of_the_conversation(line: &[u8]) -> bool {
+    memchr::memmem::find(line, b"\"uuid\":\"").is_some()
+}
+
+/// The lines of the session file that begin at `from` or later and before
+/// `before`, each with its place; and the place of the first of them (which
+/// is `before` or more when there is none).
+pub(super) fn lines_between(
+    path: &Path,
+    from: u64,
+    before: u64,
+) -> std::io::Result<(u64, Vec<(u64, Vec<u8>)>)> {
+    let mut buffered = BufReader::new(File::open(path)?);
+    let mut place = from;
+    if from > 0 {
+        // The line that holds the byte before `from` belongs to what is
+        // earlier, whether it ends there or goes on.
+        buffered.seek(SeekFrom::Start(from - 1))?;
+        let mut skipped = Vec::new();
+        buffered.read_until(b'\n', &mut skipped)?;
+        place = from - 1 + skipped.len() as u64;
+    }
+    let first = place;
+    let mut lines = Vec::new();
+    while place < before {
+        let mut line = Vec::new();
+        let count = buffered.read_until(b'\n', &mut line)?;
+        if count == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        if of_the_conversation(&line) {
+            lines.push((place, line));
+        }
+        place += count as u64;
+    }
+    Ok((first, lines))
+}
+
+/// The part of a session's history that ends before the place `before`: its
+/// last [`EARLIER_ITEMS`] items or a few more, since a line is given whole.
+/// `look` answers the lines between two places as [`lines_between`] does (for
+/// a session on another machine, that machine is asked).
+pub(super) fn earlier<E>(
+    before: u64,
+    mut look: impl FnMut(u64, u64) -> Result<(u64, Vec<(u64, Vec<u8>)>), E>,
+) -> Result<Page, E> {
+    let mut before = before;
+    for _ in 0..EARLIER_LOOKS {
+        if before == 0 {
+            break;
+        }
+        let from = before.saturating_sub(HISTORY_BYTES);
+        let (first, lines) = look(from, before)?;
+        // No line begins in there (one line is longer than the stretch): the
+        // next look ends inside that line and takes it whole.
+        let floor = if first >= before { from } else { first };
+        let page = page(lines, (floor > 0).then_some(floor));
+        if !page.items.is_empty() || page.earlier.is_none() {
+            return Ok(page);
+        }
+        before = floor;
+    }
+    Ok(Page {
+        items: Vec::new(),
+        earlier: (before > 0).then_some(before),
+    })
+}
+
+/// The items of `lines`, read as a part of its own: the last
+/// [`EARLIER_ITEMS`], from the start of a line on. `floor` is where the lines
+/// were looked for from, when the file has more before that. Every step in
+/// there has ended, whether its end is among the lines or not.
+fn page(lines: Vec<(u64, Vec<u8>)>, floor: Option<u64>) -> Page {
     let mut reader = Reader::default();
     let mut items: Vec<Value> = Vec::new();
-    let mut rest = Vec::new();
-    loop {
-        let mut line = Vec::new();
-        if buffered.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        if line.last() != Some(&b'\n') {
-            rest = line;
-            break;
-        }
-        for item in reader.items(&line) {
+    for (place, line) in lines {
+        for mut item in reader.items(&line) {
             if item["t"] == "rewind" {
                 rewind(&mut items, &item);
-            } else {
+            } else if item["t"] != "meta" {
+                item[PLACE] = json!(place);
                 items.push(item);
             }
         }
     }
-    drop(buffered);
-    let meta = items.iter().rev().find(|item| item["t"] == "meta").cloned();
-    items.retain(|item| item["t"] != "meta");
-    let start = items.len().saturating_sub(HISTORY_ITEMS);
+    let (mut items, earlier) = last_of(items, EARLIER_ITEMS, floor);
+    let ended: std::collections::HashSet<String> = items
+        .iter()
+        .filter(|item| item["t"] == "done")
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    let open: Vec<Value> = items
+        .iter()
+        .filter(|item| item["t"] == "tool")
+        .filter_map(|item| item["id"].as_str())
+        .filter(|id| !ended.contains(*id))
+        .map(|id| json!({"t": "done", "id": id, "error": false}))
+        .collect();
+    items.extend(open);
+    Page { items, earlier }
+}
+
+/// The last `count` of `items`, from the start of a line on, without the ends
+/// of steps that began before them and without the places; and the place they
+/// begin at when there is more before them (`floor` when all are taken).
+fn last_of(mut items: Vec<Value>, count: usize, floor: Option<u64>) -> (Vec<Value>, Option<u64>) {
+    let mut start = items.len().saturating_sub(count);
+    while start > 0
+        && !items[start][PLACE].is_null()
+        && items[start - 1][PLACE] == items[start][PLACE]
+    {
+        start -= 1;
+    }
+    let earlier = if start > 0 {
+        items[start][PLACE].as_u64()
+    } else {
+        floor
+    };
     let mut items = items.split_off(start);
     // A step that began before the part that is sent needs no end of its own.
     let known: std::collections::HashSet<String> = items
@@ -147,12 +280,81 @@ pub(super) fn history(path: &Path) -> std::io::Result<History> {
     items.retain(|item| {
         item["t"] != "done" || item["id"].as_str().is_some_and(|id| known.contains(id))
     });
+    for item in &mut items {
+        if let Some(fields) = item.as_object_mut() {
+            fields.remove(PLACE);
+        }
+    }
+    (items, earlier)
+}
+
+pub(super) fn history(path: &Path, places: Places) -> std::io::Result<History> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut buffered = BufReader::new(&mut file);
+    let mut place = 0;
+    if size > HISTORY_BYTES {
+        place = size - HISTORY_BYTES;
+        buffered.seek(SeekFrom::Start(place))?;
+        let mut skipped = Vec::new();
+        buffered.read_until(b'\n', &mut skipped)?; // the rest of a line that began earlier
+        place += skipped.len() as u64;
+    }
+    // Where what is read begins in the session file, as far as that is known.
+    let mut floor = (places == Places::Own).then_some(place);
+    let mut reader = Reader::default();
+    let mut items: Vec<Value> = Vec::new();
+    let mut rest = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let count = buffered.read_until(b'\n', &mut line)?;
+        if count == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            rest = line;
+            break;
+        }
+        let (at, record) = match places {
+            Places::Own => (Some(place), &line[..]),
+            Places::Marked => marked(&line),
+        };
+        place += count as u64;
+        if floor.is_none() {
+            floor = at;
+        }
+        for mut item in reader.items(record) {
+            if item["t"] == "rewind" {
+                rewind(&mut items, &item);
+            } else {
+                if let Some(at) = at {
+                    item[PLACE] = json!(at);
+                }
+                items.push(item);
+            }
+        }
+    }
+    drop(buffered);
+    let meta = items
+        .iter()
+        .rev()
+        .find(|item| item["t"] == "meta")
+        .cloned()
+        .map(|mut meta| {
+            if let Some(fields) = meta.as_object_mut() {
+                fields.remove(PLACE);
+            }
+            meta
+        });
+    items.retain(|item| item["t"] != "meta");
+    let (items, earlier) = last_of(items, HISTORY_ITEMS, floor.filter(|floor| *floor > 0));
     Ok(History {
         items,
         meta,
         file,
         reader,
         rest,
+        earlier,
     })
 }
 
@@ -194,11 +396,17 @@ impl Reader {
         let mut found = Vec::new();
         found.extend(self.link(&entry));
         let place = self.records.len().saturating_sub(1);
-        let items = self.read(&entry);
-        for item in &items {
+        let mut items = self.read(&entry);
+        for item in &mut items {
             if matches!(item["t"].as_str(), Some("user" | "text" | "tool" | "note")) {
                 if let Some(id) = item["id"].as_str() {
                     self.given.push((place, id.to_owned()));
+                }
+            }
+            // When it was said, as the file has it.
+            if matches!(item["t"].as_str(), Some("user" | "text" | "note")) {
+                if let Some(at) = entry["timestamp"].as_str() {
+                    item["at"] = json!(at);
                 }
             }
         }
@@ -712,11 +920,109 @@ mod tests {
         }
         text += "{\"type\":\"user\",\"uuid\":\"half";
         std::fs::write(&path, &text).unwrap();
-        let history = history(&path).unwrap();
+        let history = history(&path, Places::Own).unwrap();
         assert_eq!(history.items.len(), HISTORY_ITEMS);
         assert_eq!(history.items.last().unwrap()["text"], "message 199");
         assert_eq!(history.rest, b"{\"type\":\"user\",\"uuid\":\"half");
+
+        // What is before can be asked for, a page at a time, up to the start.
+        let first_sent = text.match_indices('\n').nth(39).unwrap().0 as u64 + 1;
+        assert_eq!(history.earlier, Some(first_sent));
+        let look = |from, before| lines_between(&path, from, before);
+        let page = earlier(first_sent, look).unwrap();
+        assert_eq!(page.items.len(), 40);
+        assert_eq!(page.items[0]["text"], "message 0");
+        assert_eq!(page.items[39]["text"], "message 39");
+        assert_eq!(page.earlier, None);
+        assert!(page.items[0].get(PLACE).is_none());
+        // From a place inside a line: that line belongs to what is before.
+        let (first, lines) = lines_between(&path, 5, first_sent).unwrap();
+        assert_eq!(first, text.find('\n').unwrap() as u64 + 1);
+        assert_eq!(lines.len(), 39);
+        assert_eq!(lines_between(&path, first, first + 1).unwrap().1.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A page is cut at the start of a line; a step whose end is not in it
+    /// has ended all the same, and an end without its step is left out.
+    #[test]
+    fn an_earlier_page_is_whole() {
+        let mut lines: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut add = |entry: Value| {
+            let place = lines.len() as u64 * 1000 + 500;
+            lines.push((place, format!("{entry}\n").into_bytes()));
+        };
+        add(
+            json!({"type": "user", "uuid": "r0", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "before", "content": "ok"}]}}),
+        );
+        for index in 0..(EARLIER_ITEMS + 10) {
+            add(
+                json!({"type": "user", "uuid": format!("u{index}"), "timestamp": "2026-12-11T05:10:00.000Z",
+                "message": {"content": format!("message {index}")}}),
+            );
+        }
+        add(
+            json!({"type": "assistant", "uuid": "a1", "message": {"id": "m1", "content": [
+            {"type": "text", "text": "one"},
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}),
+        );
+        let all = page(lines.clone(), Some(500));
+        // The last line gave two items: the page begins with a whole line.
+        assert_eq!(all.items[0]["text"], "message 12");
+        assert_eq!(all.items[0]["at"], "2026-12-11T05:10:00.000Z");
+        assert_eq!(all.earlier, Some(13 * 1000 + 500));
+        let last = &all.items[all.items.len() - 1];
+        assert_eq!(*last, json!({"t": "done", "id": "t1", "error": false}));
+        // Few lines: all of them, and what is before them is at the floor.
+        let few = page(lines[..3].to_vec(), Some(500));
+        assert_eq!(few.items.len(), 2);
+        assert_eq!(few.earlier, Some(500));
+        assert_eq!(page(lines[..3].to_vec(), None).earlier, None);
+    }
+
+    /// Megabytes without a line of the conversation are passed over in one
+    /// call, and a look that finds nothing still says where to go on.
+    #[test]
+    fn an_earlier_page_looks_past_what_is_not_conversation() {
+        let record = format!(
+            "{}\n",
+            json!({"type": "user", "uuid": "u1", "message": {"content": "far back"}})
+        );
+        let mut asked = Vec::new();
+        let found = earlier(40_000_000, |from, before| {
+            asked.push((from, before));
+            let lines = if from == 0 {
+                vec![(0, record.clone().into_bytes())]
+            } else {
+                Vec::new()
+            };
+            Ok::<_, ()>((if from == 0 { 0 } else { from + 7 }, lines))
+        })
+        .unwrap();
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(found.earlier, None);
+        assert_eq!(asked.len(), 7);
+        assert_eq!(asked[1].1, asked[0].0 + 7);
+        let none = earlier(HISTORY_BYTES * 40, |from, _| {
+            Ok::<_, ()>((from, Vec::new()))
+        })
+        .unwrap();
+        assert!(none.items.is_empty());
+        assert_eq!(
+            none.earlier,
+            Some(HISTORY_BYTES * (40 - EARLIER_LOOKS as u64))
+        );
+    }
+
+    #[test]
+    fn a_copy_says_where_its_lines_are() {
+        assert_eq!(
+            marked(b"1234\t{\"a\":1}\n"),
+            (Some(1234), &b"{\"a\":1}\n"[..])
+        );
+        assert_eq!(marked(b"{\"a\":1}\n"), (None, &b"{\"a\":1}\n"[..]));
+        assert_eq!(marked(b"12{\n"), (None, &b"12{\n"[..]));
     }
 
     #[test]
