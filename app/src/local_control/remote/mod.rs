@@ -409,7 +409,10 @@ async fn handle_request(
             };
             chat::closed(was_open)
         }
-        "file.put" => files::put(&request.args, &mut tasks.uploads),
+        "file.put" => {
+            let answer = files::put(&request.args, &mut tasks.uploads)?;
+            files::pass_on(answer, &request.args, &spawner).await
+        }
         "watch" => {
             if let Some(task) = tasks.watch.take() {
                 task.abort();
