@@ -5281,6 +5281,13 @@ impl PaneGroup {
         }
     }
 
+    /// Fork (remote bridge): the name alone, `None` for no name of its own.
+    /// `set_title` and `clear_title` also hand the keyboard to this tab's pane,
+    /// which is wrong when the tab is renamed from a phone and is not in front.
+    pub(crate) fn set_custom_title_only(&mut self, title: Option<String>) {
+        self.custom_title = title.filter(|title| !title.is_empty());
+    }
+
     pub fn clear_title(&mut self, ctx: &mut ViewContext<Self>) {
         self.custom_title = None;
 
