@@ -181,7 +181,14 @@ fn road_options<'a, 'b>(tokens: &'b [&'a str]) -> (Vec<String>, &'b [&'a str]) {
                 Some(inline)
             };
             if let Some(value) = value {
-                if SSH_ROAD_FLAGS.contains(flag) {
+                // The pane's own shared connection (`ControlMaster`,
+                // `ControlPath`, `ControlPersist`) is left alone: a call from
+                // here makes its own.
+                let shared = flag == 'o'
+                    && value
+                        .get(..7)
+                        .is_some_and(|start| start.eq_ignore_ascii_case("control"));
+                if SSH_ROAD_FLAGS.contains(flag) && !shared {
                     road.push(format!("-{flag}"));
                     road.push(value.to_owned());
                 }
@@ -456,6 +463,13 @@ mod tests {
         assert_eq!(
             ssh_route("ssh -Ap2222 me@mini"),
             route_of(&["-p", "2222", "me@mini"])
+        );
+        // As the app itself starts ssh in a pane.
+        assert_eq!(
+            ssh_route(
+                "ssh -o ControlMaster=yes -o ControlPath=~/.ssh/1178556 -t -o HostName=mini.example.net me@mini \nexport TERM_PROGRAM='WarpTerminal'"
+            ),
+            route_of(&["-o", "HostName=mini.example.net", "me@mini"])
         );
         assert_eq!(ssh_route("ssh"), None);
         assert_eq!(ssh_route("ssh -p"), None);
