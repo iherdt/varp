@@ -13,7 +13,8 @@
 //!    Mac): Claude Code draws the session's name into the border of its
 //!    prompt, and exactly one running session has that name.
 //!
-//! A session on another machine has no record here and is not found.
+//! A session on another machine has no record here and is not found; `far`
+//! asks that machine.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,15 +44,18 @@ pub(super) fn records(home: &Path) -> Vec<Record> {
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| std::fs::read(entry.path()).ok())
         .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter_map(|value| {
-            Some(Record {
-                pid: u32::try_from(value["pid"].as_u64()?).ok()?,
-                session: value["sessionId"].as_str()?.to_owned(),
-                tmux: value["tmux"].as_str().unwrap_or_default().to_owned(),
-                name: value["name"].as_str().unwrap_or_default().to_owned(),
-            })
-        })
+        .filter_map(|value| record(&value))
         .collect()
+}
+
+/// A record as Claude Code writes it.
+pub(super) fn record(value: &Value) -> Option<Record> {
+    Some(Record {
+        pid: u32::try_from(value["pid"].as_u64()?).ok()?,
+        session: value["sessionId"].as_str()?.to_owned(),
+        tmux: value["tmux"].as_str().unwrap_or_default().to_owned(),
+        name: value["name"].as_str().unwrap_or_default().to_owned(),
+    })
 }
 
 pub(super) fn processes() -> Processes {
@@ -64,7 +68,7 @@ pub(super) fn processes() -> Processes {
     parse_processes(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn parse_processes(listing: &str) -> Processes {
+pub(super) fn parse_processes(listing: &str) -> Processes {
     listing
         .lines()
         .filter_map(|line| {
@@ -79,7 +83,7 @@ fn parse_processes(listing: &str) -> Processes {
         .collect()
 }
 
-fn descendants(root: u32, processes: &Processes) -> HashSet<u32> {
+pub(super) fn descendants(root: u32, processes: &Processes) -> HashSet<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, (parent, _)) in processes {
         children.entry(*parent).or_default().push(*pid);
