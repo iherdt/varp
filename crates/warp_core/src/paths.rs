@@ -28,6 +28,12 @@ use crate::channel::{Channel, ChannelState};
 /// repository workflows would be stored (in "./.warp/workflows").
 pub const WARP_CONFIG_DIR: &str = ".warp";
 
+/// Varp (the stable channel of this fork) keeps its files in the home
+/// directory under its own name, so it never shares a directory with a Warp
+/// installed next to it. Directories inside a repository keep Warp's name
+/// (`WARP_CONFIG_DIR`), as do the other channels. See PATCHES.md.
+pub const VARP_HOME_CONFIG_DIR: &str = ".varp";
+
 /// The name of the folder that stores Warp execution logs and network logs.
 /// This is currently only used on Windows to maintain backwards compatibility.
 pub const WARP_LOGS_DIR: &str = "logs";
@@ -36,7 +42,8 @@ fn base_warp_config_dir_name() -> String {
     match ChannelState::channel() {
         // Preview shares the same directory as Stable for backward
         // compatibility — existing users already have config in `.warp`.
-        Channel::Stable | Channel::Preview => WARP_CONFIG_DIR.to_owned(),
+        Channel::Stable => VARP_HOME_CONFIG_DIR.to_owned(),
+        Channel::Preview => WARP_CONFIG_DIR.to_owned(),
         Channel::Oss => format!("{WARP_CONFIG_DIR}-oss"),
         Channel::Dev => format!("{WARP_CONFIG_DIR}-dev"),
         Channel::Integration => format!("{WARP_CONFIG_DIR}-integration"),
@@ -99,7 +106,7 @@ fn macos_config_dir_name() -> String {
 #[cfg(target_os = "macos")]
 fn macos_config_dir_name_for(channel: Channel, data_profile: Option<&str>) -> String {
     let base_dir_name = match channel {
-        Channel::Stable => WARP_CONFIG_DIR.to_owned(),
+        Channel::Stable => VARP_HOME_CONFIG_DIR.to_owned(),
         Channel::Preview => format!("{WARP_CONFIG_DIR}-preview"),
         Channel::Oss => format!("{WARP_CONFIG_DIR}-oss"),
         Channel::Dev => format!("{WARP_CONFIG_DIR}-dev"),
@@ -212,7 +219,11 @@ pub fn gui_mcp_config_file_path() -> Option<PathBuf> {
 /// changed once established.
 #[cfg(target_os = "macos")]
 fn macos_tui_config_dir_name() -> String {
-    macos_config_dir_name().replacen(WARP_CONFIG_DIR, ".warp_cli", 1)
+    let gui_dir_name = macos_config_dir_name();
+    match gui_dir_name.strip_prefix(VARP_HOME_CONFIG_DIR) {
+        Some(rest) => format!(".varp_cli{rest}"),
+        None => gui_dir_name.replacen(WARP_CONFIG_DIR, ".warp_cli", 1),
+    }
 }
 
 /// Returns the path to the directory where non-portable configuration files for
