@@ -88,6 +88,16 @@ const FEED: &str = r#"bare() { if command -v perl >/dev/null 2>&1; then perl -pe
 const PAGE: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; command -v perl >/dev/null 2>&1 || exit 47; exec perl -e "open(F,q(<),\$ARGV[0]) or exit 44; binmode(F); \$o=@FROM@; if(\$o>0){seek(F,\$o-1,0); \$_=<F>; \$o+=length(\$_)-1 if defined(\$_)} print \$o,qq(\\n); while(\$o<@BEFORE@ and defined(\$_=<F>)){\$l=length(\$_); last unless /\\n\\z/; if(index(\$_,q(\"uuid\":\"))>=0){s/[A-Za-z0-9+\/=]{200,}//g; print \$o,qq(\\t),\$_} \$o+=\$l} print qq(==page==\\n)" "$f""#;
 const PAGE_END: &str = "==page==";
 
+/// What is before the start of the session `@ID@`, for one that continues
+/// another session (see `transcript::origin`, which this does on the far
+/// machine): a line with the id of that session, a tab, and the place in its
+/// file up to which it is the same conversation; nothing for a session that
+/// begins with its own first message, or whose source has no file there. The
+/// last line is [`ORIGIN_END`]. Status 44 when the session has no file there,
+/// 47 without a `perl`. (No single quote in here: it is sent inside a pair.)
+const ORIGIN: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; command -v perl >/dev/null 2>&1 || exit 47; exec perl -e "open(F,q(<),\$ARGV[0]) or exit 44; binmode(F); \$p=q(); \$d=q(); \$s=0; while(defined(\$_=<F>)){ if(!\$s and index(\$_,q(\"uuid\":\"))>=0){ \$s=1; if(/\"subtype\":\"compact_boundary\"/ and /\"logicalParentUuid\":\"([0-9a-f-]{8,40})\"/){\$p=\$1} else {last} } \$d=\$_ if index(\$_,q(\"type\":\"derived-from\"))>=0 } \$r=q(); if(\$p ne q() and opendir(D,\$ARGV[1])){ (\$own)=\$ARGV[0]=~m{([^/]+)\\.jsonl\\z}; \$k=q(\"uuid\":\").\$p.q(\"); @dirs=grep {!/^\\./} readdir(D); %seen=(\$own=>1); CAND: for \$c (reverse(\$d=~/\"id\":\"([0-9a-f-]{36})\"/g)){ next if \$seen{\$c}++; for \$dir (@dirs){ \$g=\$ARGV[1].q(/).\$dir.q(/).\$c.q(.jsonl); next unless -f \$g; open(G,q(<),\$g) or next; binmode(G); \$o=0; while(defined(\$_=<G>)){ \$o+=length(\$_); if(index(\$_,\$k)>=0){ \$r=\$c.qq(\\t).\$o; last CAND } } } } } print \$r,qq(\\n) if \$r ne q(); print qq(==origin==\\n)" "$f" "$HOME/.claude/projects""#;
+const ORIGIN_END: &str = "==origin==";
+
 /// How long a connection to a far machine is kept for the next call, in
 /// seconds, and how long a call over a kept connection may take to list the
 /// sessions before it is made afresh.
@@ -515,6 +525,39 @@ pub(super) fn lines_between(
     page_lines(&printed)
 }
 
+fn origin_script(id: &str) -> String {
+    ORIGIN.replace("@ID@", id)
+}
+
+/// What [`ORIGIN`] printed. `None` when the answer is not whole.
+fn origin_found(printed: &str) -> Option<Option<(String, u64)>> {
+    let body = printed.strip_suffix('\n')?.strip_suffix(ORIGIN_END)?;
+    if body.is_empty() {
+        return Some(None);
+    }
+    let (id, before) = body.strip_suffix('\n')?.split_once('\t')?;
+    if !transcript::valid_id(id) {
+        return None;
+    }
+    Some(Some((id.to_owned(), before.parse().ok()?)))
+}
+
+/// The session that the session `id` on the far machine continues, and the
+/// place in that session's file up to which it is the same conversation (see
+/// `transcript::origin`). `None` when there is none, when the machine does
+/// not answer, or has no `perl`.
+pub(super) fn origin(route: &Route, id: &str) -> Option<(String, u64)> {
+    if !transcript::valid_id(id) {
+        return None;
+    }
+    let script = origin_script(id);
+    let printed = reach(route, false, |options, _| {
+        printed(ssh_with(route, &script, options), HISTORY_TIMEOUT).ok_or(Missing::Machine)
+    })
+    .ok()?;
+    origin_found(&printed)?
+}
+
 fn feed_script() -> String {
     FEED.replace("@LIST@", LIST)
         .replace("@LIMIT@", &HISTORY_BYTES.to_string())
@@ -854,6 +897,66 @@ mod tests {
         assert!(!put_script("a.jpg").unwrap().contains('\''));
         assert!(!feed_script().contains('\''));
         assert!(!page_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29", 1, 2).contains('\''));
+        assert!(!origin_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29").contains('\''));
+    }
+
+    /// The script itself, run by this machine's own shell: a forked session
+    /// names the session it came from and where in that one it begins, as
+    /// `transcript::origin` finds it on this machine.
+    #[test]
+    fn the_origin_of_a_forked_session() {
+        let home = std::env::temp_dir().join(format!("varp-far-origin-{}", std::process::id()));
+        let project = home.join(".claude").join("projects").join("p");
+        let elsewhere = home.join(".claude").join("projects").join("q");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (source, other, fork) = (
+            "11111111-aaaa-4aaa-8aaa-111111111111",
+            "22222222-bbbb-4bbb-8bbb-222222222222",
+            "33333333-cccc-4ccc-8ccc-333333333333",
+        );
+        let last = "44444444-dddd-4ddd-8ddd-444444444444";
+        let before = format!(
+            "{{\"type\":\"custom-title\"}}\n{{\"type\":\"user\",\"uuid\":\"u1\"}}\n{{\"parentUuid\":\"u1\",\"type\":\"assistant\",\"uuid\":\"{last}\"}}\n"
+        );
+        std::fs::write(
+            elsewhere.join(format!("{source}.jsonl")),
+            format!("{before}{{\"type\":\"user\",\"uuid\":\"u2\"}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(format!("{other}.jsonl")),
+            "{\"type\":\"user\",\"uuid\":\"x1\"}\n",
+        )
+        .unwrap();
+        let derived = format!(
+            "{{\"type\":\"derived-from\",\"sessions\":[{{\"type\":\"claude_code_session\",\"id\":\"{source}\",\"via\":\"fork\"}},{{\"type\":\"claude_code_session\",\"id\":\"{other}\",\"via\":\"resume\"}},{{\"type\":\"claude_code_session\",\"id\":\"{fork}\",\"via\":\"compact\"}}]}}\n"
+        );
+        let fork_path = project.join(format!("{fork}.jsonl"));
+        std::fs::write(
+            &fork_path,
+            format!(
+                "{{\"type\":\"mode\"}}\n{{\"parentUuid\":null,\"logicalParentUuid\":\"{last}\",\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"b1\"}}\n{{\"type\":\"user\",\"uuid\":\"u3\"}}\n{derived}"
+            ),
+        )
+        .unwrap();
+        let asked = |id: &str| {
+            let mut call = Command::new("/bin/sh");
+            call.args(["-c", &origin_script(id)])
+                .env("HOME", &home)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            printed(call, Duration::from_secs(10)).and_then(|printed| origin_found(&printed))
+        };
+        let expected = Some((source.to_owned(), before.len() as u64));
+        assert_eq!(asked(fork), Some(expected.clone()));
+        // The same answer as for a session of this machine.
+        let here = transcript::origin(&fork_path, fork, |id| transcript::session_file(&home, id));
+        assert_eq!(here, expected);
+        // A session that begins with its own first message; one without a file.
+        assert_eq!(asked(source), Some(None));
+        assert_eq!(asked("55555555-eeee-4eee-8eee-555555555555"), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Runs the script with this machine's own shell in the home folder
