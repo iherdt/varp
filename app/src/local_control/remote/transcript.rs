@@ -48,6 +48,111 @@ const EARLIER_ITEMS: usize = 120;
 /// bookkeeping fill megabytes of a session file).
 const EARLIER_LOOKS: usize = 12;
 
+/// A place a client is given as `earlier` and asks `chat.earlier` with is a
+/// place in a file in its lower [`PLACE_BITS`] bits, and above them how many
+/// sessions back that file is: 0 is the session itself, 1 the session it
+/// continues (see [`origin`]), and so on. A client only passes it back.
+const PLACE_BITS: u32 = 40;
+
+/// How many sessions back a place may be: it stays a whole number that every
+/// client reads exactly (below 2 to the 53rd).
+const PLACE_LEVELS: usize = 4096;
+
+/// The place `at` in the file of the session `back` sessions back, as a
+/// client is given it.
+pub(super) fn place(back: usize, at: u64) -> Option<u64> {
+    (back < PLACE_LEVELS && at < 1 << PLACE_BITS).then(|| ((back as u64) << PLACE_BITS) | at)
+}
+
+/// What [`place`] was made of.
+pub(super) fn place_parts(place: u64) -> (usize, u64) {
+    (
+        (place >> PLACE_BITS) as usize,
+        place & ((1 << PLACE_BITS) - 1),
+    )
+}
+
+/// Where a session that continues another one begins. A session that was
+/// forked from another, or carried on in a new file, starts with the summary
+/// of what came before: its first record is a `compact_boundary` that names
+/// the last record before it (`logicalParentUuid`), and a `derived-from` line
+/// names the sessions it comes from.
+pub(super) struct Start {
+    /// The record the summary stands for the conversation up to.
+    pub after: String,
+    /// The sessions it may be in, the likeliest first.
+    pub sessions: Vec<String>,
+}
+
+/// Reads [`Start`] off a session file; `None` for a session that begins with
+/// its own first message. `own` is the id of the session.
+pub(super) fn start(path: &Path, own: &str) -> Option<Start> {
+    let mut buffered = BufReader::new(File::open(path).ok()?);
+    let mut after = None;
+    let mut derived: Option<Vec<u8>> = None;
+    loop {
+        let mut line = Vec::new();
+        if buffered.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        if after.is_none() && of_the_conversation(&line) {
+            let entry = serde_json::from_slice::<Value>(&line).ok()?;
+            if entry["subtype"] != "compact_boundary" {
+                return None;
+            }
+            after = Some(entry["logicalParentUuid"].as_str()?.to_owned());
+        }
+        // The last such line says the most.
+        if memchr::memmem::find(&line, b"\"type\":\"derived-from\"").is_some() {
+            derived = Some(line);
+        }
+    }
+    let after = after.filter(|after| valid_id(after))?;
+    let derived = serde_json::from_slice::<Value>(&derived?).ok()?;
+    let mut sessions: Vec<String> = Vec::new();
+    for session in derived["sessions"].as_array()?.iter().rev() {
+        if let Some(id) = session["id"].as_str() {
+            if id != own && valid_id(id) && !sessions.iter().any(|known| known == id) {
+                sessions.push(id.to_owned());
+            }
+        }
+    }
+    Some(Start { after, sessions })
+}
+
+/// Where in a session file the record `uuid` ends, if it is in there.
+pub(super) fn end_of_record(path: &Path, uuid: &str) -> Option<u64> {
+    let key = format!("\"uuid\":\"{uuid}\"");
+    let mut buffered = BufReader::new(File::open(path).ok()?);
+    let mut place = 0;
+    loop {
+        let mut line = Vec::new();
+        let count = buffered.read_until(b'\n', &mut line).ok()?;
+        if count == 0 {
+            return None;
+        }
+        place += count as u64;
+        if memchr::memmem::find(&line, key.as_bytes()).is_some() {
+            return Some(place);
+        }
+    }
+}
+
+/// The session the one in `path` continues, and the place in that session's
+/// file up to which it is the same conversation: what is before the start of
+/// `path`. `file_of` finds a session's file by its id.
+pub(super) fn origin(
+    path: &Path,
+    own: &str,
+    file_of: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<(String, u64)> {
+    let start = start(path, own)?;
+    start.sessions.into_iter().find_map(|id| {
+        let before = end_of_record(&file_of(&id)?, &start.after)?;
+        Some((id, before))
+    })
+}
+
 /// Under this key an item carries the place in the file of the line it came
 /// from, while a part of the history is put together. It is not sent.
 const PLACE: &str = "@";
@@ -1013,6 +1118,91 @@ mod tests {
             none.earlier,
             Some(HISTORY_BYTES * (40 - EARLIER_LOOKS as u64))
         );
+    }
+
+    #[test]
+    fn a_place_says_how_many_sessions_back() {
+        assert_eq!(place(0, 5_826_022), Some(5_826_022));
+        assert_eq!(place_parts(5_826_022), (0, 5_826_022));
+        let far_back = place(3, 77).unwrap();
+        assert_eq!(place_parts(far_back), (3, 77));
+        assert!(far_back < 1 << 53);
+        assert!(place(PLACE_LEVELS - 1, (1 << PLACE_BITS) - 1).unwrap() < 1 << 53);
+        assert_eq!(place(PLACE_LEVELS, 0), None);
+        assert_eq!(place(0, 1 << PLACE_BITS), None);
+    }
+
+    /// A forked session starts with the summary; the page before it comes
+    /// from the session it was forked from, up to the record the summary
+    /// names.
+    #[test]
+    fn a_forked_session_goes_on_in_the_one_it_came_from() {
+        let dir = std::env::temp_dir().join(format!("varp-origin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, other, fork) = (
+            "11111111-aaaa-4aaa-8aaa-111111111111",
+            "22222222-bbbb-4bbb-8bbb-222222222222",
+            "33333333-cccc-4ccc-8ccc-333333333333",
+        );
+        let last = "44444444-dddd-4ddd-8ddd-444444444444";
+        let lines = |lines: &[Value]| {
+            lines
+                .iter()
+                .map(|line| line.to_string() + "\n")
+                .collect::<String>()
+        };
+        let before = lines(&[
+            json!({"type": "custom-title", "sessionId": source}),
+            json!({"type": "user", "uuid": "u1", "message": {"content": "the first question"}}),
+            json!({"type": "assistant", "uuid": last, "message": {"id": "m1", "content": [
+                {"type": "text", "text": "the first answer"}]}}),
+        ]);
+        let after = lines(&[
+            json!({"type": "system", "uuid": "b1", "subtype": "compact_boundary", "logicalParentUuid": last}),
+            json!({"type": "user", "uuid": "u2", "message": {"content": "asked after the summary"}}),
+        ]);
+        std::fs::write(dir.join(format!("{source}.jsonl")), before.clone() + &after).unwrap();
+        std::fs::write(dir.join(format!("{other}.jsonl")), lines(&[
+            json!({"type": "user", "uuid": "x1", "message": {"content": "another conversation"}}),
+        ])).unwrap();
+        let fork_path = dir.join(format!("{fork}.jsonl"));
+        std::fs::write(&fork_path, lines(&[
+            json!({"type": "derived-from", "sessionId": fork, "sessions": [
+                {"type": "claude_code_session", "id": source, "via": "fork"}]}),
+            json!({"type": "system", "uuid": "b1", "parentUuid": null, "subtype": "compact_boundary",
+                "logicalParentUuid": last}),
+            json!({"type": "user", "uuid": "s1", "isCompactSummary": true, "message": {"content": "summary"}}),
+            json!({"type": "user", "uuid": "u3", "message": {"content": "asked in the fork"}}),
+            // Written later, it says more: itself, and a session without that record.
+            json!({"type": "derived-from", "sessionId": fork, "sessions": [
+                {"type": "claude_code_session", "id": source, "via": "fork"},
+                {"type": "claude_code_session", "id": other, "via": "resume"},
+                {"type": "claude_code_session", "id": fork, "via": "compact"}]}),
+        ])).unwrap();
+        let file_of = |id: &str| Some(dir.join(format!("{id}.jsonl")));
+
+        let found = start(&fork_path, fork).unwrap();
+        assert_eq!(found.after, last);
+        assert_eq!(found.sessions, vec![other.to_owned(), source.to_owned()]);
+        let (id, place) = origin(&fork_path, fork, file_of).unwrap();
+        assert_eq!((id.as_str(), place), (source, before.len() as u64));
+        // The page before the start of the fork: the source up to that record.
+        let page = earlier(place, |from, before| {
+            lines_between(&dir.join(format!("{source}.jsonl")), from, before)
+        })
+        .unwrap();
+        let texts: Vec<&str> = page
+            .items
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert_eq!(texts, vec!["the first question", "the first answer"]);
+        assert_eq!(page.earlier, None);
+        // The source begins with its own first message: nothing is before it.
+        assert!(origin(&dir.join(format!("{source}.jsonl")), source, file_of).is_none());
+        // A fork whose source is gone ends where it begins.
+        assert!(origin(&fork_path, fork, |_| None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
