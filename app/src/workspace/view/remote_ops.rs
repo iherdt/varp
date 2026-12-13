@@ -1,4 +1,4 @@
-//! Fork (remote bridge): tab-group operations that need no desktop UI.
+//! Fork (remote bridge): tab-group and tab-pin operations that need no desktop UI.
 //!
 //! The stock tab-group methods are driven by menus and the inline rename
 //! editor. The phone app needs the same operations as plain calls, so this
@@ -99,6 +99,27 @@ impl Workspace {
                 Ok(None)
             }
         }
+    }
+
+    /// Pins a tab or takes its pin away, as the tab's own menu does: a tab
+    /// that is pinned leaves its group and moves to the front, after the
+    /// tabs that are pinned already.
+    pub(crate) fn apply_remote_tab_pin(
+        &mut self,
+        tab_index: usize,
+        pinned: bool,
+        ctx: &mut ViewContext<Self>,
+    ) -> Result<(), String> {
+        if !FeatureFlag::PinnedTabs.is_enabled() {
+            return Err("pinned tabs are not enabled in this build".to_owned());
+        }
+        self.remote_check_tab_index(tab_index)?;
+        if pinned {
+            self.pin_tab(tab_index, ctx);
+        } else {
+            self.unpin_tab(tab_index, ctx);
+        }
+        Ok(())
     }
 
     fn remote_group_mut(&mut self, group_id: TabGroupId) -> Result<&mut TabGroup, String> {
