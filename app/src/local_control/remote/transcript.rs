@@ -153,6 +153,24 @@ pub(super) fn origin(
     })
 }
 
+/// How much of the start of a session file is looked at for what it repeats
+/// of the session it continues.
+pub(super) const START_BYTES: u64 = 1_000_000;
+
+/// The ids of the items that `lines`, the first of a session file, make. A
+/// session that continues another one repeats the last messages of that one
+/// after its summary, under their own ids: a part of the other session's
+/// history is given without them.
+pub(super) fn ids_of(lines: &[(u64, Vec<u8>)]) -> std::collections::HashSet<String> {
+    let mut reader = Reader::default();
+    lines
+        .iter()
+        .flat_map(|(_, line)| reader.items(line))
+        .filter(|item| matches!(item["t"].as_str(), Some("user" | "text" | "tool" | "note")))
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 /// Under this key an item carries the place in the file of the line it came
 /// from, while a part of the history is put together. It is not sent.
 const PLACE: &str = "@";
@@ -1198,6 +1216,10 @@ mod tests {
             .collect();
         assert_eq!(texts, vec!["the first question", "the first answer"]);
         assert_eq!(page.earlier, None);
+        // What the fork repeats of it after its summary is known by its id.
+        let (_, first) = lines_between(&fork_path, 0, START_BYTES).unwrap();
+        let repeated = ids_of(&first);
+        assert!(repeated.contains("s1") && repeated.contains("u3") && !repeated.contains("b1"));
         // The source begins with its own first message: nothing is before it.
         assert!(origin(&dir.join(format!("{source}.jsonl")), source, file_of).is_none());
         // A fork whose source is gone ends where it begins.
