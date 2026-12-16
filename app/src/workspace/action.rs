@@ -19,8 +19,8 @@ use warpui::{EntityId, WeakViewHandle, WindowId};
 
 use super::global_actions::{ForkFromExchange, ForkedConversationDestination};
 use super::tab_settings::{
-    VerticalTabsCompactSubtitle, VerticalTabsDisplayGranularity, VerticalTabsPrimaryInfo,
-    VerticalTabsTabItemMode, VerticalTabsViewMode,
+    VerticalTabsArrangement, VerticalTabsCompactSubtitle, VerticalTabsDisplayGranularity,
+    VerticalTabsPrimaryInfo, VerticalTabsTabItemMode, VerticalTabsViewMode,
 };
 use super::view::{OnboardingTutorial, WorkspaceBanner};
 use crate::ai::agent::AIAgentExchangeId;
@@ -384,6 +384,13 @@ pub enum WorkspaceAction {
     ToggleVerticalTabsPanel,
     OpenVerticalTabsPanel,
     ToggleVerticalTabsSettingsPopup,
+    /// Fork: opens or closes the menu that says which tabs the vertical tabs
+    /// panel lists and how it groups them.
+    ToggleVerticalTabsFilterPopup,
+    SetVerticalTabsArrangement(VerticalTabsArrangement),
+    SetVerticalTabsSessionsOnly(bool),
+    /// Folds or unfolds a section of such an arrangement, by its id.
+    ToggleVerticalTabsSection(String),
     SetVerticalTabsDisplayGranularity(VerticalTabsDisplayGranularity),
     SetVerticalTabsTabItemMode(VerticalTabsTabItemMode),
     SetVerticalTabsViewMode(VerticalTabsViewMode),
@@ -1088,6 +1095,10 @@ impl WorkspaceAction {
             | ToggleRightPanel
             | OpenCodeReviewPanel(..)
             | ToggleVerticalTabsSettingsPopup
+            | ToggleVerticalTabsFilterPopup
+            | SetVerticalTabsArrangement(_)
+            | SetVerticalTabsSessionsOnly(_)
+            | ToggleVerticalTabsSection(_)
             | SetVerticalTabsDisplayGranularity(_)
             | SetVerticalTabsTabItemMode(_)
             | SetVerticalTabsViewMode(_)

@@ -16,6 +16,7 @@
 //! A session on another machine has no record here and is not found; `far`
 //! asks that machine.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -230,15 +231,59 @@ pub(super) fn resolve_record(
 /// Asks tmux which window and pane the client `pid` shows, in the form Claude
 /// Code's records use. `command` is what the client was started from.
 pub(super) fn tmux_location(pid: u32, command: &str) -> Option<String> {
-    let tmux = tmux_binary(command)?;
-    // The client's own -L or -S says which tmux server it talks to.
-    let args = Command::new("/bin/ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
+    TmuxClients::default().location(pid, command)
+}
+
+/// A tmux server: the program to ask and the options that lead to the server.
+type TmuxServer = (PathBuf, Vec<String>);
+
+/// As [`tmux_location`], for many panes in one look: every tmux server is
+/// asked once, and so is the system for the clients' command lines.
+#[derive(Default)]
+pub(super) struct TmuxClients {
+    command_lines: OnceCell<HashMap<u32, String>>,
+    listings: RefCell<Vec<(TmuxServer, Option<String>)>>,
+}
+
+impl TmuxClients {
+    pub(super) fn location(&self, pid: u32, command: &str) -> Option<String> {
+        let tmux = tmux_binary(command)?;
+        // The client's own -L or -S says which tmux server it talks to.
+        let args = self.command_lines.get_or_init(command_lines).get(&pid)?;
+        let server = (tmux, server_args(args));
+        let mut listings = self.listings.borrow_mut();
+        let at = match listings.iter().position(|(known, _)| *known == server) {
+            Some(at) => at,
+            None => {
+                let listing = list_clients(&server);
+                listings.push((server, listing));
+                listings.len() - 1
+            }
+        };
+        client_location(listings[at].1.as_deref()?, pid)
+    }
+}
+
+/// Every process's command line.
+fn command_lines() -> HashMap<u32, String> {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axwwo", "pid=,args="])
         .output()
-        .ok()?;
-    let args = String::from_utf8_lossy(&args.stdout).into_owned();
+    else {
+        return HashMap::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, args) = line.trim_start().split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, args.trim().to_owned()))
+        })
+        .collect()
+}
+
+fn list_clients((tmux, args): &TmuxServer) -> Option<String> {
     let output = Command::new(tmux)
-        .args(server_args(&args))
+        .args(args)
         .args([
             "list-clients",
             "-F",
@@ -246,7 +291,11 @@ pub(super) fn tmux_location(pid: u32, command: &str) -> Option<String> {
         ])
         .output()
         .ok()?;
-    let listing = String::from_utf8_lossy(&output.stdout).into_owned();
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Where the client `pid` is in what [`list_clients`] answered.
+fn client_location(listing: &str, pid: u32) -> Option<String> {
     listing.lines().find_map(|line| {
         let (client, location) = line.split_once('\t')?;
         (client.trim().parse() == Ok(pid)).then(|| location.trim().to_owned())
@@ -410,6 +459,13 @@ mod tests {
             resolve(Some(400), &rows, &gone, &table(), |_, _| None),
             None
         );
+    }
+
+    #[test]
+    fn a_client_is_found_in_the_listing() {
+        let listing = "310\tB:@2.%2\n311\tA:@1.%1\n";
+        assert_eq!(client_location(listing, 311).as_deref(), Some("A:@1.%1"));
+        assert_eq!(client_location(listing, 31), None);
     }
 
     #[test]
