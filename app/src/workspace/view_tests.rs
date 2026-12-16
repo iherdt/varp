@@ -5826,3 +5826,92 @@ fn test_tab_group_rename_blur_does_not_commit_unfinished_name() {
         });
     });
 }
+
+/// A collapsed group comes back collapsed from a launch config, also when it
+/// has several tabs: each tab after the first is inserted while its group is
+/// active, which expands that group.
+#[test]
+fn test_open_launch_config_keeps_collapsed_groups() {
+    use crate::launch_configs::launch_config::{
+        PaneMode, PaneTemplateType, TabGroupTemplate, TabTemplate,
+    };
+
+    let _grouped_tabs_guard = FeatureFlag::GroupedTabs.override_enabled(true);
+
+    let tab = |title: &str, group: Option<usize>| TabTemplate {
+        title: Some(title.to_owned()),
+        layout: PaneTemplateType::PaneTemplate {
+            is_focused: Some(true),
+            cwd: std::env::temp_dir(),
+            commands: vec![],
+            pane_mode: PaneMode::Terminal,
+            shell: None,
+        },
+        commands: vec![],
+        color: None,
+        group,
+    };
+    let group = |name: &str, collapsed: bool| TabGroupTemplate {
+        name: Some(name.to_owned()),
+        color: None,
+        collapsed,
+        pinned: false,
+    };
+    let window = WindowTemplate {
+        active_tab_index: Some(0),
+        tabs: vec![
+            tab("loose", None),
+            tab("a1", Some(0)),
+            tab("a2", Some(0)),
+            tab("a3", Some(0)),
+            tab("b1", Some(1)),
+            tab("b2", Some(1)),
+            tab("c1", Some(2)),
+        ],
+        tab_groups: vec![group("a", true), group("b", false), group("c", true)],
+    };
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+        workspace.update(&mut app, |workspace, ctx| {
+            // The config opens next to a tab whose own group is collapsed.
+            workspace.handle_action(
+                &WorkspaceAction::SelectNewSessionMenuItem(NewSessionMenuItem::CreateNewTabGroup),
+                ctx,
+            );
+            let host_group_id = workspace.tabs[workspace.active_tab_index()]
+                .group_id
+                .expect("active tab should be in a group");
+            workspace.handle_action(
+                &WorkspaceAction::ToggleTabGroupCollapsed(host_group_id),
+                ctx,
+            );
+
+            workspace.open_launch_config_window(window, ctx);
+
+            let state = |name: &str| {
+                workspace
+                    .tab_groups
+                    .values()
+                    .find(|group| group.name.as_deref() == Some(name))
+                    .map(|group| {
+                        let members = workspace
+                            .tabs
+                            .iter()
+                            .filter(|tab| tab.group_id == Some(group.id))
+                            .count();
+                        (group.collapsed, members)
+                    })
+            };
+            assert_eq!(state("a"), Some((true, 3)));
+            assert_eq!(state("b"), Some((false, 2)));
+            assert_eq!(state("c"), Some((true, 1)));
+            assert!(
+                workspace.tab_groups[&host_group_id].collapsed,
+                "the group next to the restored tabs should stay collapsed"
+            );
+        });
+    });
+}
