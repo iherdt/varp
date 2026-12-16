@@ -50,6 +50,7 @@ use crate::ui_components::color_dot::{TAB_COLOR_OPTIONS, render_color_dot};
 use crate::util::bindings::{keybinding_name_to_display_string, keybinding_name_to_keystroke};
 use crate::util::truncation::truncate_from_end;
 use crate::window_settings::WindowSettings;
+use crate::workspace::session_places::TabsView;
 use crate::workspace::sync_inputs::SyncedInputState;
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
 use crate::workspace::tab_settings::{
@@ -774,6 +775,11 @@ impl TabData {
     ) -> Vec<MenuItem<WorkspaceAction>> {
         let mut menu_items = vec![];
         let uses_vertical_tabs = uses_vertical_tabs(ctx);
+        // With tabs left out of the list, or in another order, "other" and
+        // "below" would close tabs that are not the ones on screen.
+        let view = TabsView::current(ctx);
+        let lists_all = !uses_vertical_tabs || !view.sessions_only;
+        let lists_in_order = !uses_vertical_tabs || view.is_default();
 
         if ContextFlag::CloseWindow.is_enabled() || tabs_len != 1 {
             menu_items.push(
@@ -782,7 +788,7 @@ impl TabData {
                     .into_item(),
             );
         }
-        if tabs_len > 1 {
+        if tabs_len > 1 && lists_all {
             menu_items.push(
                 MenuItemFields::new("Close other tabs")
                     .with_on_select_action(WorkspaceAction::CloseOtherTabs(index))
@@ -790,7 +796,7 @@ impl TabData {
             );
         }
         let not_last_tab = index != tabs_len - 1;
-        if not_last_tab {
+        if not_last_tab && lists_in_order {
             menu_items.push(
                 MenuItemFields::new(if uses_vertical_tabs {
                     "Close Tabs Below"

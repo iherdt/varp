@@ -338,6 +338,46 @@ settings::macros::implement_setting_for_enum!(
     settings_value::SettingsValue,
 )]
 #[schemars(
+    description = "How the vertical tabs panel is cut into sections.",
+    rename_all = "snake_case"
+)]
+pub enum VerticalTabsArrangement {
+    /// The window's own tab groups, in tab order.
+    #[default]
+    Groups,
+    /// By when the tab's agent session last did something.
+    Date,
+    /// By what the tab's agent session is doing.
+    Status,
+    /// By the folder the tab's agent session, or its shell, is in.
+    Folder,
+    /// One list in tab order.
+    None,
+}
+
+settings::macros::implement_setting_for_enum!(
+    VerticalTabsArrangement,
+    TabSettings,
+    SupportedPlatforms::ALL,
+    SyncToCloud::Globally(RespectUserSyncSetting::Yes),
+    surface: settings::SettingSurfaces::GUI,
+    private: false,
+    toml_path: "appearance.vertical_tabs.arrangement",
+    description: "How the vertical tabs panel is cut into sections.",
+);
+
+#[derive(
+    Default,
+    Debug,
+    serde::Serialize,
+    serde::Deserialize,
+    PartialEq,
+    Copy,
+    Clone,
+    schemars::JsonSchema,
+    settings_value::SettingsValue,
+)]
+#[schemars(
     description = "Granularity of rows displayed in the vertical tabs panel.",
     rename_all = "snake_case"
 )]
@@ -536,6 +576,17 @@ define_settings_group!(TabSettings, settings: [
         private: false,
         toml_path: "appearance.vertical_tabs.use_latest_prompt_as_title",
         description: "Whether vertical tab names for agent conversations use the latest user prompt.",
+    },
+    vertical_tabs_arrangement: VerticalTabsArrangement,
+    vertical_tabs_sessions_only: VerticalTabsSessionsOnly {
+        type: bool,
+        default: false,
+        supported_platforms: SupportedPlatforms::ALL,
+        sync_to_cloud: SyncToCloud::Globally(RespectUserSyncSetting::Yes),
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "appearance.vertical_tabs.sessions_only",
+        description: "Whether vertical tabs lists only the tabs that show a running agent session.",
     },
     vertical_tabs_display_granularity: VerticalTabsDisplayGranularity,
     vertical_tabs_tab_item_mode: VerticalTabsTabItemMode,

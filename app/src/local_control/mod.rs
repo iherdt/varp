@@ -97,6 +97,8 @@ use permissions::{ensure_action_allowed, ensure_protocol_version};
 #[cfg(unix)]
 pub use remote::RemoteBridgeServer;
 #[cfg(unix)]
+pub(crate) use remote::shown;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use warp_core::channel::ChannelState;
 use warpui::{Entity, ModelContext, ModelSpawner, SingletonEntity};

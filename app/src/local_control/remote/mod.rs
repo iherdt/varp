@@ -42,7 +42,7 @@ mod files;
 mod mirror;
 mod ops;
 mod sessions;
-mod shown;
+pub(crate) mod shown;
 mod state;
 mod transcript;
 
