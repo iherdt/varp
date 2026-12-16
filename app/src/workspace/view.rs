@@ -17,6 +17,7 @@ pub(crate) mod openwarp_launch_modal;
 pub(crate) mod orchestration_launch_modal;
 pub(crate) mod right_panel;
 mod startup_directory;
+mod tab_arrangement;
 mod tab_grouping;
 // Fork (remote bridge): tab-group operations without the desktop UI.
 pub(crate) mod remote_ops;
@@ -503,6 +504,7 @@ use crate::workspace::cross_window_tab_drag::{
 use crate::workspace::header_toolbar_editor::{HeaderToolbarEditorEvent, HeaderToolbarEditorModal};
 use crate::workspace::header_toolbar_item::HeaderToolbarItemKind;
 use crate::workspace::one_time_modal_model::OneTimeModalModel;
+use crate::workspace::session_places::{SessionPlaces, TabsView};
 use crate::workspace::sync_inputs::SyncedInputState;
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
 use crate::workspace::tab_settings::TabCloseButtonPosition;
@@ -2984,6 +2986,12 @@ impl Workspace {
             ctx.notify();
         });
 
+        if ctx.has_singleton_model::<SessionPlaces>() {
+            ctx.observe(&SessionPlaces::handle(ctx), |_, _, ctx| {
+                ctx.notify();
+            });
+        }
+
         ctx.observe(&RelaunchModel::handle(ctx), |_, _, ctx| {
             ctx.notify();
         });
@@ -3901,7 +3909,9 @@ impl Workspace {
                 }
                 ctx.notify();
             }
-            TabSettingsChangedEvent::VerticalTabsViewMode { .. }
+            TabSettingsChangedEvent::VerticalTabsArrangement { .. }
+            | TabSettingsChangedEvent::VerticalTabsSessionsOnly { .. }
+            | TabSettingsChangedEvent::VerticalTabsViewMode { .. }
             | TabSettingsChangedEvent::VerticalTabsTabItemMode { .. }
             | TabSettingsChangedEvent::VerticalTabsPrimaryInfo { .. }
             | TabSettingsChangedEvent::VerticalTabsCompactSubtitle { .. }
@@ -8171,8 +8181,10 @@ impl Workspace {
         }
 
         let terminal_colors = Appearance::as_ref(ctx).theme().terminal_colors().normal;
+        let is_vertical = uses_vertical_tabs(ctx);
+        let lists_all = !is_vertical || !TabsView::current(ctx).sessions_only;
         let menu_items =
-            self.tab_group_menu_items(group_id, uses_vertical_tabs(ctx), terminal_colors);
+            self.tab_group_menu_items(group_id, is_vertical, lists_all, terminal_colors);
         ctx.update_view(&self.tab_right_click_menu, |context_menu, view_ctx| {
             context_menu.set_items(menu_items, view_ctx);
         });
@@ -9635,6 +9647,7 @@ impl Workspace {
 
     fn close_vertical_tabs_settings_popup(&mut self) {
         self.vertical_tabs_panel.show_settings_popup = false;
+        self.vertical_tabs_panel.show_filter_popup = false;
     }
 
     /// Sets the visibility state of the agent management view
@@ -10261,6 +10274,7 @@ impl Workspace {
         &self,
         group_id: TabGroupId,
         is_vertical: bool,
+        lists_all: bool,
         terminal_colors: AnsiColors,
     ) -> Vec<MenuItem<WorkspaceAction>> {
         let Some((first, last)) = group_member_index_range(&self.tabs, group_id) else {
@@ -10310,14 +10324,16 @@ impl Workspace {
                     .with_on_select_action(WorkspaceAction::CloseTabGroup(group_id))
                     .into_item(),
             ];
-            if has_tabs_outside {
+            // With tabs left out of the list these would close tabs that are
+            // not on screen.
+            if has_tabs_outside && lists_all {
                 items.push(
                     MenuItemFields::new("Close other tabs")
                         .with_on_select_action(WorkspaceAction::CloseTabsOutsideGroup(group_id))
                         .into_item(),
                 );
             }
-            if has_tabs_above {
+            if has_tabs_above && lists_all {
                 let label = if is_vertical {
                     "Close tabs above"
                 } else {
@@ -10329,7 +10345,7 @@ impl Workspace {
                         .into_item(),
                 );
             }
-            if has_tabs_below {
+            if has_tabs_below && lists_all {
                 let label = if is_vertical {
                     "Close tabs below"
                 } else {
@@ -12197,50 +12213,40 @@ impl Workspace {
     }
 
     pub fn activate_prev_tab(&mut self, ctx: &mut ViewContext<Self>) {
-        let index = if self.vertical_tabs_panel.search_query.is_empty() {
-            if self.active_tab_index > 0 {
-                self.active_tab_index - 1
-            } else {
-                self.tabs.len() - 1
+        let index = if let Some(listed) = vertical_tabs::listed_tab_order(self, ctx) {
+            match listed.iter().position(|&i| i == self.active_tab_index) {
+                Some(at) => listed[(at + listed.len() - 1) % listed.len()],
+                None => listed
+                    .iter()
+                    .rev()
+                    .find(|&&i| i < self.active_tab_index)
+                    .or_else(|| listed.last())
+                    .copied()
+                    .unwrap_or(self.active_tab_index),
             }
+        } else if self.active_tab_index > 0 {
+            self.active_tab_index - 1
         } else {
-            let matching = self.vertical_tabs_panel.matching_tab_indices(
-                &self.tabs,
-                &self.tab_groups,
-                self.active_tab_index,
-                ctx,
-            );
-            matching
-                .iter()
-                .rev()
-                .find(|&&i| i < self.active_tab_index)
-                .or_else(|| matching.last())
-                .copied()
-                .unwrap_or(self.active_tab_index)
+            self.tabs.len() - 1
         };
         self.activate_tab(index, ctx);
     }
 
     pub fn activate_next_tab(&mut self, ctx: &mut ViewContext<Self>) {
-        let index = if self.vertical_tabs_panel.search_query.is_empty() {
-            if self.active_tab_index + 1 < self.tabs.len() {
-                self.active_tab_index + 1
-            } else {
-                0
+        let index = if let Some(listed) = vertical_tabs::listed_tab_order(self, ctx) {
+            match listed.iter().position(|&i| i == self.active_tab_index) {
+                Some(at) => listed[(at + 1) % listed.len()],
+                None => listed
+                    .iter()
+                    .find(|&&i| i > self.active_tab_index)
+                    .or_else(|| listed.first())
+                    .copied()
+                    .unwrap_or(self.active_tab_index),
             }
+        } else if self.active_tab_index + 1 < self.tabs.len() {
+            self.active_tab_index + 1
         } else {
-            let matching = self.vertical_tabs_panel.matching_tab_indices(
-                &self.tabs,
-                &self.tab_groups,
-                self.active_tab_index,
-                ctx,
-            );
-            matching
-                .iter()
-                .find(|&&i| i > self.active_tab_index)
-                .or_else(|| matching.first())
-                .copied()
-                .unwrap_or(self.active_tab_index)
+            0
         };
         self.activate_tab(index, ctx);
     }
@@ -25082,6 +25088,38 @@ impl TypedActionView for Workspace {
                     ctx.notify();
                 }
             }
+            ToggleVerticalTabsFilterPopup => {
+                if FeatureFlag::VerticalTabs.is_enabled()
+                    && *TabSettings::as_ref(ctx).use_vertical_tabs
+                    && self.vertical_tabs_panel_open
+                {
+                    self.vertical_tabs_panel.show_filter_popup =
+                        !self.vertical_tabs_panel.show_filter_popup;
+                    ctx.notify();
+                }
+            }
+            SetVerticalTabsArrangement(arrangement) => {
+                let arrangement = *arrangement;
+                TabSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    let _ = settings
+                        .vertical_tabs_arrangement
+                        .set_value(arrangement, ctx);
+                });
+                ctx.notify();
+            }
+            SetVerticalTabsSessionsOnly(sessions_only) => {
+                let sessions_only = *sessions_only;
+                TabSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    let _ = settings
+                        .vertical_tabs_sessions_only
+                        .set_value(sessions_only, ctx);
+                });
+                ctx.notify();
+            }
+            ToggleVerticalTabsSection(id) => {
+                self.vertical_tabs_panel.toggle_section(id);
+                ctx.notify();
+            }
             SetVerticalTabsDisplayGranularity(granularity) => {
                 let granularity = *granularity;
                 TabSettings::handle(ctx).update(ctx, |settings, ctx| {
@@ -27053,6 +27091,32 @@ impl View for Workspace {
                     .finish(),
                 OffsetPositioning::offset_from_save_position_element(
                     VERTICAL_TABS_SETTINGS_BUTTON_POSITION_ID,
+                    vec2f(0., 4.),
+                    PositionedElementOffsetBounds::WindowByPosition,
+                    PositionedElementAnchor::BottomLeft,
+                    ChildAnchor::TopLeft,
+                ),
+            );
+        }
+
+        if !use_simplified_wasm_tab_bar
+            && FeatureFlag::VerticalTabs.is_enabled()
+            && *TabSettings::as_ref(app).use_vertical_tabs
+            && self.vertical_tabs_panel_open
+            && self.vertical_tabs_panel.show_filter_popup
+        {
+            stack.add_positioned_overlay_child(
+                Dismiss::new(vertical_tabs::render_filter_popup(
+                    &self.vertical_tabs_panel,
+                    app,
+                ))
+                .prevent_interaction_with_other_elements()
+                .on_dismiss(|ctx, _| {
+                    ctx.dispatch_typed_action(WorkspaceAction::ToggleVerticalTabsFilterPopup);
+                })
+                .finish(),
+                OffsetPositioning::offset_from_save_position_element(
+                    vertical_tabs::VERTICAL_TABS_FILTER_BUTTON_POSITION_ID,
                     vec2f(0., 4.),
                     PositionedElementOffsetBounds::WindowByPosition,
                     PositionedElementAnchor::BottomLeft,

@@ -76,6 +76,19 @@ impl Workspace {
             .iter()
             .position(|tab| tab.pane_group.id() == locator.pane_group_id)
         {
+            // In a list that is not in tab order the range is what stands
+            // between the two rows on screen.
+            if let Some(listed) = super::vertical_tabs::listed_tab_order(self, ctx)
+                && let Some(anchor_at) = listed.iter().position(|&i| i == self.active_tab_index)
+                && let Some(clicked_at) = listed.iter().position(|&i| i == clicked_index)
+            {
+                let range = anchor_at.min(clicked_at)..=anchor_at.max(clicked_at);
+                for &index in &listed[range] {
+                    self.tabs[index].in_multi_selection = true;
+                }
+                ctx.notify();
+                return;
+            }
             self.set_tab_range_selection(self.active_tab_index, clicked_index, ctx);
         }
     }

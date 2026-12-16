@@ -113,6 +113,7 @@ pub(crate) fn initialize_app_with_team_client(app: &mut App, team_client: Arc<dy
     app.add_singleton_model(|_| NetworkStatus::new());
     app.add_singleton_model(|_| SystemStats::new());
     app.add_singleton_model(|_| crate::tab::TabShortcutModifierState::new());
+    app.add_singleton_model(|_| SessionPlaces::new_for_test());
     app.add_singleton_model(SyncQueue::mock);
     app.add_singleton_model(CloudModel::mock);
     app.add_singleton_model(CloudEnvironmentCatalog::new);
@@ -5912,6 +5913,110 @@ fn test_open_launch_config_keeps_collapsed_groups() {
                 workspace.tab_groups[&host_group_id].collapsed,
                 "the group next to the restored tabs should stay collapsed"
             );
+        });
+    });
+}
+
+#[test]
+fn test_vertical_tabs_arranged_by_session_status() {
+    use crate::workspace::session_places::SessionPlace;
+    use crate::workspace::tab_settings::VerticalTabsArrangement;
+
+    let _vertical_tabs_guard = FeatureFlag::VerticalTabs.override_enabled(true);
+    let _grouped_tabs_guard = FeatureFlag::GroupedTabs.override_enabled(true);
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        app.update(|ctx| {
+            TabSettings::handle(ctx).update(ctx, |settings, ctx| {
+                report_if_error!(settings.use_vertical_tabs.set_value(true, ctx));
+            });
+        });
+        let workspace = mock_workspace(&mut app);
+
+        // Tab 0 shows no session; of the others 1 is idle, 2 and 3 work.
+        let sessions = workspace.update(&mut app, |workspace, ctx| {
+            workspace.vertical_tabs_panel_open = true;
+            for _ in 0..3 {
+                workspace.add_terminal_tab(false, ctx);
+            }
+            assert_eq!(workspace.tabs.len(), 4);
+            [(1, "idle", 10), (2, "busy", 20), (3, "busy", 30)]
+                .into_iter()
+                .map(|(index, status, updated)| {
+                    let pane_group = workspace.tabs[index].pane_group.clone();
+                    let pane_id = pane_group.as_ref(ctx).focused_pane_id(ctx);
+                    pane_group
+                        .as_ref(ctx)
+                        .terminal_view_from_pane_id(pane_id, ctx)
+                        .expect("a terminal")
+                        .as_ref(ctx)
+                        .model
+                        .lock()
+                        .simulate_long_running_block("claude", "");
+                    let place = SessionPlace {
+                        folder: "/Users/me/Base".to_owned(),
+                        status: status.to_owned(),
+                        updated: chrono::DateTime::from_timestamp(updated, 0),
+                    };
+                    (pane_id, place)
+                })
+                .collect::<Vec<_>>()
+        });
+        app.update(|ctx| {
+            SessionPlaces::handle(ctx)
+                .update(ctx, |places, ctx| places.set_for_test(sessions, ctx));
+        });
+
+        workspace.update(&mut app, |workspace, ctx| {
+            let listed = |workspace: &Workspace, ctx: &AppContext| {
+                vertical_tabs::listed_tab_order(workspace, ctx)
+            };
+            // As it is without the fork: simply every tab.
+            assert_eq!(listed(workspace, ctx), None);
+
+            workspace.handle_action(&WorkspaceAction::SetVerticalTabsSessionsOnly(true), ctx);
+            assert_eq!(listed(workspace, ctx), Some(vec![1, 2, 3]));
+
+            workspace.handle_action(
+                &WorkspaceAction::SetVerticalTabsArrangement(VerticalTabsArrangement::Status),
+                ctx,
+            );
+            assert_eq!(listed(workspace, ctx), Some(vec![3, 2, 1]));
+
+            workspace.handle_action(&WorkspaceAction::SetVerticalTabsSessionsOnly(false), ctx);
+            assert_eq!(listed(workspace, ctx), Some(vec![3, 2, 1, 0]));
+
+            // Next and previous follow the list, not the tab order.
+            workspace.activate_tab(3, ctx);
+            workspace.activate_next_tab(ctx);
+            assert_eq!(workspace.active_tab_index(), 2);
+            workspace.activate_prev_tab(ctx);
+            workspace.activate_prev_tab(ctx);
+            assert_eq!(workspace.active_tab_index(), 0);
+
+            // So does a range: from 3 to 1 stands 2, and not 0.
+            workspace.activate_tab(3, ctx);
+            let pane_group = workspace.tabs[1].pane_group.clone();
+            let locator = PaneViewLocator {
+                pane_group_id: pane_group.id(),
+                pane_id: pane_group.as_ref(ctx).focused_pane_id(ctx),
+            };
+            workspace.handle_action(&WorkspaceAction::ShiftSelectTabRange { locator }, ctx);
+            let selected: Vec<bool> = workspace
+                .tabs
+                .iter()
+                .map(|tab| tab.in_multi_selection)
+                .collect();
+            assert_eq!(selected, [false, true, true, true]);
+        });
+        // Draws every section, the menu and the marks once.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.handle_action(&WorkspaceAction::ToggleVerticalTabsFilterPopup, ctx);
+            assert!(workspace.vertical_tabs_panel.show_filter_popup);
+        });
+        workspace.read(&app, |workspace, ctx| {
+            workspace.render(ctx);
         });
     });
 }
