@@ -13,16 +13,15 @@
 //! (`far::sessions`), however many panes show sessions there.
 
 use serde_json::{Value, json};
-use warpui::ModelContext;
+use warpui::AppContext;
 
-use super::super::LocalControlBridge;
 use super::far::{self, Route};
 use super::mirror;
 use super::sessions::{self, Processes, Record};
 use crate::workspace::Workspace;
 
 /// A pane in which a program runs: its shell and the rows it shows.
-pub(super) struct Shown {
+pub(crate) struct Shown {
     tab: String,
     pane: String,
     shell: Option<u32>,
@@ -30,7 +29,7 @@ pub(super) struct Shown {
 }
 
 /// Every pane in which a program runs. Cheap: it reads what the app holds.
-pub(super) fn panes(ctx: &mut ModelContext<LocalControlBridge>) -> Vec<Shown> {
+pub(crate) fn panes(ctx: &AppContext) -> Vec<Shown> {
     let mut found = Vec::new();
     for window_id in ctx.window_ids().collect::<Vec<_>>() {
         let Some(workspace) = ctx
@@ -67,9 +66,46 @@ pub(super) fn panes(ctx: &mut ModelContext<LocalControlBridge>) -> Vec<Shown> {
     found
 }
 
+/// The session a pane shows.
+pub(crate) struct Place {
+    tab: String,
+    /// The pane's id, as text.
+    pub(crate) pane: String,
+    pub(crate) name: String,
+    session: String,
+    /// The folder it runs in.
+    pub(crate) cwd: String,
+    /// What it is doing, in Claude Code's word. Empty when not known.
+    pub(crate) status: String,
+    /// When that last changed, in milliseconds since 1970. 0 when not known.
+    pub(crate) updated: u64,
+    far: bool,
+}
+
+/// [`find`], as the answer to a client.
+pub(super) fn places(shown: Vec<Shown>) -> Value {
+    let sessions = find(shown)
+        .into_iter()
+        .map(|place| {
+            json!({
+                "tab": place.tab,
+                "pane": place.pane,
+                "name": place.name,
+                "session": place.session,
+                "cwd": place.cwd,
+                "status": place.status,
+                "updated": place.updated,
+                "far": place.far,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "sessions": sessions })
+}
+
 /// The sessions those panes show. Not for the app's own thread: it looks at
 /// the running processes and may ask other machines.
-pub(super) fn places(shown: Vec<Shown>) -> Value {
+pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
+    let tmux = sessions::TmuxClients::default();
     let processes = sessions::processes();
     let records = dirs::home_dir()
         .map(|home| sessions::records(&home))
@@ -82,24 +118,24 @@ pub(super) fn places(shown: Vec<Shown>) -> Value {
             &pane.rows,
             &records,
             &processes,
-            sessions::tmux_location,
+            |pid, command| tmux.location(pid, command),
         );
         let far = here.is_none();
         let Some(record) = here.or_else(|| far_record(&pane, &processes, &mut machines)) else {
             continue;
         };
-        found.push(json!({
-            "tab": pane.tab,
-            "pane": pane.pane,
-            "name": record.name,
-            "session": record.session,
-            "cwd": record.cwd,
-            "status": record.status,
-            "updated": record.updated,
-            "far": far,
-        }));
+        found.push(Place {
+            tab: pane.tab,
+            pane: pane.pane,
+            name: record.name,
+            session: record.session,
+            cwd: record.cwd,
+            status: record.status,
+            updated: record.updated,
+            far,
+        });
     }
-    json!({ "sessions": found })
+    found
 }
 
 /// The record of the session a pane shows from the machine it is connected
