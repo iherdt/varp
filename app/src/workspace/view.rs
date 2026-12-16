@@ -4008,6 +4008,9 @@ impl Workspace {
             .tabs
             .get(self.active_tab_index)
             .and_then(|tab| tab.group_id);
+        let host_group_collapsed = host_group_id
+            .and_then(|id| self.tab_groups.get(&id))
+            .is_some_and(|group| group.collapsed);
 
         window
             .tabs
@@ -4031,6 +4034,20 @@ impl Workspace {
                 self.tabs[index].group_id = memberships[tab_index]
                     .and_then(|group_index| group_ids.get(group_index).copied().flatten());
             });
+
+        // A new tab expands the group it inherits from the active tab, so the
+        // inserts above expanded every group with more than one tab, and the
+        // host group. Put the collapsed state back.
+        for (group_id, group_template) in group_ids.iter().zip(&window.tab_groups) {
+            if let Some(group) = group_id.and_then(|id| self.tab_groups.get_mut(&id)) {
+                group.collapsed = group_template.collapsed;
+            }
+        }
+        if host_group_collapsed
+            && let Some(group) = host_group_id.and_then(|id| self.tab_groups.get_mut(&id))
+        {
+            group.collapsed = true;
+        }
 
         // A pinned group makes its members effectively pinned, and the pinned
         // region is a prefix of the tab list. The inserts above ran while the
