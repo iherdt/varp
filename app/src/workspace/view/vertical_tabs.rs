@@ -41,6 +41,7 @@ use warpui::ui_components::components::{UiComponent, UiComponentStyles};
 use warpui::ui_components::text_input::TextInput;
 use warpui::{AppContext, EntityId, SingletonEntity, ViewHandle, WindowId};
 
+use super::tab_arrangement::{self, Section, TabFacts};
 use super::{render_group_member_icon_collage, select_unique_pane_kinds};
 use crate::FeatureFlag;
 use crate::ai::agent::conversation::{ConversationStatus, StatusColorStyle};
@@ -75,11 +76,13 @@ use crate::util::bindings::keybinding_name_to_display_string;
 use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
 use crate::workspace::cross_window_tab_drag::CrossWindowTabDrag;
 use crate::workspace::hoa_onboarding::HoaOnboardingStep;
+use crate::workspace::session_places::{SessionPlace, SessionPlaces, TabsView};
 use crate::workspace::sync_inputs::SyncedInputState;
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
 use crate::workspace::tab_settings::{
-    TabSettings, VerticalTabsCompactSubtitle, VerticalTabsDisplayGranularity,
-    VerticalTabsPrimaryInfo, VerticalTabsTabItemMode, VerticalTabsViewMode,
+    TabSettings, VerticalTabsArrangement, VerticalTabsCompactSubtitle,
+    VerticalTabsDisplayGranularity, VerticalTabsPrimaryInfo, VerticalTabsTabItemMode,
+    VerticalTabsViewMode,
 };
 use crate::workspace::view::vertical_tabs::telemetry::{
     VerticalTabsChipEntrypoint, VerticalTabsTelemetryEvent,
@@ -108,6 +111,7 @@ const GROUP_ACTION_BUTTON_GAP: f32 = 2.;
 const ROW_CORNER_RADIUS: f32 = 4.;
 const TAB_GROUP_MEMBER_INDENT: f32 = 12.;
 const TAB_GROUP_ICON_SIZE: f32 = 16.;
+const SECTION_CHEVRON_SIZE: f32 = 12.;
 const TAB_GROUP_CONTENT_INSET: f32 = 4.;
 const BADGE_ICON_SIZE: f32 = 12.;
 const DETAIL_SIDECAR_DEFAULT_WIDTH: f32 = 320.;
@@ -731,6 +735,14 @@ pub(super) struct VerticalTabsPanelState {
     show_details_on_hover_mouse_state: MouseStateHandle,
     panel_right_click_mouse_state: MouseStateHandle,
     pub(super) show_settings_popup: bool,
+    filter_button_mouse_state: MouseStateHandle,
+    density_button_mouse_state: MouseStateHandle,
+    /// One per row of the filter menu, top to bottom.
+    filter_option_mouse_states: [MouseStateHandle; 7],
+    pub(super) show_filter_popup: bool,
+    /// Sections of an arrangement that are folded, by their id.
+    folded_sections: HashSet<String>,
+    section_mouse_states: RefCell<HashMap<String, MouseStateHandle>>,
 }
 
 impl Default for VerticalTabsPanelState {
@@ -769,6 +781,12 @@ impl Default for VerticalTabsPanelState {
             show_details_on_hover_mouse_state: Default::default(),
             panel_right_click_mouse_state: Default::default(),
             show_settings_popup: false,
+            filter_button_mouse_state: Default::default(),
+            density_button_mouse_state: Default::default(),
+            filter_option_mouse_states: Default::default(),
+            show_filter_popup: false,
+            folded_sections: HashSet::new(),
+            section_mouse_states: RefCell::default(),
         }
     }
 }
@@ -1160,6 +1178,12 @@ fn resolve_summary_pane_kind_icons(
 }
 
 impl VerticalTabsPanelState {
+    pub(super) fn toggle_section(&mut self, id: &str) {
+        if !self.folded_sections.remove(id) {
+            self.folded_sections.insert(id.to_owned());
+        }
+    }
+
     pub(super) fn scroll_to_tab(&self, tab_index: usize) {
         self.scroll_state.scroll_to_position(ScrollTarget {
             position_id: tab_position_id(tab_index),
@@ -1273,6 +1297,7 @@ const CONTROL_BAR_BUTTON_RADIUS: Radius = Radius::Pixels(4.);
 const SPLIT_BUTTON_HEIGHT: f32 = SEARCH_BAR_HEIGHT;
 pub(super) const VERTICAL_TABS_ADD_TAB_POSITION_ID: &str = "vertical_tabs_add_tab_button";
 pub(super) const VERTICAL_TABS_SETTINGS_BUTTON_POSITION_ID: &str = "vertical_tabs_settings_button";
+pub(super) const VERTICAL_TABS_FILTER_BUTTON_POSITION_ID: &str = "vertical_tabs_filter_button";
 
 pub(super) fn vtab_action_buttons_position_id(tab_index: usize) -> String {
     format!("vtab_action_buttons_{tab_index}")
@@ -1431,6 +1456,8 @@ fn render_control_bar(
         .with_child(Shrinkable::new(1., text_input).finish())
         .finish();
 
+    let filter_button = render_filter_button(state, app);
+    let density_button = render_density_button(state, app);
     let settings_button = render_settings_button(state, appearance);
     let new_tab_button = render_new_tab_button(state, workspace, appearance, app);
 
@@ -1440,6 +1467,8 @@ fn render_control_bar(
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(CONTROL_BAR_SPACING)
             .with_child(Shrinkable::new(1., search_bar).finish())
+            .with_child(filter_button)
+            .with_child(density_button)
             .with_child(settings_button)
             .with_child(new_tab_button)
             .finish(),
@@ -1508,6 +1537,106 @@ fn render_detail_kind_badge_icon(
             typed.icon().to_warpui_icon(fill).finish()
         }
     }
+}
+
+/// A button of the control bar, drawn as the settings button is.
+fn render_control_bar_button(
+    icon: WarpIcon,
+    tooltip: &'static str,
+    is_lit: bool,
+    is_open: bool,
+    mouse_state: MouseStateHandle,
+    action: WorkspaceAction,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    let theme = appearance.theme();
+    let color = if is_lit || is_open {
+        theme.main_text_color(theme.background())
+    } else {
+        theme.sub_text_color(theme.background())
+    };
+    let ui_builder = appearance.ui_builder().clone();
+    Hoverable::new(mouse_state, move |hover_state| {
+        let background = if is_lit || is_open {
+            internal_colors::fg_overlay_3(theme)
+        } else if hover_state.is_hovered() {
+            internal_colors::fg_overlay_2(theme)
+        } else {
+            ThemeFill::Solid(ColorU::transparent_black())
+        };
+        let button = Container::new(
+            ConstrainedBox::new(icon.to_warpui_icon(color).finish())
+                .with_width(16.)
+                .with_height(16.)
+                .finish(),
+        )
+        .with_padding(Padding::uniform(2.))
+        .with_background(background)
+        .with_corner_radius(CornerRadius::with_all(CONTROL_BAR_BUTTON_RADIUS))
+        .finish();
+        if !hover_state.is_hovered() || is_open {
+            return button;
+        }
+        let mut stack = Stack::new().with_child(button);
+        stack.add_positioned_overlay_child(
+            ui_builder.tool_tip(tooltip.to_owned()).build().finish(),
+            OffsetPositioning::offset_from_parent(
+                vec2f(0., 4.),
+                ParentOffsetBounds::WindowByPosition,
+                ParentAnchor::BottomMiddle,
+                ChildAnchor::TopMiddle,
+            ),
+        );
+        stack.finish()
+    })
+    .on_click(move |ctx, _, _| {
+        ctx.dispatch_typed_action(action.clone());
+    })
+    .with_cursor(Cursor::PointingHand)
+    .finish()
+}
+
+/// Which tabs to list and how to cut the list into sections. Lit while that is
+/// not the window's own groups with all their tabs.
+fn render_filter_button(state: &VerticalTabsPanelState, app: &AppContext) -> Box<dyn Element> {
+    SavePosition::new(
+        render_control_bar_button(
+            WarpIcon::FilterLines,
+            "Filter and group tabs",
+            !TabsView::current(app).is_default(),
+            state.show_filter_popup,
+            state.filter_button_mouse_state.clone(),
+            WorkspaceAction::ToggleVerticalTabsFilterPopup,
+            Appearance::as_ref(app),
+        ),
+        VERTICAL_TABS_FILTER_BUTTON_POSITION_ID,
+    )
+    .finish()
+}
+
+/// Changes between compact and expanded rows; shows the one a click leads to.
+fn render_density_button(state: &VerticalTabsPanelState, app: &AppContext) -> Box<dyn Element> {
+    let (icon, tooltip, next) = match *TabSettings::as_ref(app).vertical_tabs_view_mode.value() {
+        VerticalTabsViewMode::Compact => (
+            WarpIcon::Grid,
+            "Expanded rows",
+            VerticalTabsViewMode::Expanded,
+        ),
+        VerticalTabsViewMode::Expanded => (
+            WarpIcon::Menu01,
+            "Compact rows",
+            VerticalTabsViewMode::Compact,
+        ),
+    };
+    render_control_bar_button(
+        icon,
+        tooltip,
+        false,
+        false,
+        state.density_button_mouse_state.clone(),
+        WorkspaceAction::SetVerticalTabsViewMode(next),
+        Appearance::as_ref(app),
+    )
 }
 
 fn render_settings_button(
@@ -1914,6 +2043,39 @@ fn render_groups(
         merge_group_name_matches(&tab_group_ids, &matched_groups, own_matches)
     };
 
+    let tabs_view = TabsView::current(app);
+    let visible_tabs: Vec<(usize, Option<Vec<PaneId>>)> = if tabs_view.sessions_only {
+        visible_tabs
+            .into_iter()
+            .filter(|(tab_index, _)| shown_session(&workspace.tabs[*tab_index], app).is_some())
+            .collect()
+    } else {
+        visible_tabs
+    };
+    let needs_sessions = tabs_view.sessions_only
+        || matches!(
+            tabs_view.arrangement,
+            VerticalTabsArrangement::Date
+                | VerticalTabsArrangement::Status
+                | VerticalTabsArrangement::Folder
+        );
+    let note = if needs_sessions && !SessionPlaces::is_known(app) {
+        Some("Looking for sessions\u{2026}")
+    } else if visible_tabs.is_empty() && tabs_view.sessions_only && query.is_empty() {
+        Some("No running sessions.")
+    } else {
+        None
+    };
+    if let Some(note) = note {
+        return Container::new(
+            Text::new_inline(note, appearance.ui_font_family(), 12.)
+                .with_color(theme.sub_text_color(theme.background()).into())
+                .finish(),
+        )
+        .with_padding(Padding::uniform(12.))
+        .finish();
+    }
+
     if visible_tabs.is_empty() {
         if query.is_empty() {
             return Empty::new().finish();
@@ -1943,9 +2105,55 @@ fn render_groups(
         groups = groups.with_spacing(TABS_MODE_ITEM_SPACING);
     }
 
+    if tabs_view.is_rearranged() {
+        let indices = visible_tabs.iter().map(|(tab_index, _)| *tab_index);
+        for section in arranged_sections(workspace, indices, tabs_view, app) {
+            let is_folded = query.is_empty() && state.folded_sections.contains(&section.id);
+            if let Some(title) = &section.title {
+                let is_active_hidden =
+                    is_folded && section.tabs.contains(&workspace.active_tab_index);
+                groups.add_child(render_section_header(
+                    state,
+                    &section,
+                    title,
+                    is_folded,
+                    is_active_hidden,
+                    appearance,
+                ));
+            }
+            if is_folded {
+                continue;
+            }
+            for tab_index in section.tabs {
+                let filtered_pane_ids = visible_tabs
+                    .iter()
+                    .find(|(index, _)| *index == tab_index)
+                    .and_then(|(_, pane_ids)| pane_ids.as_deref());
+                groups.add_child(render_tab_group(
+                    state,
+                    workspace,
+                    tab_index,
+                    &workspace.tabs[tab_index],
+                    filtered_pane_ids,
+                    TabGroupDragState {
+                        is_any_pane_dragging,
+                        insert_before_index: tab_index,
+                        insert_after_index: None,
+                    },
+                    false, // in_tab_group
+                    app,
+                ));
+            }
+        }
+    }
+
     // Consecutive tabs sharing a group_id collapse into a single group container.
     // TODO(johnturcoo) adopt horizontal tabs 'tab slot' pattern to remove this while loop.
-    let total_visible = visible_tabs.len();
+    let total_visible = if tabs_view.is_rearranged() {
+        0
+    } else {
+        visible_tabs.len()
+    };
     let mut i = 0;
     while i < total_visible {
         let (tab_index, ref filtered_pane_ids) = visible_tabs[i];
@@ -2056,6 +2264,240 @@ fn render_groups(
             .with_padding(Padding::uniform(8.).with_top(0.))
             .finish()
     }
+}
+
+/// The session a tab shows: that of its focused pane, while a program runs there.
+fn shown_session<'a>(tab: &TabData, app: &'a AppContext) -> Option<&'a SessionPlace> {
+    let pane_group = tab.pane_group.as_ref(app);
+    let pane_id = pane_group.focused_pane_id(app);
+    pane_session(pane_group, pane_id, app)
+}
+
+fn pane_session<'a>(
+    pane_group: &PaneGroup,
+    pane_id: PaneId,
+    app: &'a AppContext,
+) -> Option<&'a SessionPlace> {
+    pane_group
+        .terminal_view_from_pane_id(pane_id, app)?
+        .as_ref(app)
+        .is_long_running()
+        .then(|| SessionPlaces::of(pane_id, app))
+        .flatten()
+}
+
+/// The tabs at `indices`, in tab order, cut into the sections `view` asks for.
+fn arranged_sections(
+    workspace: &Workspace,
+    indices: impl Iterator<Item = usize>,
+    view: TabsView,
+    app: &AppContext,
+) -> Vec<Section> {
+    let tabs = indices
+        .map(|index| {
+            let tab = &workspace.tabs[index];
+            let place = shown_session(tab, app).cloned();
+            let folder = place
+                .as_ref()
+                .map(|place| place.folder.clone())
+                .filter(|folder| !folder.is_empty())
+                .or_else(|| {
+                    let pane_group = tab.pane_group.as_ref(app);
+                    pane_group
+                        .terminal_view_from_pane_id(pane_group.focused_pane_id(app), app)?
+                        .as_ref(app)
+                        .pwd()
+                });
+            TabFacts {
+                index,
+                pinned: tab.pinned,
+                place,
+                folder,
+            }
+        })
+        .collect();
+    tab_arrangement::sections(tabs, view.arrangement, chrono::Local::now())
+}
+
+/// The tabs the panel lists, in the order it lists them, when that is not
+/// simply every tab in tab order. Folded sections count, as collapsed groups do.
+pub(super) fn listed_tab_order(workspace: &Workspace, app: &AppContext) -> Option<Vec<usize>> {
+    let panel = &workspace.vertical_tabs_panel;
+    let view = if *TabSettings::as_ref(app).use_vertical_tabs {
+        TabsView::current(app)
+    } else {
+        TabsView {
+            arrangement: VerticalTabsArrangement::Groups,
+            sessions_only: false,
+        }
+    };
+    if panel.search_query.is_empty() && view.is_default() {
+        return None;
+    }
+    let mut indices = panel.matching_tab_indices(
+        &workspace.tabs,
+        &workspace.tab_groups,
+        workspace.active_tab_index,
+        app,
+    );
+    if view.sessions_only {
+        indices.retain(|index| shown_session(&workspace.tabs[*index], app).is_some());
+    }
+    if view.is_rearranged() {
+        indices = arranged_sections(workspace, indices.into_iter(), view, app)
+            .into_iter()
+            .flat_map(|section| section.tabs)
+            .collect();
+    }
+    Some(indices)
+}
+
+/// The heading of a section: its name, how many tabs it has, and whether they
+/// are shown. A click folds or unfolds it.
+fn render_section_header(
+    state: &VerticalTabsPanelState,
+    section: &Section,
+    title: &str,
+    is_folded: bool,
+    is_active_hidden: bool,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    let theme = appearance.theme();
+    let sub_text = theme.sub_text_color(theme.background());
+    let main_text = theme.main_text_color(theme.background());
+    let font_family = appearance.ui_font_family();
+    let mouse_state = state
+        .section_mouse_states
+        .borrow_mut()
+        .entry(section.id.clone())
+        .or_default()
+        .clone();
+    let name = Text::new_inline(title.to_owned(), font_family, 12.)
+        .with_clip(ClipConfig::ellipsis())
+        .with_color(
+            if is_active_hidden {
+                main_text
+            } else {
+                sub_text
+            }
+            .into(),
+        )
+        .with_style(Properties::default().weight(Weight::Semibold))
+        .finish();
+    let count = Text::new_inline(section.tabs.len().to_string(), font_family, 10.)
+        .with_color(sub_text.into())
+        .finish();
+    let chevron = ConstrainedBox::new(
+        if is_folded {
+            WarpIcon::ChevronRight
+        } else {
+            WarpIcon::ChevronDown
+        }
+        .to_warpui_icon(sub_text)
+        .finish(),
+    )
+    .with_width(SECTION_CHEVRON_SIZE)
+    .with_height(SECTION_CHEVRON_SIZE)
+    .finish();
+    let row = Flex::row()
+        .with_main_axis_size(MainAxisSize::Max)
+        .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_child(
+            Shrinkable::new(
+                1.,
+                Flex::row()
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_spacing(6.)
+                    .with_child(Shrinkable::new(1., name).finish())
+                    .with_child(count)
+                    .finish(),
+            )
+            .finish(),
+        )
+        .with_child(chevron)
+        .finish();
+    let id = section.id.clone();
+    Hoverable::new(mouse_state, move |hover_state| {
+        let background = if hover_state.is_hovered() {
+            internal_colors::fg_overlay_1(theme)
+        } else {
+            ThemeFill::Solid(ColorU::transparent_black())
+        };
+        Container::new(row)
+            .with_padding(Padding::uniform(4.).with_left(8.).with_right(8.))
+            .with_margin_top(4.)
+            .with_background(background)
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(ROW_CORNER_RADIUS)))
+            .finish()
+    })
+    .on_click(move |ctx, _, _| {
+        ctx.dispatch_typed_action(WorkspaceAction::ToggleVerticalTabsSection(id.clone()));
+    })
+    .with_cursor(Cursor::PointingHand)
+    .finish()
+}
+
+/// When the session a row shows last did something, and whether it works: shown
+/// while the panel lists sessions or sorts by them.
+fn render_session_mark(props: &PaneProps<'_>, app: &AppContext) -> Option<Box<dyn Element>> {
+    if TabsView::current(app).is_default() {
+        return None;
+    }
+    let TypedPane::Terminal(terminal_pane) = &props.typed else {
+        return None;
+    };
+    if !terminal_pane
+        .terminal_view(app)
+        .as_ref(app)
+        .is_long_running()
+    {
+        return None;
+    }
+    let place = SessionPlaces::of(props.pane_id, app)?;
+    let appearance = Appearance::as_ref(app);
+    let theme = appearance.theme();
+    let mut mark = Flex::row()
+        .with_main_axis_size(MainAxisSize::Min)
+        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_spacing(4.);
+    if let Some(updated) = place.updated {
+        mark.add_child(
+            Text::new_inline(
+                tab_arrangement::age(updated, chrono::Utc::now()),
+                appearance.ui_font_family(),
+                10.,
+            )
+            .with_color(theme.sub_text_color(theme.background()).into())
+            .finish(),
+        );
+    }
+    let (icon, color, size) = if place.is_working() {
+        (WarpIcon::ClockLoader, theme.ansi_fg_magenta(), 10.)
+    } else {
+        (WarpIcon::CircleFilled, theme.ansi_fg_green(), 6.)
+    };
+    mark.add_child(
+        ConstrainedBox::new(
+            Align::new(
+                ConstrainedBox::new(icon.to_warpui_icon(ThemeFill::Solid(color)).finish())
+                    .with_width(size)
+                    .with_height(size)
+                    .finish(),
+            )
+            .finish(),
+        )
+        .with_width(10.)
+        .with_height(10.)
+        .finish(),
+    );
+    // A pinned row has its pin in this corner.
+    let margin = if props.is_pinned { 12. } else { 0. };
+    Some(
+        Container::new(mark.finish())
+            .with_margin_right(margin)
+            .finish(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2569,32 +3011,36 @@ fn render_tab_group_internal(
             .group_id
             .is_some_and(|gid| super::group_has_single_member(&workspace.tabs, gid));
 
-    let draggable: Box<dyn Element> = if is_parent_group_dragging || is_sole_group_member {
-        group_element
-    } else {
-        let draggable = Draggable::new(tab.draggable_state.clone(), group_element)
-            .on_drag_start(|ctx, _, _| {
-                ctx.dispatch_typed_action(WorkspaceAction::StartTabDrag);
-            })
-            .on_drag(move |ctx, _, rect, _| {
-                ctx.dispatch_typed_action(WorkspaceAction::DragTab {
-                    tab_index,
-                    tab_position: rect,
-                });
-            })
-            .on_drop(|ctx, _, _, _| {
-                ctx.dispatch_typed_action(WorkspaceAction::DropTab);
-            });
-        // Only lock the drag to the vertical axis when cross-window tab drag is
-        // disabled. When it is enabled, the user needs to be able to drag
-        // horizontally out of the panel to detach the tab into a new window.
-        let draggable = if FeatureFlag::DragTabsToWindows.is_enabled() {
-            draggable
+    // Rows that do not stand in tab order have no place to be dragged to.
+    let is_rearranged = TabsView::current(app).is_rearranged();
+
+    let draggable: Box<dyn Element> =
+        if is_parent_group_dragging || is_sole_group_member || (is_rearranged && !for_drag_ghost) {
+            group_element
         } else {
-            draggable.with_drag_axis(DragAxis::VerticalOnly)
+            let draggable = Draggable::new(tab.draggable_state.clone(), group_element)
+                .on_drag_start(|ctx, _, _| {
+                    ctx.dispatch_typed_action(WorkspaceAction::StartTabDrag);
+                })
+                .on_drag(move |ctx, _, rect, _| {
+                    ctx.dispatch_typed_action(WorkspaceAction::DragTab {
+                        tab_index,
+                        tab_position: rect,
+                    });
+                })
+                .on_drop(|ctx, _, _, _| {
+                    ctx.dispatch_typed_action(WorkspaceAction::DropTab);
+                });
+            // Only lock the drag to the vertical axis when cross-window tab drag is
+            // disabled. When it is enabled, the user needs to be able to drag
+            // horizontally out of the panel to detach the tab into a new window.
+            let draggable = if FeatureFlag::DragTabsToWindows.is_enabled() {
+                draggable
+            } else {
+                draggable.with_drag_axis(DragAxis::VerticalOnly)
+            };
+            draggable.finish()
         };
-        draggable.finish()
-    };
 
     let draggable: Box<dyn Element> = if is_this_tab_dragging {
         Container::new(draggable)
@@ -3493,10 +3939,15 @@ fn render_row_title_line(
     title: Box<dyn Element>,
     shows_synced_inputs: bool,
     shows_activity_indicator: bool,
+    session_mark: Option<Box<dyn Element>>,
     shortcut_hint: Option<Box<dyn Element>>,
     theme: &WarpTheme,
 ) -> Box<dyn Element> {
-    if !shows_synced_inputs && !shows_activity_indicator && shortcut_hint.is_none() {
+    if !shows_synced_inputs
+        && !shows_activity_indicator
+        && session_mark.is_none()
+        && shortcut_hint.is_none()
+    {
         return title;
     }
 
@@ -3509,6 +3960,9 @@ fn render_row_title_line(
     }
     if shows_activity_indicator {
         indicators.add_child(render_title_indicator(theme));
+    }
+    if let Some(mark) = session_mark {
+        indicators.add_child(mark);
     }
     if let Some(hint) = shortcut_hint {
         indicators.add_child(hint);
@@ -4652,6 +5106,7 @@ fn render_terminal_row_content(
         first_line,
         row_shows_synced_inputs_indicator(props, app),
         has_unread_activity(&props.typed, app),
+        render_session_mark(props, app),
         shortcut_hint_label(props, app).map(|label| render_shortcut_hint(&label, appearance)),
         theme,
     );
@@ -4943,6 +5398,7 @@ fn render_summary_tab_item(
         title_region.finish(),
         row_shows_synced_inputs_indicator(&props, app),
         summary.has_unread_activity,
+        render_session_mark(&props, app),
         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
         theme,
     ));
@@ -6289,6 +6745,160 @@ pub(super) fn render_settings_popup(
     .finish()
 }
 
+/// The filter menu: which tabs are listed, and how they are grouped. The same
+/// choices, in the same order, as in the phone app.
+pub(super) fn render_filter_popup(
+    state: &VerticalTabsPanelState,
+    app: &AppContext,
+) -> Box<dyn Element> {
+    let appearance = Appearance::as_ref(app);
+    let theme = appearance.theme();
+    let view = TabsView::current(app);
+    let show = |sessions_only| WorkspaceAction::SetVerticalTabsSessionsOnly(sessions_only);
+    let arrange = |arrangement| {
+        (
+            view.arrangement == arrangement,
+            WorkspaceAction::SetVerticalTabsArrangement(arrangement),
+        )
+    };
+    let listed = [
+        (
+            WarpIcon::TaskListBlock,
+            "All tabs",
+            (!view.sessions_only, show(false)),
+        ),
+        (
+            WarpIcon::MessageChatSquare,
+            "Sessions",
+            (view.sessions_only, show(true)),
+        ),
+    ];
+    let grouped = [
+        (
+            WarpIcon::LayoutAlt01,
+            "Tab groups",
+            arrange(VerticalTabsArrangement::Groups),
+        ),
+        (
+            WarpIcon::CalendarDate,
+            "Date",
+            arrange(VerticalTabsArrangement::Date),
+        ),
+        (
+            WarpIcon::Circle,
+            "Status",
+            arrange(VerticalTabsArrangement::Status),
+        ),
+        (
+            WarpIcon::Folder,
+            "Folder",
+            arrange(VerticalTabsArrangement::Folder),
+        ),
+        (
+            WarpIcon::BulletedListBlock,
+            "None",
+            arrange(VerticalTabsArrangement::None),
+        ),
+    ];
+
+    let mut menu = Flex::column()
+        .with_main_axis_size(MainAxisSize::Min)
+        .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+    let divider_before = listed.len();
+    for (at, (icon, label, (is_selected, action))) in listed.into_iter().chain(grouped).enumerate()
+    {
+        if at == divider_before {
+            menu.add_child(
+                Container::new(
+                    ConstrainedBox::new(
+                        Container::new(Empty::new().finish())
+                            .with_background(internal_colors::fg_overlay_2(theme))
+                            .finish(),
+                    )
+                    .with_height(1.)
+                    .finish(),
+                )
+                .with_vertical_margin(6.)
+                .finish(),
+            );
+        }
+        menu.add_child(render_filter_option(
+            icon,
+            label,
+            is_selected,
+            state.filter_option_mouse_states[at].clone(),
+            action,
+            appearance,
+        ));
+    }
+    EventHandler::new(
+        ConstrainedBox::new(
+            Container::new(menu.finish())
+                .with_vertical_padding(6.)
+                .with_background(internal_colors::neutral_1(theme))
+                .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_1(theme)))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                .with_drop_shadow(DropShadow::default())
+                .finish(),
+        )
+        .with_width(160.)
+        .finish(),
+    )
+    .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+    .finish()
+}
+
+fn render_filter_option(
+    icon: WarpIcon,
+    label: &'static str,
+    is_selected: bool,
+    mouse_state: MouseStateHandle,
+    action: WorkspaceAction,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    const ICON_SIZE: f32 = 14.;
+    let theme = appearance.theme();
+    let main_text = theme.main_text_color(theme.background());
+    let font_family = appearance.ui_font_family();
+    Hoverable::new(mouse_state, move |hover_state| {
+        let sized = |element| {
+            ConstrainedBox::new(element)
+                .with_width(ICON_SIZE)
+                .with_height(ICON_SIZE)
+                .finish()
+        };
+        let check = if is_selected {
+            WarpIcon::Check.to_warpui_icon(main_text).finish()
+        } else {
+            Empty::new().finish()
+        };
+        let row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(8.)
+            .with_child(sized(check))
+            .with_child(sized(icon.to_warpui_icon(main_text).finish()))
+            .with_child(
+                Text::new_inline(label, font_family, 12.)
+                    .with_color(main_text.into())
+                    .finish(),
+            )
+            .finish();
+        let mut container = Container::new(row)
+            .with_horizontal_padding(10.)
+            .with_vertical_padding(4.);
+        if hover_state.is_hovered() {
+            container = container.with_background(internal_colors::fg_overlay_1(theme));
+        }
+        container.finish()
+    })
+    .on_click(move |ctx, _, _| {
+        ctx.dispatch_typed_action(action.clone());
+        ctx.dispatch_typed_action(WorkspaceAction::ToggleVerticalTabsFilterPopup);
+    })
+    .with_cursor(Cursor::PointingHand)
+    .finish()
+}
+
 fn render_compact_subtitle_option(
     label: &str,
     is_selected: bool,
@@ -7531,6 +8141,7 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
         title_element,
         row_shows_synced_inputs_indicator(&props, app),
         has_indicator,
+        render_session_mark(&props, app),
         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
         theme,
     );
