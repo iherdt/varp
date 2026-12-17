@@ -502,7 +502,18 @@ fn snapshot(
         .as_ref()
         .is_none_or(|model| model_name(&model.id).is_some());
 
-    let mut meters: Vec<Meter> = numbers.own.as_ref().and_then(context).into_iter().collect();
+    let tokens = last
+        .and_then(|last| last["tokens"].as_u64())
+        .filter(|tokens| *tokens > 0);
+    let mut meters: Vec<Meter> = numbers
+        .own
+        .as_ref()
+        .and_then(context)
+        // Claude Code says 0 for a conversation that was taken up again,
+        // until its next answer.
+        .filter(|meter| meter.used != Some(0) || tokens.is_none())
+        .into_iter()
+        .collect();
     if anthropic {
         meters.extend(limits(numbers, now));
     }
@@ -541,9 +552,7 @@ fn snapshot(
         }),
         model,
         effort,
-        tokens: last
-            .and_then(|last| last["tokens"].as_u64())
-            .filter(|tokens| *tokens > 0)
+        tokens: tokens
             .or_else(|| own.and_then(|own| own["context_window"]["total_input_tokens"].as_u64())),
         meters,
         can,
@@ -692,6 +701,24 @@ mod tests {
         assert_eq!(levels(&found), [("Context", 37)]);
         assert!(found.choices.models.is_empty() && !found.can.contains(&"model"));
         assert_eq!(found.model.unwrap().name, "qwen4-local");
+    }
+
+    #[test]
+    fn a_conversation_taken_up_again_is_not_empty() {
+        let mut own = report(NOW, 12, NOW + HOUR);
+        own.status["context_window"]["used_percentage"] = json!(0);
+        own.status["context_window"]["total_input_tokens"] = json!(0);
+        let numbers = Numbers {
+            own: Some(own),
+            ..Numbers::default()
+        };
+        let last = json!({"tokens": 226_266});
+        let found = snapshot(&record(), false, Some(&last), &numbers, NOW);
+        assert_eq!(levels(&found), [("7 days", 12)]);
+        assert_eq!(found.tokens, Some(226_266));
+        // A new one is.
+        let found = snapshot(&record(), false, None, &numbers, NOW);
+        assert_eq!(levels(&found), [("Context", 0), ("7 days", 12)]);
     }
 
     /// By hand: what is said about every session that runs on this Mac.
