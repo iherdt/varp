@@ -77,13 +77,6 @@ fn is_codex(command: &str) -> bool {
 fn below(root: u32, processes: &Processes) -> Option<u32> {
     let mut inside = sessions::descendants(root, processes);
     inside.insert(root);
-    let named = |pid: &u32, name: &str| {
-        processes.get(pid).is_some_and(|(_, command)| {
-            Path::new(command)
-                .file_name()
-                .is_some_and(|file| file == name)
-        })
-    };
     let pid = inside
         .iter()
         .copied()
@@ -92,7 +85,7 @@ fn below(root: u32, processes: &Processes) -> Option<u32> {
     let mut at = pid;
     while at != root {
         at = processes.get(&at)?.0;
-        if named(&at, "claude") {
+        if sessions::is_named(at, &["claude"], processes) {
             return None;
         }
     }
@@ -109,19 +102,11 @@ fn process(
     if !processes.values().any(|(_, command)| is_codex(command)) {
         return None;
     }
-    if let Some(pid) = below(shell, processes) {
-        return Some((pid, title.to_owned()));
-    }
-    sessions::descendants(shell, processes)
-        .into_iter()
-        .find_map(|pid| {
-            let (_, command) = processes.get(&pid)?;
-            if Path::new(command).file_name()? != "tmux" {
-                return None;
-            }
-            let pane = tmux(pid, command)?;
-            Some((below(pane.pid?, processes)?, pane.title))
-        })
+    let (pid, behind) = sessions::in_pane(shell, processes, tmux, |root| below(root, processes))?;
+    Some((
+        pid,
+        behind.map_or_else(|| title.to_owned(), |pane| pane.title),
+    ))
 }
 
 /// Looks for a Codex in a pane. Not for the app's own thread.
@@ -132,21 +117,11 @@ pub(in super::super) fn running(
     tmux: impl Fn(u32, &str) -> Option<TmuxPane>,
 ) -> Option<Running> {
     let (pid, title) = process(shell?, title, processes, tmux)?;
-    let id = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new();
-    system.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[id]),
-        true,
-        sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
-    );
-    let process = system.process(id)?;
+    let (cwd, started) = sessions::folder_and_start(pid)?;
     Some(Running {
         pid,
-        cwd: process
-            .cwd()
-            .map(|cwd| cwd.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        started: process.start_time() * 1000,
+        cwd,
+        started,
         title,
     })
 }
@@ -558,8 +533,8 @@ fn snapshot(said: &Said, thread: &Thread, by: By) -> Snapshot {
     Snapshot {
         v: FORMAT_VERSION,
         agent: Kind {
-            id: "codex",
-            name: "Codex",
+            id: "codex".into(),
+            name: "Codex".into(),
         },
         session: Session {
             id: thread.id.clone(),
