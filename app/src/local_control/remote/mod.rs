@@ -37,7 +37,7 @@
 //! and run a command. That is the point of it, and it is why it stays behind
 //! the same protected setting and never listens on the network.
 
-mod agent;
+pub(crate) mod agent;
 mod chat;
 mod far;
 mod files;
@@ -147,6 +147,7 @@ impl RemoteBridgeServer {
             socket_path: None,
         };
         server.refresh_for_settings(ctx);
+        agent::reports::start(ctx);
         ctx.subscribe_to_model(
             &crate::settings::LocalControlSettings::handle(ctx),
             |server, _, _, ctx| server.refresh_for_settings(ctx),
