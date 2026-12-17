@@ -1,0 +1,21 @@
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  AddServer
+  tracker
+
+  Tool name:  Tracker_AddServer
+  Full name:  mcp__tracker__Tracker_AddServer
+  Behavior:   open-world
+
+  Description
+  Add an existing remote server to the
+  current project.
+
+  The server must already be running
+  and accessible at the given URI.
+
+  Parameters
+    ● server_id (required): string · Unique
+      identifier for the server
+    ● uri (required): string · The base URL
+
+  n to go back
