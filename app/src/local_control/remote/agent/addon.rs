@@ -112,7 +112,7 @@ impl Addon {
                 "Claude Code has no settings folder here".to_owned(),
             ));
         }
-        self.forget_old();
+        self.forget(KEEP);
         let text = match std::fs::read_to_string(&self.settings) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{}\n".to_owned(),
@@ -157,6 +157,7 @@ impl Addon {
         for name in ["statusline", ORIGINAL] {
             let _ = std::fs::remove_file(self.dir.join(name));
         }
+        self.forget(Duration::ZERO);
         Ok(())
     }
 
@@ -170,7 +171,8 @@ impl Addon {
         write(&path, text, mode)
     }
 
-    fn forget_old(&self) {
+    /// Removes the reports that are older than `age`.
+    fn forget(&self, age: Duration) {
         for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let path = entry.path();
             let old = entry
@@ -178,7 +180,7 @@ impl Addon {
                 .and_then(|meta| meta.modified())
                 .ok()
                 .and_then(|time| SystemTime::now().duration_since(time).ok())
-                .is_some_and(|age| age > KEEP);
+                .is_some_and(|since| since >= age);
             if old && path.extension().is_some_and(|ext| ext == "json") {
                 let _ = std::fs::remove_file(path);
             }
@@ -274,7 +276,7 @@ mod tests {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    const ID: &str = "01933c3f-fdc9-4152-b275-257d5cd2a1b9";
+    const ID: &str = "11111111-2222-3333-4444-555555555555";
 
     fn home(settings: Option<&str>) -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
@@ -338,6 +340,7 @@ mod tests {
         addon.remove().unwrap();
         assert!(!addon.installed());
         assert_eq!(settings(&home), before);
+        assert_eq!(std::fs::read_dir(reports(home.path())).unwrap().count(), 0);
     }
 
     #[test]
