@@ -25,7 +25,8 @@
 //! `super`. Anything that can connect already runs as the user. The bridge is
 //! only up while Warp Control is compiled in and enabled in Settings > Scripting.
 //!
-//! Two things reach beyond the terminal. `chat.open` finds the Claude Code
+//! Three things reach beyond the terminal. `agent.open` says what the agent in
+//! a pane is doing and how full it is, in one format for every agent (`agent`). `chat.open` finds the Claude Code
 //! session that runs in a pane (`sessions`), reads that session's own file
 //! and sends it as a conversation, so a client can show an
 //! agent's tab as messages instead of a grid of characters (`chat`,
@@ -36,6 +37,7 @@
 //! and run a command. That is the point of it, and it is why it stays behind
 //! the same protected setting and never listens on the network.
 
+mod agent;
 mod chat;
 mod far;
 mod files;
@@ -418,6 +420,28 @@ async fn handle_request(
             tasks.chats.insert(key, source);
             Ok(answer)
         }
+        "agent.open" => {
+            let (pane, key) = agent::key(&request.args)?;
+            if let Some(task) = tasks.subscriptions.remove(&key) {
+                task.abort();
+            }
+            let (answer, task) =
+                agent::open(pane, key.clone(), spawner.clone(), out_tx.clone()).await?;
+            tasks.subscriptions.insert(key, task);
+            Ok(answer)
+        }
+        "agent.close" => {
+            let (_, key) = agent::key(&request.args)?;
+            let was_open = match tasks.subscriptions.remove(&key) {
+                Some(task) => {
+                    task.abort();
+                    true
+                }
+                None => false,
+            };
+            chat::closed(was_open)
+        }
+        "agent.addon" => agent::addon_op(request.args).await,
         "chat.earlier" => {
             let key = chat::Target::from_args(&request.args)?.key();
             let before = request

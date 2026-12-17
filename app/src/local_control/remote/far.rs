@@ -124,6 +124,12 @@ const LIST: &str = r#"for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] &
 /// size and the path of the new file.
 const PUT: &str = r#"umask 077; d="$HOME/.varp/uploads"; mkdir -p "$d" && chmod 700 "$d" || exit 45; find "$d" -type f -mtime +14 -exec rm -f {} + 2>/dev/null; f="$d/NAME"; n=0; while [ -e "$f" ]; do n=$((n+1)); f="$d/$n-NAME"; done; cat > "$f" || exit 46; echo "$(wc -c < "$f" | tr -d " ") $f""#;
 
+/// What is known there about the session `@ID@` beyond its record: the report
+/// of the add-on (see `agent::addon`), and from Claude Code's own file the
+/// numbers it keeps about the account's limits and which account it is.
+/// Nothing else of that file is sent: it also holds what is secret.
+const NUMBERS: &str = r#"cat "$HOME/.varp/agents/claude/@ID@.json" 2>/dev/null; echo; echo ==usage==; f="$HOME/.claude.json"; sed -n "/^  \"cachedUsageUtilization\": {/,/^  }/p" "$f" 2>/dev/null; echo ==account==; sed -n "/^  \"oauthAccount\": {/,/^  }/p" "$f" 2>/dev/null | grep "^    \"accountUuid\": "; echo ==end=="#;
+
 /// The road to the machine a pane is connected to: the arguments for `ssh`
 /// up to and including the destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -525,6 +531,42 @@ pub(super) fn lines_between(
     page_lines(&printed)
 }
 
+/// What [`NUMBERS`] printed: the report as it stands, and the account's
+/// numbers in the form of Claude Code's own file.
+fn numbers_found(printed: &str) -> Option<(Option<String>, Option<Value>)> {
+    let (report, rest) = printed.split_once("\n==usage==\n")?;
+    let (usage, rest) = rest.split_once("==account==\n")?;
+    let account = rest.strip_suffix("==end==\n")?;
+    let object = |members: &str| {
+        let members = members.trim().trim_end_matches(',');
+        serde_json::from_str::<Value>(&format!("{{{members}}}"))
+            .ok()
+            .filter(|object| object.as_object().is_some_and(|object| !object.is_empty()))
+    };
+    let usage = object(usage).map(|mut config| {
+        if let Some(account) = object(account) {
+            config["oauthAccount"] = account;
+        }
+        config
+    });
+    let report = report.trim();
+    Some(((!report.is_empty()).then(|| report.to_owned()), usage))
+}
+
+/// The report of the add-on for the session `id` on the far machine, and the
+/// account's numbers there. `None` when the machine does not answer.
+pub(super) fn numbers(route: &Route, id: &str) -> Option<(Option<String>, Option<Value>)> {
+    if !transcript::valid_id(id) {
+        return None;
+    }
+    let script = NUMBERS.replace("@ID@", id);
+    let printed = reach(route, false, |options, timeout| {
+        printed(ssh_with(route, &script, options), timeout).ok_or(Missing::Machine)
+    })
+    .ok()?;
+    numbers_found(&printed)
+}
+
 fn origin_script(id: &str) -> String {
     ORIGIN.replace("@ID@", id)
 }
@@ -894,10 +936,51 @@ mod tests {
     #[test]
     fn the_scripts_fit_between_single_quotes() {
         assert!(!LIST.contains('\''));
+        assert!(!NUMBERS.contains('\''));
         assert!(!put_script("a.jpg").unwrap().contains('\''));
         assert!(!feed_script().contains('\''));
         assert!(!page_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29", 1, 2).contains('\''));
         assert!(!origin_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29").contains('\''));
+    }
+
+    /// The script itself, run by this machine's own shell.
+    #[test]
+    fn the_numbers_of_a_far_session() {
+        let home = tempfile::tempdir().unwrap();
+        let run = || {
+            let output = Command::new("/bin/sh")
+                .args(["-c", &NUMBERS.replace("@ID@", "0cf8fd38")])
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(numbers_found(&run()), Some((None, None)));
+
+        let config = serde_json::json!({
+            "apiKey": "secret",
+            "cachedUsageUtilization": {"fetchedAtMs": 5, "utilization": {"limits": [{"percent": 3}]}},
+            "oauthAccount": {"accountUuid": "u-1", "emailAddress": "secret"},
+            "zeta": {"accountUuid": "other"},
+        });
+        let text = serde_json::to_string_pretty(&config).unwrap();
+        std::fs::write(home.path().join(".claude.json"), text).unwrap();
+        let reports = home.path().join(".varp/agents/claude");
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(reports.join("0cf8fd38.json"), "{\"at\":1,\"status\":{}}\n").unwrap();
+        let printed = run();
+        assert!(!printed.contains("secret"));
+        let (report, usage) = numbers_found(&printed).unwrap();
+        assert_eq!(report.as_deref(), Some("{\"at\":1,\"status\":{}}"));
+        let usage = usage.unwrap();
+        assert_eq!(
+            usage["cachedUsageUtilization"],
+            config["cachedUsageUtilization"]
+        );
+        assert_eq!(
+            usage["oauthAccount"],
+            serde_json::json!({"accountUuid": "u-1"})
+        );
     }
 
     /// The script itself, run by this machine's own shell: a forked session
