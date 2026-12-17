@@ -14,6 +14,8 @@ mod sink_map_err;
 
 use anyhow::anyhow;
 #[cfg(not(target_family = "wasm"))]
+pub use async_tungstenite::tokio::client_async;
+#[cfg(not(target_family = "wasm"))]
 pub use async_tungstenite::tungstenite;
 #[cfg(not(target_family = "wasm"))]
 pub use async_tungstenite::tungstenite::client::IntoClientRequest;

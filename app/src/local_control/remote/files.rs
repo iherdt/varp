@@ -111,7 +111,12 @@ pub(super) async fn pass_on(answer: Value, args: &Value, spawner: &BridgeSpawner
     }
     let pane = PaneRef::from_args(args)?;
     // A pane that is gone or is no terminal: the file stays here.
-    let Ok((Some(shell), rows)) = chat::seen(&pane, spawner).await else {
+    let Ok(chat::Seen {
+        shell: Some(shell),
+        rows,
+        ..
+    }) = chat::seen(&pane, spawner).await
+    else {
         return Ok(answer);
     };
     tokio::task::spawn_blocking(move || {
