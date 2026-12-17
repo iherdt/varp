@@ -1,4 +1,4 @@
-//! A Claude Code session as a conversation for a remote client.
+//! The session of an agent as a conversation for a remote client.
 //!
 //! `chat.open` answers with the end of the session's history and then sends
 //! every new item as an event, until `chat.close` or the end of the
@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::agent::codex;
 use super::ops::PaneRef;
 use super::transcript::{self, History, Places};
 use super::{BridgeSpawner, OpError, OpResult, far, mirror, sessions};
@@ -50,11 +51,16 @@ impl Target {
     }
 }
 
-/// What the app knows about a pane: its shell and the rows it shows.
-pub(super) async fn seen(
-    pane: &PaneRef,
-    spawner: &BridgeSpawner,
-) -> Result<(Option<u32>, Vec<String>), OpError> {
+/// What the app knows about a pane.
+pub(super) struct Seen {
+    pub shell: Option<u32>,
+    /// The rows it shows.
+    pub rows: Vec<String>,
+    /// The title the program in it gave.
+    pub title: String,
+}
+
+pub(super) async fn seen(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Seen, OpError> {
     let pane = pane.clone();
     spawner
         .spawn(move |_, ctx| {
@@ -62,7 +68,11 @@ pub(super) async fn seen(
             let model = terminal_view.read(ctx, |terminal_view, _| terminal_view.model.clone());
             let model = model.lock();
             let shell = model.shell_process_info().map(|info| info.pid);
-            Ok::<_, OpError>((shell, mirror::screen_rows(&model)))
+            Ok::<_, OpError>(Seen {
+                shell,
+                rows: mirror::screen_rows(&model),
+                title: model.terminal_title().unwrap_or_default(),
+            })
         })
         .await
         .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
@@ -77,6 +87,31 @@ pub(super) async fn open(
     let seen = match &target {
         Target::Session(_) => None,
         Target::Pane(pane) => Some(seen(pane, &spawner).await?),
+    };
+    let seen = match seen {
+        Some(seen) => {
+            let (seen, running) = tokio::task::spawn_blocking(move || {
+                let tmux = sessions::TmuxClients::default();
+                let running = codex::running(
+                    seen.shell,
+                    &seen.title,
+                    &sessions::processes(),
+                    |pid, command| tmux.pane(pid, command),
+                );
+                (seen, running)
+            })
+            .await
+            .map_err(|_| OpError::new("unavailable", "the pane could not be looked at"))?;
+            if let Some(running) = running {
+                let thread = codex::conversation(running).await.ok_or_else(|| {
+                    OpError::not_found("the conversation of the Codex in this pane is not known")
+                })?;
+                let (answer, task, past) = codex::open_chat(thread, key, out_tx).await?;
+                return Ok((answer, task, Source::Codex(past)));
+            }
+            Some((seen.shell, seen.rows))
+        }
+        None => None,
     };
     let found = tokio::task::spawn_blocking(move || {
         let home = dirs::home_dir().ok_or_else(|| OpError::new("unavailable", "no home folder"))?;
@@ -129,7 +164,7 @@ pub(super) async fn open(
                             })?;
                         let history =
                             transcript::history(feed.path(), Places::Marked).map_err(unreadable)?;
-                        let source = Source::new(File::Far(route, id.clone()));
+                        let source = Files::new(File::Far(route, id.clone()));
                         return Ok((id, history, Some(feed), source));
                     }
                 }
@@ -144,7 +179,7 @@ pub(super) async fn open(
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_owned();
-        let source = Source::new(File::Here(path, session.clone()));
+        let source = Files::new(File::Here(path, session.clone()));
         Ok::<_, OpError>((session, history, None, source))
     })
     .await
@@ -169,13 +204,20 @@ pub(super) async fn open(
         "earlier": earlier,
     });
     let task = tokio::spawn(follow(key, history, feed, out_tx));
-    Ok((answer, task, source))
+    Ok((answer, task, Source::Claude(source)))
+}
+
+/// What `chat.earlier` reads for an open conversation.
+#[derive(Clone)]
+pub(super) enum Source {
+    Claude(Files),
+    Codex(Arc<codex::Past>),
 }
 
 /// Where the file of an open conversation is, and the files of the sessions
-/// it continues: what `chat.earlier` reads.
+/// it continues.
 #[derive(Clone)]
-pub(super) struct Source {
+pub(super) struct Files {
     file: File,
     /// The sessions it continues, the nearest first, as far as they have been
     /// looked up.
@@ -236,7 +278,7 @@ impl File {
     }
 }
 
-impl Source {
+impl Files {
     fn new(file: File) -> Self {
         Self {
             file,
@@ -312,6 +354,10 @@ impl Source {
 /// gave as `earlier`. Where a session's file begins with the summary of the
 /// session it continues, the history goes on in that session's file.
 pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
+    let source = match source {
+        Source::Claude(files) => files,
+        Source::Codex(past) => return past.earlier(before).await,
+    };
     let (items, earlier) = tokio::task::spawn_blocking(move || {
         let (back, before) = transcript::place_parts(before);
         let file = source.file(back).ok_or_else(|| {

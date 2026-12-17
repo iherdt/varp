@@ -209,6 +209,7 @@ impl RemoteBridgeServer {
             .map_err(|err| format!("protect socket: {err}"))?;
 
         let spawner = LocalControlBridge::handle(ctx).update(ctx, |_, ctx| ctx.spawner());
+        agent::codex::server::live_on(runtime.handle().clone());
         runtime.spawn(accept_loop(listener, spawner));
 
         log::info!("remote bridge listening on {}", socket_path.display());
