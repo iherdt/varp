@@ -6,7 +6,8 @@
 //! and the buttons that make sense for it. None of that may depend on which
 //! agent it is, or on a status line somebody set up. So this app is the only
 //! place that knows agents: an adapter per agent (`claude`, `codex`) reads what that
-//! agent itself records and answers with a [`Snapshot`].
+//! agent itself records and answers with a [`Snapshot`]. Any other agent can
+//! report itself, in an open format (`live`).
 //!
 //! Two rules hold for every adapter:
 //!
@@ -25,6 +26,8 @@
 pub(super) mod addon;
 mod claude;
 pub(super) mod codex;
+pub(super) mod live;
+mod opencode;
 pub(crate) mod reports;
 mod screen;
 
@@ -84,8 +87,8 @@ pub(super) struct Snapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(super) struct Kind {
-    pub id: &'static str,
-    pub name: &'static str,
+    pub id: Cow<'static, str>,
+    pub name: Cow<'static, str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -203,6 +206,7 @@ pub(super) async fn open(
 enum InTab {
     Claude(Box<claude::Found>),
     Codex(Box<codex::Found>),
+    Live(Box<live::Report>),
 }
 
 /// The session in the pane, as far as it is known.
@@ -212,6 +216,7 @@ type Found = Option<InTab>;
 enum Runs {
     Claude(Box<claude::Found>),
     Codex(codex::Running),
+    Live(Box<live::Report>),
 }
 
 async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError> {
@@ -219,9 +224,14 @@ async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError>
     let runs = tokio::task::spawn_blocking(move || {
         let processes = sessions::processes();
         let tmux = sessions::TmuxClients::default();
-        let codex = codex::running(seen.shell, &seen.title, &processes, |pid, command| {
-            tmux.pane(pid, command)
-        });
+        let tmux = |pid, command: &str| tmux.pane(pid, command);
+        let reports = dirs::home_dir()
+            .map(|home| live::reports(&home, &processes))
+            .unwrap_or_default();
+        if let Some(report) = live::in_pane(seen.shell, &reports, &processes, tmux) {
+            return Some(Runs::Live(Box::new(report)));
+        }
+        let codex = codex::running(seen.shell, &seen.title, &processes, tmux);
         match codex {
             Some(running) => Some(Runs::Codex(running)),
             None => claude::find(seen.shell, &seen.rows, &processes)
@@ -236,6 +246,7 @@ async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError>
         Some(Runs::Codex(running)) => codex::find(running)
             .await
             .map(|found| InTab::Codex(Box::new(found))),
+        Some(Runs::Live(report)) => Some(InTab::Live(report)),
         None => None,
     })
 }
@@ -275,6 +286,13 @@ async fn look(found: Found) -> (Found, Option<Snapshot>) {
             let snapshot = found.snapshot().await;
             (Some(InTab::Codex(found)), snapshot)
         }
+        Some(InTab::Live(report)) => {
+            let Some(report) = report.again() else {
+                return (None, None);
+            };
+            let snapshot = report.snapshot();
+            (Some(InTab::Live(Box::new(report))), Some(snapshot))
+        }
     }
 }
 
@@ -294,19 +312,20 @@ async fn follow(
     loop {
         tokio::time::sleep(LOOK_INTERVAL).await;
         looks += 1;
-        let codex = match &found {
+        // Whether it is gone, for an agent that says everything at once.
+        let told = match &found {
             Some(InTab::Codex(found)) => Some(found.is_gone()),
+            Some(InTab::Live(report)) => Some(report.again().is_none()),
             _ => None,
         };
-        if looks % FIND_EVERY == 0 || codex == Some(true) {
+        if looks % FIND_EVERY == 0 || told == Some(true) {
             // The pane is gone, or the app closes: nothing more to say.
             let Ok(now) = find(&pane, &spawner).await else {
                 return;
             };
             found = carried_on(found, now);
         }
-        // Codex's server says it at once: there is no file to read.
-        let read = looks % READ_EVERY == 0 || codex.is_some();
+        let read = looks % READ_EVERY == 0 || told.is_some();
         if read {
             (found, said) = look(found).await;
         }
@@ -401,6 +420,7 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
         .ok_or_else(|| OpError::new("busy", "something is still being done in this pane"))?;
     match find(&pane, &spawner).await? {
         Some(InTab::Codex(mut found)) => found.run(task).await?,
+        Some(InTab::Live(report)) => report.run(task).await?,
         // Also one whose session was not found: its screen says the rest.
         _ => claude::act::run(&InPane::new(&pane, &spawner), task).await?,
     }

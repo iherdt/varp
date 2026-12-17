@@ -388,6 +388,64 @@ pub(super) struct TmuxPane {
     pub title: String,
 }
 
+fn look_at(pid: u32, what: sysinfo::ProcessRefreshKind) -> sysinfo::System {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]),
+        true,
+        what,
+    );
+    system
+}
+
+/// When a process was started, in milliseconds since 1970.
+pub(super) fn started(pid: u32) -> Option<u64> {
+    let system = look_at(pid, sysinfo::ProcessRefreshKind::nothing());
+    Some(system.process(sysinfo::Pid::from_u32(pid))?.start_time() * 1000)
+}
+
+/// The folder a process is in, and when it was started.
+pub(super) fn folder_and_start(pid: u32) -> Option<(String, u64)> {
+    let cwd = sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always);
+    let system = look_at(pid, cwd);
+    let process = system.process(sysinfo::Pid::from_u32(pid))?;
+    let cwd = process
+        .cwd()
+        .map(|cwd| cwd.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some((cwd, process.start_time() * 1000))
+}
+
+/// Looks for something below the shell of a pane or, when nothing is there,
+/// below what a tmux client in the pane shows; the second part says which
+/// tmux pane that was.
+pub(super) fn in_pane<T>(
+    shell: u32,
+    processes: &Processes,
+    tmux: impl Fn(u32, &str) -> Option<TmuxPane>,
+    look: impl Fn(u32) -> Option<T>,
+) -> Option<(T, Option<TmuxPane>)> {
+    if let Some(found) = look(shell) {
+        return Some((found, None));
+    }
+    descendants(shell, processes).into_iter().find_map(|pid| {
+        let (_, command) = processes.get(&pid)?;
+        if Path::new(command).file_name()? != "tmux" {
+            return None;
+        }
+        let pane = tmux(pid, command)?;
+        Some((look(pane.pid?)?, Some(pane)))
+    })
+}
+
+/// Whether the process is, by its name, one of `names`.
+pub(super) fn is_named(pid: u32, names: &[&str], processes: &Processes) -> bool {
+    processes
+        .get(&pid)
+        .and_then(|(_, command)| Path::new(command).file_name()?.to_str())
+        .is_some_and(|file| names.contains(&file))
+}
+
 impl TmuxClients {
     pub(super) fn location(&self, pid: u32, command: &str) -> Option<String> {
         Some(self.pane(pid, command)?.location)

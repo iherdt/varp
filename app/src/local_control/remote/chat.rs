@@ -15,9 +15,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::agent::codex;
+use super::agent::{codex, live};
 use super::ops::PaneRef;
-use super::transcript::{self, History, Places};
+use super::transcript::{self, History, Lines, Places};
 use super::{BridgeSpawner, OpError, OpResult, far, mirror, sessions};
 
 /// How often the session file is looked at for new lines.
@@ -90,18 +90,28 @@ pub(super) async fn open(
     };
     let seen = match seen {
         Some(seen) => {
-            let (seen, running) = tokio::task::spawn_blocking(move || {
+            let (seen, running, report) = tokio::task::spawn_blocking(move || {
                 let tmux = sessions::TmuxClients::default();
-                let running = codex::running(
-                    seen.shell,
-                    &seen.title,
-                    &sessions::processes(),
-                    |pid, command| tmux.pane(pid, command),
-                );
-                (seen, running)
+                let tmux = |pid, command: &str| tmux.pane(pid, command);
+                let processes = sessions::processes();
+                let reports = dirs::home_dir()
+                    .map(|home| live::reports(&home, &processes))
+                    .unwrap_or_default();
+                let report = live::in_pane(seen.shell, &reports, &processes, tmux);
+                let running = match report {
+                    Some(_) => None,
+                    None => codex::running(seen.shell, &seen.title, &processes, tmux),
+                };
+                (seen, running, report)
             })
             .await
             .map_err(|_| OpError::new("unavailable", "the pane could not be looked at"))?;
+            if let Some(report) = report {
+                let file = report.chat().ok_or_else(|| {
+                    OpError::not_found("the agent in this pane gives no conversation")
+                })?;
+                return open_reported(report.session(), file, key, out_tx).await;
+            }
             if let Some(running) = running {
                 let thread = codex::conversation(running).await.ok_or_else(|| {
                     OpError::not_found("the conversation of the Codex in this pane is not known")
@@ -163,7 +173,8 @@ pub(super) async fn open(
                                 }
                             })?;
                         let history =
-                            transcript::history(feed.path(), Places::Marked).map_err(unreadable)?;
+                            transcript::history(feed.path(), Lines::Claude, Places::Marked)
+                                .map_err(unreadable)?;
                         let source = Files::new(File::Far(route, id.clone()));
                         return Ok((id, history, Some(feed), source));
                     }
@@ -173,7 +184,7 @@ pub(super) async fn open(
         };
         let path = transcript::session_file(&home, &id)
             .ok_or_else(|| OpError::not_found("that session has no file on this Mac"))?;
-        let history = transcript::history(&path, Places::Own).map_err(unreadable)?;
+        let history = transcript::history(&path, Lines::Claude, Places::Own).map_err(unreadable)?;
         let session = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -204,13 +215,38 @@ pub(super) async fn open(
         "earlier": earlier,
     });
     let task = tokio::spawn(follow(key, history, feed, out_tx));
-    Ok((answer, task, Source::Claude(source)))
+    Ok((answer, task, Source::File(source)))
+}
+
+/// The conversation an agent writes down itself (`agent::live`).
+async fn open_reported(
+    session: String,
+    path: std::path::PathBuf,
+    key: String,
+    out_tx: mpsc::Sender<String>,
+) -> Result<(Value, tokio::task::JoinHandle<()>, Source), OpError> {
+    let source = Files::new(File::Reported(path.clone()));
+    let mut history =
+        tokio::task::spawn_blocking(move || transcript::history(&path, Lines::Items, Places::Own))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| OpError::new("unavailable", "the conversation could not be read"))?;
+    let answer = json!({
+        "sub": key,
+        "session": session,
+        "items": std::mem::take(&mut history.items),
+        "meta": Value::Null,
+        "earlier": history.earlier,
+    });
+    let task = tokio::spawn(follow(key, history, None, out_tx));
+    Ok((answer, task, Source::File(source)))
 }
 
 /// What `chat.earlier` reads for an open conversation.
 #[derive(Clone)]
 pub(super) enum Source {
-    Claude(Files),
+    File(Files),
     Codex(Arc<codex::Past>),
 }
 
@@ -234,9 +270,18 @@ enum File {
     Here(std::path::PathBuf, String),
     /// On the machine this road leads to, the session with this id.
     Far(far::Route, String),
+    /// One an agent writes itself.
+    Reported(std::path::PathBuf),
 }
 
 impl File {
+    fn lines(&self) -> Lines {
+        match self {
+            Self::Here(..) | Self::Far(..) => Lines::Claude,
+            Self::Reported(_) => Lines::Items,
+        }
+    }
+
     /// The session this one continues, and the place in its file up to which
     /// it is the same conversation (`transcript::origin`).
     fn origin(&self) -> Option<(String, u64)> {
@@ -246,6 +291,7 @@ impl File {
                 transcript::origin(path, id, |id| transcript::session_file(&home, id))
             }
             Self::Far(route, id) => far::origin(route, id),
+            Self::Reported(_) => None,
         }
     }
 
@@ -257,17 +303,20 @@ impl File {
                 Some(Self::Here(path, id.to_owned()))
             }
             Self::Far(route, _) => Some(Self::Far(route.clone(), id.to_owned())),
+            Self::Reported(_) => None,
         }
     }
 
     fn lines_between(&self, from: u64, before: u64) -> Result<(u64, Vec<(u64, Vec<u8>)>), OpError> {
         match self {
-            Self::Here(path, _) => transcript::lines_between(path, from, before).map_err(|err| {
-                OpError::new(
-                    "unavailable",
-                    format!("the session file could not be read: {err}"),
-                )
-            }),
+            Self::Here(path, _) | Self::Reported(path) => {
+                transcript::lines_between(path, self.lines(), from, before).map_err(|err| {
+                    OpError::new(
+                        "unavailable",
+                        format!("the session file could not be read: {err}"),
+                    )
+                })
+            }
             Self::Far(route, id) => far::lines_between(route, id, from, before).ok_or_else(|| {
                 OpError::new(
                     "unavailable",
@@ -355,7 +404,7 @@ impl Files {
 /// session it continues, the history goes on in that session's file.
 pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
     let source = match source {
-        Source::Claude(files) => files,
+        Source::File(files) => files,
         Source::Codex(past) => return past.earlier(before).await,
     };
     let (items, earlier) = tokio::task::spawn_blocking(move || {
@@ -366,8 +415,9 @@ pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
                 "the session this conversation continues was not found",
             )
         })?;
-        let mut page =
-            transcript::earlier(before, |from, before| file.lines_between(from, before))?;
+        let mut page = transcript::earlier(before, file.lines(), |from, before| {
+            file.lines_between(from, before)
+        })?;
         if back > 0 {
             // The session that continues this one has its last messages again.
             let repeated = source.repeated(back - 1);
