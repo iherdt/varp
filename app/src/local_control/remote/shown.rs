@@ -108,7 +108,7 @@ pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
     let tmux = sessions::TmuxClients::default();
     let processes = sessions::processes();
     let records = dirs::home_dir()
-        .map(|home| sessions::records(&home))
+        .map(|home| sessions::records(&home, &processes))
         .unwrap_or_default();
     let mut machines: Vec<(Route, Option<Vec<Record>>)> = Vec::new();
     let mut found = Vec::new();
