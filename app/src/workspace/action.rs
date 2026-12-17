@@ -275,6 +275,8 @@ pub enum WorkspaceAction {
     },
     ShowSettings,
     ShowSettingsPage(SettingsSection),
+    /// Varp: lets Claude Code report its context, after a click on the notice.
+    TurnOnAgentReports,
     ShowSettingsPageWithSearch {
         search_query: String,
         section: Option<SettingsSection>,
@@ -1023,6 +1025,7 @@ impl WorkspaceAction {
             | ExportAllWarpDriveObjects
             | ShowSettings
             | ShowSettingsPage(_)
+            | TurnOnAgentReports
             | ShowSettingsPageWithSearch { .. }
             | ShowThemeChooser(_)
             | ShowThemeChooserForActiveTheme
