@@ -15,7 +15,7 @@
 use serde_json::{Value, json};
 use warpui::AppContext;
 
-use super::agent::codex;
+use super::agent::{codex, live};
 use super::far::{self, Route};
 use super::mirror;
 use super::sessions::{self, Processes, Record};
@@ -116,7 +116,17 @@ pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
     let mut machines: Vec<(Route, Option<Vec<Record>>)> = Vec::new();
     let mut found = Vec::new();
     let mut codex = Vec::new();
+    let reports = dirs::home_dir()
+        .map(|home| live::reports(&home, &processes))
+        .unwrap_or_default();
     for pane in shown {
+        let report = live::in_pane(pane.shell, &reports, &processes, |pid, command| {
+            tmux.pane(pid, command)
+        });
+        if let Some(report) = report {
+            found.push(place(pane.tab, pane.pane, report.listed()));
+            continue;
+        }
         let running = codex::running(pane.shell, &pane.title, &processes, |pid, command| {
             tmux.pane(pid, command)
         });
@@ -163,20 +173,21 @@ fn codex_places(panes: Vec<(String, String, codex::Running)>) -> Vec<Place> {
     places
         .into_iter()
         .zip(listed)
-        .filter_map(|((tab, pane), listed)| {
-            let listed = listed?;
-            Some(Place {
-                tab,
-                pane,
-                name: listed.name,
-                session: listed.id,
-                cwd: listed.cwd,
-                status: listed.status.to_owned(),
-                updated: listed.updated,
-                far: false,
-            })
-        })
+        .filter_map(|((tab, pane), listed)| Some(place(tab, pane, listed?)))
         .collect()
+}
+
+fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
+    Place {
+        tab,
+        pane,
+        name: listed.name,
+        session: listed.id,
+        cwd: listed.cwd,
+        status: listed.status.to_owned(),
+        updated: listed.updated,
+        far: false,
+    }
 }
 
 /// The record of the session a pane shows from the machine it is connected
