@@ -5,7 +5,7 @@
 //! model, how full its context is, how much of the account's limits is used,
 //! and the buttons that make sense for it. None of that may depend on which
 //! agent it is, or on a status line somebody set up. So this app is the only
-//! place that knows agents: an adapter per agent (`claude`) reads what that
+//! place that knows agents: an adapter per agent (`claude`, `codex`) reads what that
 //! agent itself records and answers with a [`Snapshot`].
 //!
 //! Two rules hold for every adapter:
@@ -24,9 +24,11 @@
 
 pub(super) mod addon;
 mod claude;
+pub(super) mod codex;
 pub(crate) mod reports;
 mod screen;
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,7 +39,7 @@ use tokio::sync::mpsc;
 
 use self::screen::Pane;
 use super::ops::{self, PaneRef};
-use super::{BridgeSpawner, OpError, OpResult, chat, mirror};
+use super::{BridgeSpawner, OpError, OpResult, chat, mirror, sessions};
 
 /// Version of [`Snapshot`]. New fields may come without a new version;
 /// a client leaves out what it does not know.
@@ -159,8 +161,8 @@ pub(super) struct Choices {
 /// Something that can be picked: `id` is what the agent is told.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(super) struct Choice {
-    pub id: &'static str,
-    pub name: &'static str,
+    pub id: Cow<'static, str>,
+    pub name: Cow<'static, str>,
 }
 
 pub(super) fn now() -> u64 {
@@ -190,38 +192,90 @@ pub(super) async fn open(
     let (found, mut snapshot) = look(find(&pane, &spawner).await?).await;
     let (rows, cols) = InPane::new(&pane, &spawner).look().await?;
     if let Some(snapshot) = &mut snapshot {
-        claude::seen(snapshot, &rows, cols);
+        found_seen(&found, snapshot, &rows, cols);
     }
     let answer = json!({ "sub": key, "agent": snapshot });
     let task = tokio::spawn(follow(pane, key, found, snapshot, spawner, out_tx));
     Ok((answer, task))
 }
 
+/// The agent in a pane, by its adapter.
+enum InTab {
+    Claude(Box<claude::Found>),
+    Codex(Box<codex::Found>),
+}
+
 /// The session in the pane, as far as it is known.
-type Found = Option<claude::Found>;
+type Found = Option<InTab>;
+
+/// What runs in a pane.
+enum Runs {
+    Claude(Box<claude::Found>),
+    Codex(codex::Running),
+}
 
 async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError> {
-    let (shell, rows) = chat::seen(pane, spawner).await?;
-    Ok(
-        tokio::task::spawn_blocking(move || claude::find(shell, &rows))
+    let seen = chat::seen(pane, spawner).await?;
+    let runs = tokio::task::spawn_blocking(move || {
+        let processes = sessions::processes();
+        let tmux = sessions::TmuxClients::default();
+        let codex = codex::running(seen.shell, &seen.title, &processes, |pid, command| {
+            tmux.pane(pid, command)
+        });
+        match codex {
+            Some(running) => Some(Runs::Codex(running)),
+            None => claude::find(seen.shell, &seen.rows, &processes)
+                .map(|found| Runs::Claude(Box::new(found))),
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(match runs {
+        Some(Runs::Claude(found)) => Some(InTab::Claude(found)),
+        Some(Runs::Codex(running)) => codex::find(running)
             .await
-            .ok()
-            .flatten(),
-    )
+            .map(|found| InTab::Codex(Box::new(found))),
+        None => None,
+    })
+}
+
+/// What was found before, brought up to date with a new look at the pane.
+fn carried_on(before: Found, now: Found) -> Found {
+    Some(match (before, now?) {
+        (Some(InTab::Claude(before)), InTab::Claude(now)) => {
+            InTab::Claude(Box::new(claude::carried_on(*before, *now)))
+        }
+        (Some(InTab::Codex(before)), InTab::Codex(now)) => {
+            InTab::Codex(Box::new(codex::carried_on(*before, *now)))
+        }
+        (_, now) => now,
+    })
+}
+
+/// Adds what is only on the screen, for an agent whose screen is read.
+fn found_seen(found: &Found, snapshot: &mut Snapshot, rows: &[String], cols: usize) {
+    if matches!(found, Some(InTab::Claude(_))) {
+        claude::seen(snapshot, rows, cols);
+    }
 }
 
 /// Reads the snapshot of a session; gives the session back with what was
-/// learned about its files.
+/// learned about it.
 async fn look(found: Found) -> (Found, Option<Snapshot>) {
-    let Some(mut found) = found else {
-        return (None, None);
-    };
-    tokio::task::spawn_blocking(move || {
-        let snapshot = found.snapshot();
-        (Some(found), snapshot)
-    })
-    .await
-    .unwrap_or_default()
+    match found {
+        None => (None, None),
+        Some(InTab::Claude(mut found)) => tokio::task::spawn_blocking(move || {
+            let snapshot = found.snapshot();
+            (Some(InTab::Claude(found)), snapshot)
+        })
+        .await
+        .unwrap_or_default(),
+        Some(InTab::Codex(mut found)) => {
+            let snapshot = found.snapshot().await;
+            (Some(InTab::Codex(found)), snapshot)
+        }
+    }
 }
 
 async fn follow(
@@ -240,14 +294,19 @@ async fn follow(
     loop {
         tokio::time::sleep(LOOK_INTERVAL).await;
         looks += 1;
-        if looks % FIND_EVERY == 0 {
+        let codex = match &found {
+            Some(InTab::Codex(found)) => Some(found.is_gone()),
+            _ => None,
+        };
+        if looks % FIND_EVERY == 0 || codex == Some(true) {
             // The pane is gone, or the app closes: nothing more to say.
             let Ok(now) = find(&pane, &spawner).await else {
                 return;
             };
-            found = claude::carried_on(found, now);
+            found = carried_on(found, now);
         }
-        let read = looks % READ_EVERY == 0;
+        // Codex's server says it at once: there is no file to read.
+        let read = looks % READ_EVERY == 0 || codex.is_some();
         if read {
             (found, said) = look(found).await;
         }
@@ -259,7 +318,7 @@ async fn follow(
         }
         let mut snapshot = said.clone();
         if let Some(snapshot) = &mut snapshot {
-            claude::seen(snapshot, &rows, cols);
+            found_seen(&found, snapshot, &rows, cols);
         }
         shown = rows;
         if snapshot == sent {
@@ -333,14 +392,18 @@ impl Drop for AtWork {
     }
 }
 
-/// `agent.do`: asks the agent in a pane for something, with its own keys. The
-/// answer comes when it is done.
+/// `agent.do`: asks the agent in a pane for something, with its own keys or
+/// through its server. The answer comes when it is done.
 pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
     let (pane, key) = key(args)?;
     let task = screen::Task::from_args(args)?;
     let _at_work = AtWork::begin(key)
         .ok_or_else(|| OpError::new("busy", "something is still being done in this pane"))?;
-    claude::act::run(&InPane::new(&pane, &spawner), task).await?;
+    match find(&pane, &spawner).await? {
+        Some(InTab::Codex(mut found)) => found.run(task).await?,
+        // Also one whose session was not found: its screen says the rest.
+        _ => claude::act::run(&InPane::new(&pane, &spawner), task).await?,
+    }
     Ok(json!({}))
 }
 
