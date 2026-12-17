@@ -534,8 +534,8 @@ fn snapshot(
     Snapshot {
         v: FORMAT_VERSION,
         agent: Kind {
-            id: "claude",
-            name: "Claude Code",
+            id: "claude".into(),
+            name: "Claude Code".into(),
         },
         session: Session {
             id: record.session.clone(),

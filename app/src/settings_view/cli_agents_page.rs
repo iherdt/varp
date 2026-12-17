@@ -51,6 +51,7 @@ use crate::terminal::CLIAgent;
 use crate::util::bindings;
 use crate::view_components::dropdown::DropdownAction;
 use crate::view_components::{Dropdown, SubmittableTextInput, SubmittableTextInputEvent};
+use crate::workspace::ReportingAgent;
 
 const PAGE_TITLE: &str = "Third party CLI agents";
 
@@ -128,7 +129,8 @@ impl CLIAgentsPageView {
     fn build_page() -> PageType<Self> {
         let widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = vec![
             Box::new(CLIAgentWidget::default()),
-            Box::new(AgentReportsWidget::default()),
+            Box::new(AgentReportsWidget::new(ReportingAgent::Claude)),
+            Box::new(AgentReportsWidget::new(ReportingAgent::OpenCode)),
             Box::new(CLIAgentAutoToggleRichInputWidget::default()),
             Box::new(CLIAgentAutoOpenRichInputWidget::default()),
             Box::new(CLIAgentAutoDismissRichInputWidget::default()),
@@ -236,8 +238,8 @@ pub enum CLIAgentsPageEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CLIAgentsPageAction {
     ToggleCLIAgentToolbar,
-    /// Varp: whether Claude Code reports its context.
-    SetAgentReports(bool),
+    /// Varp: whether an agent reports itself.
+    SetAgentReports(ReportingAgent, bool),
     ToggleAutoToggleRichInput,
     ToggleAutoOpenRichInputOnCLIAgentStart,
     ToggleAutoDismissRichInputAfterSubmit,
@@ -300,9 +302,11 @@ impl TypedActionView for CLIAgentsPageView {
                 });
                 ctx.notify();
             }
-            CLIAgentsPageAction::SetAgentReports(on) => {
+            CLIAgentsPageAction::SetAgentReports(agent, on) => {
                 #[cfg(all(feature = "local_fs", unix))]
-                crate::local_control::agent_reports::set(*on, ctx.window_id(), ctx);
+                crate::local_control::agent_reports::set(*agent, *on, ctx.window_id(), ctx);
+                #[cfg(not(all(feature = "local_fs", unix)))]
+                let _ = (agent, on);
                 ctx.notify();
             }
             CLIAgentsPageAction::ToggleSubmitRichInputOnCtrlEnter => {
@@ -481,18 +485,25 @@ impl SettingsWidget for CLIAgentWidget {
     }
 }
 
-/// Varp: whether Claude Code reports its context (`agent_reports`).
-#[derive(Default)]
+/// Varp: whether an agent reports itself (`agent_reports`).
 struct AgentReportsWidget {
+    agent: ReportingAgent,
     toggle: SwitchStateHandle,
 }
 
 impl AgentReportsWidget {
-    fn state() -> Option<(bool, &'static str)> {
+    fn new(agent: ReportingAgent) -> Self {
+        Self {
+            agent,
+            toggle: SwitchStateHandle::default(),
+        }
+    }
+
+    fn state(&self) -> Option<(bool, &'static str)> {
         #[cfg(all(feature = "local_fs", unix))]
         {
-            use crate::local_control::agent_reports::{EXPLANATION, state};
-            state().map(|on| (on, EXPLANATION))
+            use crate::local_control::agent_reports::{explanation, state};
+            state(self.agent).map(|on| (on, explanation(self.agent)))
         }
         #[cfg(not(all(feature = "local_fs", unix)))]
         None
@@ -503,11 +514,14 @@ impl SettingsWidget for AgentReportsWidget {
     type View = CLIAgentsPageView;
 
     fn search_terms(&self) -> &str {
-        "claude code context status line report phone varp"
+        match self.agent {
+            ReportingAgent::Claude => "claude code context status line report phone varp",
+            ReportingAgent::OpenCode => "opencode plugin report phone varp",
+        }
     }
 
     fn should_render(&self, _app: &AppContext) -> bool {
-        Self::state().is_some()
+        self.state().is_some()
     }
 
     fn render(
@@ -516,11 +530,15 @@ impl SettingsWidget for AgentReportsWidget {
         appearance: &Appearance,
         app: &AppContext,
     ) -> Box<dyn Element> {
-        let Some((on, explanation)) = Self::state() else {
+        let Some((on, explanation)) = self.state() else {
             return Empty::new().finish();
         };
         let label = render_body_item_label::<CLIAgentsPageAction>(
-            "Show how full Claude Code's context is".into(),
+            match self.agent {
+                ReportingAgent::Claude => "Show how full Claude Code's context is",
+                ReportingAgent::OpenCode => "Show OpenCode as a conversation on the phone",
+            }
+            .into(),
             Some(styles::header_font_color(true, app)),
             None,
             LocalOnlyIconState::Hidden,
@@ -533,7 +551,7 @@ impl SettingsWidget for AgentReportsWidget {
                 self.toggle.clone(),
                 on,
                 true,
-                CLIAgentsPageAction::SetAgentReports(!on),
+                CLIAgentsPageAction::SetAgentReports(self.agent, !on),
                 app,
             ),
             appearance,
