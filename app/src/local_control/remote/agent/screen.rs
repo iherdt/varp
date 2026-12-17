@@ -149,6 +149,8 @@ pub(in super::super) enum Task {
         choice: u32,
     },
     Interrupt,
+    /// Sends a message, for an agent that takes one without its prompt.
+    Say(String),
     Model(String),
     Effort(String),
     /// Opens the list of the agent's connectors.
@@ -196,6 +198,7 @@ impl Task {
                 choice: number("choice")?,
             },
             "interrupt" => Self::Interrupt,
+            "say" => Self::Say(text("text")?),
             "model" => Self::Model(text("id")?),
             "effort" => Self::Effort(text("id")?),
             "connectors" => Self::Connectors,

@@ -1,4 +1,4 @@
-//! Which Claude Code session each pane shows, and where that session runs.
+//! Which agent's session each pane shows, and where that session runs.
 //!
 //! The tab list says in which folder a pane's shell is. For a pane that shows
 //! a session that is not always where the work happens: the session may have
@@ -15,6 +15,7 @@
 use serde_json::{Value, json};
 use warpui::AppContext;
 
+use super::agent::codex;
 use super::far::{self, Route};
 use super::mirror;
 use super::sessions::{self, Processes, Record};
@@ -26,6 +27,7 @@ pub(crate) struct Shown {
     pane: String,
     shell: Option<u32>,
     rows: Vec<String>,
+    title: String,
 }
 
 /// Every pane in which a program runs. Cheap: it reads what the app holds.
@@ -57,6 +59,7 @@ pub(crate) fn panes(ctx: &AppContext) -> Vec<Shown> {
                         pane: pane_id.to_string(),
                         shell: model.shell_process_info().map(|info| info.pid),
                         rows: mirror::screen_rows(&model),
+                        title: model.terminal_title().unwrap_or_default(),
                     });
                 }
             }
@@ -112,7 +115,15 @@ pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
         .unwrap_or_default();
     let mut machines: Vec<(Route, Option<Vec<Record>>)> = Vec::new();
     let mut found = Vec::new();
+    let mut codex = Vec::new();
     for pane in shown {
+        let running = codex::running(pane.shell, &pane.title, &processes, |pid, command| {
+            tmux.pane(pid, command)
+        });
+        if let Some(running) = running {
+            codex.push((pane.tab, pane.pane, running));
+            continue;
+        }
         let here = sessions::resolve_record(
             pane.shell,
             &pane.rows,
@@ -135,7 +146,37 @@ pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
             far,
         });
     }
+    found.extend(codex_places(codex));
     found
+}
+
+/// The conversations of the panes in which Codex runs.
+fn codex_places(panes: Vec<(String, String, codex::Running)>) -> Vec<Place> {
+    let (Some(runtime), false) = (codex::server::runtime(), panes.is_empty()) else {
+        return Vec::new();
+    };
+    let (places, running): (Vec<_>, Vec<_>) = panes
+        .into_iter()
+        .map(|(tab, pane, running)| ((tab, pane), running))
+        .unzip();
+    let listed = runtime.block_on(codex::listed(running));
+    places
+        .into_iter()
+        .zip(listed)
+        .filter_map(|((tab, pane), listed)| {
+            let listed = listed?;
+            Some(Place {
+                tab,
+                pane,
+                name: listed.name,
+                session: listed.id,
+                cwd: listed.cwd,
+                status: listed.status.to_owned(),
+                updated: listed.updated,
+                far: false,
+            })
+        })
+        .collect()
 }
 
 /// The record of the session a pane shows from the machine it is connected

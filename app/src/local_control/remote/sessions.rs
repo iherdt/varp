@@ -221,7 +221,7 @@ pub(super) fn descendants(root: u32, processes: &Processes) -> HashSet<u32> {
 }
 
 /// How many steps `pid` is below `root`.
-fn depth(pid: u32, root: u32, processes: &Processes) -> usize {
+pub(super) fn depth(pid: u32, root: u32, processes: &Processes) -> usize {
     let mut at = pid;
     let mut steps = 0;
     while at != root && steps < processes.len() {
@@ -377,8 +377,23 @@ pub(super) struct TmuxClients {
     listings: RefCell<Vec<(TmuxServer, Option<String>)>>,
 }
 
+/// The tmux pane a client shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TmuxPane {
+    /// `session:@window.%pane`.
+    pub location: String,
+    /// The program the pane was started with.
+    pub pid: Option<u32>,
+    /// The title the program in it gave.
+    pub title: String,
+}
+
 impl TmuxClients {
     pub(super) fn location(&self, pid: u32, command: &str) -> Option<String> {
+        Some(self.pane(pid, command)?.location)
+    }
+
+    pub(super) fn pane(&self, pid: u32, command: &str) -> Option<TmuxPane> {
         let tmux = tmux_binary(command)?;
         // The client's own -L or -S says which tmux server it talks to.
         let args = self.command_lines.get_or_init(command_lines).get(&pid)?;
@@ -392,7 +407,7 @@ impl TmuxClients {
                 listings.len() - 1
             }
         };
-        client_location(listings[at].1.as_deref()?, pid)
+        client_pane(listings[at].1.as_deref()?, pid)
     }
 }
 
@@ -419,7 +434,7 @@ fn list_clients((tmux, args): &TmuxServer) -> Option<String> {
         .args([
             "list-clients",
             "-F",
-            "#{client_pid}\t#{session_name}:#{window_id}.#{pane_id}",
+            "#{client_pid}\t#{session_name}:#{window_id}.#{pane_id}\t#{pane_pid}\t#{pane_title}",
         ])
         .output()
         .ok()?;
@@ -427,10 +442,17 @@ fn list_clients((tmux, args): &TmuxServer) -> Option<String> {
 }
 
 /// Where the client `pid` is in what [`list_clients`] answered.
-fn client_location(listing: &str, pid: u32) -> Option<String> {
+fn client_pane(listing: &str, pid: u32) -> Option<TmuxPane> {
     listing.lines().find_map(|line| {
-        let (client, location) = line.split_once('\t')?;
-        (client.trim().parse() == Ok(pid)).then(|| location.trim().to_owned())
+        let mut parts = line.splitn(4, '\t');
+        if parts.next()?.trim().parse() != Ok(pid) {
+            return None;
+        }
+        Some(TmuxPane {
+            location: parts.next()?.trim().to_owned(),
+            pid: parts.next().and_then(|pid| pid.trim().parse().ok()),
+            title: parts.next().unwrap_or_default().trim().to_owned(),
+        })
     })
 }
 
@@ -631,9 +653,16 @@ mod tests {
 
     #[test]
     fn a_client_is_found_in_the_listing() {
-        let listing = "310\tB:@2.%2\n311\tA:@1.%1\n";
-        assert_eq!(client_location(listing, 311).as_deref(), Some("A:@1.%1"));
-        assert_eq!(client_location(listing, 31), None);
+        let listing = "310\tB:@2.%2\t77\tone\n311\tA:@1.%1\t78\tFix it | shop\n";
+        assert_eq!(
+            client_pane(listing, 311),
+            Some(TmuxPane {
+                location: "A:@1.%1".to_owned(),
+                pid: Some(78),
+                title: "Fix it | shop".to_owned(),
+            })
+        );
+        assert_eq!(client_pane(listing, 31), None);
     }
 
     #[test]
