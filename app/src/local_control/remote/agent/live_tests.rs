@@ -279,16 +279,32 @@ async fn a_running_reporter() {
         said.items.pop().unwrap_or_default()
     };
     let now = || report.again().unwrap().snapshot();
+    let asked = || now().screen.unwrap().question;
+    let is = || report.again().unwrap().doing().unwrap();
+    // A real agent takes its time.
+    let until = async |what: &str, look: &dyn Fn() -> bool| {
+        for _ in 0..100 {
+            if look() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{what}");
+    };
     println!("{:#}", serde_json::to_value(now()).unwrap());
+    let before = last();
     report.run(Task::Say("Hello".into())).await.unwrap();
+    until("no answer", &|| last()["t"] == "text" && last() != before).await;
     println!("{}", last());
     report.run(Task::Say("ask".into())).await.unwrap();
-    let question = now().screen.unwrap().question.unwrap();
+    until("no question", &|| asked().is_some()).await;
+    let question = asked().unwrap();
     let answer = |choice| Task::Answer {
         question: question.id.clone(),
         choice,
     };
     report.run(answer(2)).await.unwrap();
+    until("not done", &|| is() == Doing::Idle).await;
     println!("{}", last());
     println!(
         "again: {}",
@@ -298,8 +314,10 @@ async fn a_running_reporter() {
     report.run(Task::Model(model.clone())).await.unwrap();
     assert_eq!(now().model.unwrap().id, model);
     report.run(Task::Say("work".into())).await.unwrap();
+    until("not working", &|| is() == Doing::Working).await;
     assert_eq!(report.again().unwrap().listed().status, "busy");
     report.run(Task::Interrupt).await.unwrap();
+    until("not stopped", &|| is() == Doing::Idle).await;
     println!("{}", last());
     println!("{:#}", serde_json::to_value(now()).unwrap());
 }
