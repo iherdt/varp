@@ -24,6 +24,7 @@
 
 pub(super) mod addon;
 mod claude;
+pub(crate) mod reports;
 mod screen;
 
 use std::collections::BTreeSet;
@@ -354,7 +355,7 @@ pub(super) async fn addon_op(args: Value) -> OpResult {
         .to_owned();
     tokio::task::spawn_blocking(move || {
         let home = dirs::home_dir().ok_or_else(|| OpError::new("unavailable", "no home folder"))?;
-        let addon = addon::Addon::new(&home);
+        let addon = addon::Addon::new(&home, super::sessions::folders(&home));
         let failed = |err: addon::Problem| OpError::new("unavailable", err.0);
         match what.as_str() {
             "status" => {}
