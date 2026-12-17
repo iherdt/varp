@@ -94,9 +94,10 @@ fn activity(rows: &[String]) -> Option<String> {
 /// What stands in the program's own input box: the rows between the two
 /// rules above its status line.
 pub(super) fn draft(rows: &[String]) -> String {
+    // The upper one carries the session's name, which may fill half of it.
     let rule = |row: &String| {
-        let length = row.trim().chars().count();
-        length >= 10 && row.chars().filter(|c| *c == '─').count() * 5 >= length * 4
+        let row = row.trim();
+        row.chars().count() >= 10 && row.starts_with("──") && row.ends_with('─')
     };
     let Some(lower) = rows.iter().rposition(rule) else {
         return String::new();
