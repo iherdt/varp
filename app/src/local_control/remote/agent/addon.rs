@@ -278,7 +278,7 @@ impl Addon {
 }
 
 /// Writes a file in one step: it is never there half.
-fn write(path: &Path, text: &str, mode: u32) -> Result<(), Problem> {
+pub(super) fn write(path: &Path, text: &str, mode: u32) -> Result<(), Problem> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let new = path.with_file_name(format!(".{name}.varp-{}", std::process::id()));
     let written = std::fs::write(&new, text)
