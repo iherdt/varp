@@ -128,6 +128,7 @@ impl CLIAgentsPageView {
     fn build_page() -> PageType<Self> {
         let widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = vec![
             Box::new(CLIAgentWidget::default()),
+            Box::new(AgentReportsWidget::default()),
             Box::new(CLIAgentAutoToggleRichInputWidget::default()),
             Box::new(CLIAgentAutoOpenRichInputWidget::default()),
             Box::new(CLIAgentAutoDismissRichInputWidget::default()),
@@ -235,6 +236,8 @@ pub enum CLIAgentsPageEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CLIAgentsPageAction {
     ToggleCLIAgentToolbar,
+    /// Varp: whether Claude Code reports its context.
+    SetAgentReports(bool),
     ToggleAutoToggleRichInput,
     ToggleAutoOpenRichInputOnCLIAgentStart,
     ToggleAutoDismissRichInputAfterSubmit,
@@ -295,6 +298,11 @@ impl TypedActionView for CLIAgentsPageView {
                             .toggle_and_save_value(ctx)
                     );
                 });
+                ctx.notify();
+            }
+            CLIAgentsPageAction::SetAgentReports(on) => {
+                #[cfg(all(feature = "local_fs", unix))]
+                crate::local_control::agent_reports::set(*on, ctx.window_id(), ctx);
                 ctx.notify();
             }
             CLIAgentsPageAction::ToggleSubmitRichInputOnCtrlEnter => {
@@ -470,6 +478,67 @@ impl SettingsWidget for CLIAgentWidget {
                     .finish(),
             )
             .finish()
+    }
+}
+
+/// Varp: whether Claude Code reports its context (`agent_reports`).
+#[derive(Default)]
+struct AgentReportsWidget {
+    toggle: SwitchStateHandle,
+}
+
+impl AgentReportsWidget {
+    fn state() -> Option<(bool, &'static str)> {
+        #[cfg(all(feature = "local_fs", unix))]
+        {
+            use crate::local_control::agent_reports::{EXPLANATION, state};
+            state().map(|on| (on, EXPLANATION))
+        }
+        #[cfg(not(all(feature = "local_fs", unix)))]
+        None
+    }
+}
+
+impl SettingsWidget for AgentReportsWidget {
+    type View = CLIAgentsPageView;
+
+    fn search_terms(&self) -> &str {
+        "claude code context status line report phone varp"
+    }
+
+    fn should_render(&self, _app: &AppContext) -> bool {
+        Self::state().is_some()
+    }
+
+    fn render(
+        &self,
+        _view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let Some((on, explanation)) = Self::state() else {
+            return Empty::new().finish();
+        };
+        let label = render_body_item_label::<CLIAgentsPageAction>(
+            "Show how full Claude Code's context is".into(),
+            Some(styles::header_font_color(true, app)),
+            None,
+            LocalOnlyIconState::Hidden,
+            ToggleState::Enabled,
+            appearance,
+        );
+        build_toggle_element(
+            label,
+            render_ai_feature_switch(
+                self.toggle.clone(),
+                on,
+                true,
+                CLIAgentsPageAction::SetAgentReports(!on),
+                app,
+            ),
+            appearance,
+            Some(explanation.to_owned()),
+        )
     }
 }
 
