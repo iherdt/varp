@@ -14,6 +14,7 @@
 //!
 //! A session on another machine is asked for there; see `far`.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,7 +25,7 @@ pub(super) mod act;
 mod read;
 
 use super::super::far::{self, Route};
-use super::super::sessions::{self, Record};
+use super::super::sessions::{self, Processes, Record};
 use super::super::transcript;
 use super::{
     Choice, Choices, Doing, FORMAT_VERSION, Kind, Meter, Model, Session, Snapshot, Source, State,
@@ -42,43 +43,43 @@ const SAME_WINDOW: u64 = 10 * 60 * 1000;
 
 const MODELS: [Choice; 4] = [
     Choice {
-        id: "fable",
-        name: "Fable",
+        id: Cow::Borrowed("fable"),
+        name: Cow::Borrowed("Fable"),
     },
     Choice {
-        id: "opus",
-        name: "Opus",
+        id: Cow::Borrowed("opus"),
+        name: Cow::Borrowed("Opus"),
     },
     Choice {
-        id: "sonnet",
-        name: "Sonnet",
+        id: Cow::Borrowed("sonnet"),
+        name: Cow::Borrowed("Sonnet"),
     },
     Choice {
-        id: "haiku",
-        name: "Haiku",
+        id: Cow::Borrowed("haiku"),
+        name: Cow::Borrowed("Haiku"),
     },
 ];
 
 const EFFORTS: [Choice; 5] = [
     Choice {
-        id: "low",
-        name: "Low",
+        id: Cow::Borrowed("low"),
+        name: Cow::Borrowed("Low"),
     },
     Choice {
-        id: "medium",
-        name: "Medium",
+        id: Cow::Borrowed("medium"),
+        name: Cow::Borrowed("Medium"),
     },
     Choice {
-        id: "high",
-        name: "High",
+        id: Cow::Borrowed("high"),
+        name: Cow::Borrowed("High"),
     },
     Choice {
-        id: "xhigh",
-        name: "Extra high",
+        id: Cow::Borrowed("xhigh"),
+        name: Cow::Borrowed("Extra high"),
     },
     Choice {
-        id: "max",
-        name: "Max",
+        id: Cow::Borrowed("max"),
+        name: Cow::Borrowed("Max"),
     },
 ];
 
@@ -160,11 +161,10 @@ pub(super) fn seen(snapshot: &mut Snapshot, rows: &[String], cols: usize) {
 }
 
 /// The session in a pane, here or on the machine the pane is connected to.
-pub(super) fn find(shell: Option<u32>, rows: &[String]) -> Option<Found> {
+pub(super) fn find(shell: Option<u32>, rows: &[String], processes: &Processes) -> Option<Found> {
     let home = dirs::home_dir()?;
-    let processes = sessions::processes();
-    let records = sessions::records(&home, &processes);
-    let here = sessions::resolve_record(shell, rows, &records, &processes, sessions::tmux_location);
+    let records = sessions::records(&home, processes);
+    let here = sessions::resolve_record(shell, rows, &records, processes, sessions::tmux_location);
     let (record, place) = match here {
         Some(record) => {
             let file = transcript::session_file(&home, &record.session);
@@ -173,7 +173,7 @@ pub(super) fn find(shell: Option<u32>, rows: &[String]) -> Option<Found> {
         }
         None => {
             let name = sessions::name_on_screen(rows)?;
-            let route = far::route(shell?, &processes, far::args_of)?;
+            let route = far::route(shell?, processes, far::args_of)?;
             let records = far::sessions(&route)?;
             let mut named = records.into_iter().filter(|record| record.name == name);
             let record = match (named.next(), named.next()) {
@@ -195,17 +195,14 @@ pub(super) fn find(shell: Option<u32>, rows: &[String]) -> Option<Found> {
 
 /// What was found before, brought up to date with a new look at the pane:
 /// the same session keeps what was read of it.
-pub(super) fn carried_on(before: Option<Found>, now: Option<Found>) -> Option<Found> {
-    match (before, now) {
-        (Some(before), Some(now))
-            if before.record.session == now.record.session && before.is_far() == now.is_far() =>
-        {
-            Some(Found {
-                record: now.record,
-                ..before
-            })
+pub(super) fn carried_on(before: Found, now: Found) -> Found {
+    if before.record.session == now.record.session && before.is_far() == now.is_far() {
+        Found {
+            record: now.record,
+            ..before
         }
-        (_, now) => now,
+    } else {
+        now
     }
 }
 
