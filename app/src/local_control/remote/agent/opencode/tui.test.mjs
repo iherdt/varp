@@ -11,7 +11,7 @@ import { test } from "node:test"
 // The same file with a name by which Node knows that it is a module.
 const copy = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "varp-oc-")), "tui.mjs")
 fs.copyFileSync(new URL("./tui.js", import.meta.url), copy)
-const { Conversation, Reporter, formQuestion, permissionQuestion } = await import(copy)
+const { Conversation, Reporter, formQuestion, itemsOf, permissionQuestion } = await import(copy)
 
 const time = { created: Date.UTC(2026, 11, 17) }
 const user = (id, text) => ({ id, type: "user", text, time })
@@ -65,6 +65,17 @@ test("what was cut off has an end", () => {
   ])
 })
 
+test("a step says what it is about", () => {
+  const label = (name, input) => {
+    const part = { type: "tool", id: "t", name, state: { status: "completed", input } }
+    const { items } = itemsOf(assistant("msg_1", [part], 5), false)
+    return [items[0].name, items[0].label]
+  }
+  assert.deepEqual(label("shell", { command: "ls", description: "List" }), ["Shell", "List"])
+  assert.deepEqual(label("question", { questions: [{ question: "Which one?" }] }), ["Question", "Which one?"])
+  assert.deepEqual(label("todo_list", {}), ["Todo List", ""])
+})
+
 test("questions", () => {
   const format = (file) => file.replace("/shop/", "")
   const edit = permissionQuestion(
@@ -91,7 +102,7 @@ test("questions", () => {
 function openCode(folder) {
   const told = []
   const state = {
-    route: { type: "home" }, status: "idle", messages: [], permissions: [], forms: [],
+    route: { type: "home" }, status: "idle", messages: [], older: [], permissions: [], forms: [],
     current: { providerID: "p", modelID: "m1", variant: undefined },
     session: { id: "ses_1", title: "Shop", location: { directory: "/shop" }, model: { providerID: "p", id: "m1" }, time: { updated: 9 } },
   }
@@ -118,6 +129,16 @@ function openCode(folder) {
       },
     },
     client: {
+      message: {
+        // Newest first, a page at a time, as the server has them.
+        list: async ({ limit, order, cursor }) => {
+          assert.ok(order === "desc" ? !cursor : cursor && !order)
+          const all = [...state.older, ...state.messages].reverse()
+          const from = cursor ? all.findIndex((m) => m.id === cursor) + 1 : 0
+          const data = all.slice(from, from + limit)
+          return { data, cursor: { next: data.at(-1)?.id } }
+        },
+      },
       session: {
         prompt: say("prompt"), interrupt: say("interrupt"),
         switchModel: async (input) => {
@@ -147,26 +168,35 @@ function ask(socket, request) {
 test("the report and what it is asked for", async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "varp-live-"))
   const { state, told, reporter } = openCode(folder)
-  const said = () => {
+  const said = async () => {
+    reporter.changed = true
+    reporter.look()
+    await new Promise((done) => setTimeout(done, 20))
     reporter.changed = true
     reporter.look()
     assert.equal(reporter.failed, undefined)
     return JSON.parse(fs.readFileSync(reporter.file, "utf8"))
   }
   reporter.start()
-  const start = said()
+  const start = await said()
   assert.deepEqual([start.pid, start.session.id, start.can], [4242, "new-4242", ["message", "commands"]])
   assert.equal(fs.statSync(reporter.file).mode & 0o777, 0o600)
 
   state.route = { type: "session", sessionID: "ses_1" }
+  // What the terminal has not loaded.
+  state.older = Array.from({ length: 250 }, (_, n) => user(`msg_0${String(n).padStart(3, "0")}`, "Old"))
   state.messages = [
     user("msg_1", "Hi"),
     { ...assistant("msg_2", [{ type: "text", text: "Yes" }], 5), tokens: { input: 100, output: 50, reasoning: 0, cache: { read: 100, write: 0 } } },
   ]
-  const now = said()
+  const now = await said()
   assert.notEqual(now.chat, start.chat)
   assert.ok(!fs.existsSync(path.join(folder, start.chat)))
-  assert.equal(lines(path.join(folder, now.chat)).length, 2)
+  const talk = lines(path.join(folder, now.chat))
+  assert.equal(talk.length, 252)
+  assert.deepEqual([talk[0].id, talk[249].id, talk[250].id], ["msg_0000", "msg_0249", "msg_1"])
+  await said()
+  assert.equal(lines(path.join(folder, now.chat)).length, 252)
   assert.deepEqual(now.meters, [{ id: "context", label: "Context", used: 250, size: 1000 }])
   assert.deepEqual(now.choices.models.map((m) => m.id), ["p/m1", "q/x/y"])
   assert.deepEqual(now.choices.efforts.map((m) => m.id), ["default", "high"])
@@ -175,7 +205,7 @@ test("the report and what it is asked for", async () => {
   const socket = path.join(folder, now.socket)
   const code = async (request) => (await ask(socket, { session: "ses_1", ...request })).error?.code
   assert.equal(await code({ do: "effort", id: "high" }), undefined)
-  assert.equal(said().effort, "high")
+  assert.equal((await said()).effort, "high")
   assert.equal(await code({ do: "effort", id: "huge" }), "bad_request")
   assert.equal(await code({ do: "say", text: "Go\non" }), undefined)
   assert.equal(await code({ do: "say", text: "Lost", session: "ses_9" }), "stale")
@@ -197,7 +227,7 @@ test("the report and what it is asked for", async () => {
   // A helper asks.
   state.status = "running"
   state.permissions = [{ id: "per_1", sessionID: "ses_2", action: "shell", resources: ["ls *"], save: ["ls *"] }]
-  const asking = said()
+  const asking = await said()
   assert.equal(asking.state.is, "asking")
   assert.equal(asking.question.choices[1].text, "Always allow ls *")
   assert.equal(await code({ do: "answer", question: "per_0", choice: 1 }), "stale")
@@ -205,16 +235,16 @@ test("the report and what it is asked for", async () => {
   assert.equal(await code({ do: "answer", question: "per_1", choice: 3 }), undefined)
   assert.equal(await code({ do: "answer", question: "per_1", choice: 3 }), "stale")
   assert.deepEqual(told.splice(0), [["reply", { sessionID: "ses_2", requestID: "per_1", decision: "reject" }]])
-  assert.equal(said().state.is, "working")
+  assert.equal((await said()).state.is, "working")
 
   // Two fields, one after the other.
   state.forms = [{
     id: "frm_1", sessionID: "ses_1", title: "Colour",
     fields: [{ key: "a", type: "string", options: [{ value: "r", label: "Red" }] }, { key: "b", type: "boolean" }],
   }]
-  assert.equal(said().question.id, "frm_1:a")
+  assert.equal((await said()).question.id, "frm_1:a")
   assert.equal(await code({ do: "answer", question: "frm_1:a", choice: 1 }), undefined)
-  assert.equal(said().question.id, "frm_1:b")
+  assert.equal((await said()).question.id, "frm_1:b")
   assert.equal(await code({ do: "answer", question: "frm_1:b", choice: 2 }), undefined)
   assert.deepEqual(told, [["form", { sessionID: "ses_1", formID: "frm_1", answer: { a: "r", b: false } }]])
 
