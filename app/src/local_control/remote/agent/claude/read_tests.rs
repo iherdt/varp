@@ -317,3 +317,10 @@ fn the_prompt_and_what_stands_in_it() {
     assert_eq!(draft(&rows), "half a thought");
     assert_eq!(draft(&rows!("prompt")), "");
 }
+
+#[test]
+fn a_draft_under_a_long_name() {
+    let rows = "  text\n─────────── ASessionWithALongNameOfItsOwn ─\n❯ not\n  yet\n────────────────────────────────────────\n  ⏵⏵ auto mode on (shift+tab to cycle)";
+    let rows: Vec<String> = rows.lines().map(str::to_owned).collect();
+    assert_eq!(draft(&rows), "not yet");
+}

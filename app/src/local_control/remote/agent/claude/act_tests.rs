@@ -98,6 +98,9 @@ impl State {
                 _ => {}
             },
             (Page::Prompt, "\x1b") => self.draft.clear(),
+            (Page::Prompt, text) if text.starts_with('\x7f') => {
+                self.draft.truncate(self.draft.len() - text.len());
+            }
             (Page::Prompt, text) => self.draft.push_str(text),
             (Page::Question, "1" | "2") => self.page = Page::Prompt,
             (Page::Servers, "\r") => (self.page, self.marker) = (Page::Server, 0),
@@ -202,6 +205,47 @@ async fn back_to_the_right_one_of_equal_messages() {
     let gone = run(&pane, sent(&["status?", "never sent"])).await;
     assert_eq!(gone.unwrap_err().code, "not_found");
     assert_eq!(pane.page(), Page::Prompt);
+}
+
+/// Written on the Mac and not sent: it stays as it is, and is not sent.
+#[tokio::test]
+async fn a_draft_is_never_sent_along() {
+    for task in [
+        Task::Connectors,
+        Task::Model("opus".to_owned()),
+        Task::Rewind {
+            messages: vec!["status?".to_owned()],
+        },
+    ] {
+        let pane = Fake::at(Page::Prompt);
+        pane.0.lock().unwrap().draft = "not yet ".to_owned();
+        assert_eq!(run(&pane, task).await.unwrap_err().code, "draft");
+        assert_eq!(pane.0.lock().unwrap().draft, "not yet ");
+        assert!(!pane.pressed().contains(&"\r".to_owned()));
+    }
+}
+
+/// Stopped before its answer began, a message stands in the box again.
+#[tokio::test]
+async fn a_message_that_was_taken_back_is_not_sent_again() {
+    let sent = |messages: &[&str]| Task::Rewind {
+        messages: messages.iter().map(|m| (*m).to_owned()).collect(),
+    };
+    let pane = Fake::at(Page::Prompt);
+    pane.0.lock().unwrap().draft = "a story".to_owned();
+    run(&pane, sent(&["a story"])).await.unwrap();
+    assert_eq!(pane.page(), Page::Prompt);
+    assert!(pane.0.lock().unwrap().draft.is_empty());
+
+    pane.0.lock().unwrap().draft = "a story".to_owned();
+    run(
+        &pane,
+        sent(&["a story", "status?", "/model opus", "look at this"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pane.0.lock().unwrap().marker, 1);
+    assert!(pane.0.lock().unwrap().draft.is_empty());
 }
 
 #[tokio::test]
