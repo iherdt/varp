@@ -12,6 +12,7 @@ use super::read::{self, CURRENT, Rewind};
 
 const ENTER: &[u8] = b"\r";
 const ESCAPE: &[u8] = b"\x1b";
+const BACKSPACE: &[u8] = b"\x7f";
 const UP: &[u8] = b"\x1b[A";
 const DOWN: &[u8] = b"\x1b[B";
 
@@ -126,10 +127,34 @@ async fn ready(pane: &impl Pane) -> Result<(), OpError> {
     }
 }
 
+/// Sends a command. The program's input box may hold something that was
+/// written on the Mac and not sent; a suggestion looks just like it, but goes
+/// as soon as something is typed. So the box is read after typing: Return
+/// follows only when the command stands there alone, else it is taken out.
 async fn enter(pane: &impl Pane, text: &str) -> Result<(), OpError> {
     pane.press(text.as_bytes()).await?;
     tokio::time::sleep(TYPED).await;
-    pane.press(ENTER).await
+    let started = Instant::now();
+    loop {
+        let (rows, _) = pane.look().await?;
+        if letters(&read::draft(&rows)) == letters(text) {
+            return pane.press(ENTER).await;
+        }
+        if started.elapsed() > Duration::from_millis(1500) {
+            break;
+        }
+        tokio::time::sleep(LOOK).await;
+    }
+    pane.press(&BACKSPACE.repeat(text.len())).await?;
+    Err(OpError::new(
+        "draft",
+        "there is a message in the agent's input box that was not sent",
+    ))
+}
+
+/// What is written, however the rows were broken.
+fn letters(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// `/model opus`. The word comes from a client: one word, and nothing else.
@@ -206,35 +231,62 @@ async fn rewind(pane: &impl Pane, messages: &[String]) -> Result<(), OpError> {
     if !now.ready || now.activity.is_some() {
         return Err(OpError::new("busy", "the agent is busy"));
     }
-    let done = walk(pane, messages).await;
-    if !matches!(done, Ok(true)) {
-        // Out of whatever page is up.
-        for _ in 0..6 {
-            if screen(pane).await?.ready {
-                break;
-            }
-            pane.press(ESCAPE).await?;
-            tokio::time::sleep(Duration::from_millis(350)).await;
+    // A message that was stopped before its answer began is taken back by the
+    // program itself: it stands in the input box and not in the list.
+    let newest = messages.first();
+    let taken_back = match newest {
+        Some(newest) => take_out(pane, newest).await?,
+        None => false,
+    };
+    let mut done = walk(pane, messages).await;
+    if taken_back && matches!(done, Ok(false)) {
+        back_to_prompt(pane).await?;
+        if messages.len() == 1 {
+            return Ok(());
         }
+        done = walk(pane, &messages[1..]).await;
+    }
+    if !matches!(done, Ok(true)) {
+        back_to_prompt(pane).await?;
         done?;
         return Err(OpError::not_found(
             "that message is not in the agent's rewind list",
         ));
     }
     // The program puts the message back into its own input box. The client
-    // has it, so the box is emptied: Escape twice. In an empty box, which may
-    // show a suggestion, that would open the rewind list again.
+    // has it, so the box is emptied.
     tokio::time::sleep(Duration::from_millis(300)).await;
+    if let Some(message) = messages.last() {
+        take_out(pane, message).await?;
+    }
+    Ok(())
+}
+
+/// Empties the input box if it holds this message, and says whether it did:
+/// Escape twice. In an empty box, which may show a suggestion, that would
+/// open the rewind list.
+async fn take_out(pane: &impl Pane, message: &str) -> Result<bool, OpError> {
     let (rows, _) = pane.look().await?;
-    let start = |text: &str| -> String {
-        let letters = text.chars().filter(|c| !c.is_whitespace());
-        letters.take(12).collect()
-    };
-    let back = messages.last().map(|message| start(message));
-    if back.is_some_and(|back| !back.is_empty() && start(&read::draft(&rows)) == back) {
+    let start = |text: &str| -> String { letters(text).chars().take(12).collect() };
+    let message = start(message);
+    if message.is_empty() || start(&read::draft(&rows)) != message {
+        return Ok(false);
+    }
+    pane.press(ESCAPE).await?;
+    tokio::time::sleep(TYPED).await;
+    pane.press(ESCAPE).await?;
+    tokio::time::sleep(TYPED).await;
+    Ok(true)
+}
+
+/// Out of whatever page is up.
+async fn back_to_prompt(pane: &impl Pane) -> Result<(), OpError> {
+    for _ in 0..6 {
+        if screen(pane).await?.ready {
+            break;
+        }
         pane.press(ESCAPE).await?;
-        tokio::time::sleep(TYPED).await;
-        pane.press(ESCAPE).await?;
+        tokio::time::sleep(Duration::from_millis(350)).await;
     }
     Ok(())
 }
