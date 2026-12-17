@@ -1,0 +1,319 @@
+use super::*;
+
+/// Screens as Claude Code 2.1 draws them, with made-up names.
+macro_rules! rows {
+    ($name:literal) => {
+        rows_of(include_str!(concat!("screens/", $name, ".txt")))
+    };
+}
+
+fn rows_of(text: &str) -> Vec<String> {
+    text.lines().map(str::to_owned).collect()
+}
+
+fn question(rows: &[String], cols: usize) -> Question {
+    let screen = screen(rows, cols);
+    assert!(!screen.ready && screen.menu.is_none());
+    screen.question.expect("a question")
+}
+
+fn page(rows: &[String]) -> Menu {
+    let screen = screen(rows, 49);
+    assert!(!screen.ready && screen.question.is_none());
+    screen.menu.expect("a page")
+}
+
+fn names(menu: &Menu) -> Vec<&str> {
+    menu.items.iter().map(|item| item.name.as_str()).collect()
+}
+
+#[test]
+fn a_tool_question_at_phone_width() {
+    let found = question(&rows!("connector_tool"), 80);
+    assert_eq!(found.title, "Tool use");
+    assert_eq!(found.text, "Do you want to proceed?");
+    let choices: Vec<_> = found
+        .choices
+        .iter()
+        .map(|choice| (choice.id, choice.text.as_str(), choice.kind))
+        .collect();
+    assert_eq!(
+        choices,
+        [
+            (1, "Yes", AnswerKind::Yes),
+            (
+                2,
+                "Yes, and don't ask again for this tool in this project",
+                AnswerKind::Yes
+            ),
+            (3, "No", AnswerKind::No),
+        ]
+    );
+    assert_eq!(found.selected, 1);
+    assert_eq!(
+        found.details[..3],
+        ["demo-notes — Notes.Search Tool: (MCP)", "", "tasks:"]
+    );
+    assert!(found.details.iter().any(|row| row == "top_k: 2"));
+    assert!(!found.details.iter().any(|row| row.contains("ctrl+o")));
+}
+
+#[test]
+fn a_command_an_edit_and_a_new_file() {
+    let command = question(&rows!("command"), 80);
+    assert_eq!(command.title, "Bash command");
+    assert_eq!(
+        command.details,
+        ["tail -50 build.log", "Read the end of the build log"]
+    );
+    assert_eq!(command.selected, 2);
+
+    let edit = question(&rows!("edit"), 80);
+    assert_eq!(edit.title, "Edit file");
+    assert_eq!(edit.text, "Do you want to make this edit to build.sh?");
+    assert_eq!(
+        edit.choices[1].text,
+        "Yes, allow all edits during this session"
+    );
+    assert_eq!(edit.details[0], "script/build.sh");
+
+    let long = question(&rows!("long_command"), 120);
+    assert_eq!(
+        long.details,
+        [
+            "Write the current Unix timestamp to a file",
+            "",
+            "date +%s > /private/tmp/demo/zz-ask.txt"
+        ]
+    );
+    assert_eq!(long.choices.len(), 4);
+
+    let file = question(&rows!("new_file"), 110);
+    assert_eq!(file.title, "Create file");
+    assert_eq!(
+        file.details,
+        [
+            "../../../private/tmp/demo/zzask/zz-write.txt",
+            "",
+            " 1 hello",
+            " 2 world"
+        ]
+    );
+    assert!(
+        file.choices[1].text.ends_with(
+            "this session; Yes allow access to /private/tmp/demo/zzask for this session"
+        )
+    );
+}
+
+#[test]
+fn rows_broken_by_the_width_are_joined() {
+    let found = question(&rows!("broken_rows"), 46);
+    assert_eq!(
+        found.details,
+        [
+            "Write the current date to a file",
+            "",
+            "date > /private/tmp/demo-501/s/510175627809/scratchpad/zzask/zz-ask-one.txt"
+        ]
+    );
+    assert_eq!(
+        found.choices[1].text,
+        "Yes, and always allow access to \
+         /private/tmp/demo-501/s/510175627809/scratchpad/zzask from this project"
+    );
+}
+
+#[test]
+fn the_same_question_has_the_same_id() {
+    let rows = rows!("command");
+    let first = question(&rows, 80);
+    let moved: Vec<String> = rows
+        .iter()
+        .map(|row| match row.trim_start() {
+            text if text.starts_with("1. Yes") => row.replace("  1.", "❯ 1."),
+            text if text.starts_with("❯ 2.") => row.replace("❯ 2.", "  2."),
+            _ => row.clone(),
+        })
+        .collect();
+    let second = question(&moved, 80);
+    assert_eq!((first.selected, second.selected), (2, 1));
+    assert_eq!(first.id, second.id);
+    let other: Vec<String> = rows.iter().map(|row| row.replace("-50", "-60")).collect();
+    assert_ne!(question(&other, 80).id, first.id);
+}
+
+#[test]
+fn what_is_no_question() {
+    let answer = screen(&rows!("list_in_an_answer"), 80);
+    assert!(answer.ready && answer.question.is_none());
+    for rows in [rows!("select_model"), rows!("boxes")] {
+        assert_eq!(screen(&rows, 80), Screen::default());
+    }
+}
+
+#[test]
+fn words_of_the_conversation_do_not_hide_a_question() {
+    let mut rows = vec!["● The line says: esc to interrupt".to_owned()];
+    rows.extend(rows!("command"));
+    assert_eq!(question(&rows, 80).title, "Bash command");
+}
+
+#[test]
+fn the_question_about_the_model() {
+    let mut rows = rows!("switch");
+    rows.insert(
+        2,
+        "  Switching to Opus 5.5 means the history is read again.".to_owned(),
+    );
+    let found = question(&rows, 80);
+    assert_eq!(found.about, About::Model);
+    assert_eq!(found.text, "Switch to Opus 5.5?");
+}
+
+#[test]
+fn the_list_of_servers() {
+    let menu = page(&rows!("servers"));
+    assert_eq!(menu.root, Some("connectors"));
+    assert_eq!(menu.subtitle, "7 servers");
+    assert_eq!(
+        names(&menu),
+        [
+            "tracker",
+            "mailroom",
+            "warehouse",
+            "claude.ai Notes",
+            "claude.ai Suite",
+            "plugin:some-platform:doc…",
+            "browser"
+        ]
+    );
+    let item = &menu.items[4];
+    assert_eq!(
+        (item.status, item.detail.as_str(), item.group.as_str()),
+        (Some(Mark::Warning), "needs sign-in", "claude.ai")
+    );
+    assert_eq!(
+        menu.items[0].group,
+        "Project MCPs (/Users/me/project/.mcp.json)"
+    );
+    assert_eq!(menu.items[1].status, Some(Mark::Failed));
+    assert_eq!(menu.selected, Some(1));
+    assert!(menu.can_select && menu.fields.is_empty());
+}
+
+#[test]
+fn a_servers_page_with_values_that_wrap() {
+    let menu = page(&rows!("server"));
+    assert_eq!((menu.title.as_str(), menu.root), ("mailroom", None));
+    let values: Vec<_> = menu
+        .fields
+        .iter()
+        .map(|field| (field.label.as_str(), field.value.as_str(), field.status))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("Status", "failed", Some(Mark::Failed)),
+            (
+                "Issue",
+                r#"Error POSTing to endpoint: {"type":"https://developers.example.com/support","title":"Error 1033"}"#,
+                None
+            ),
+            ("Auth", "not authenticated", Some(Mark::Off)),
+            ("URL", "https://mail.example.com/room/mcp", None),
+            ("Config location", "/Users/me/project/.mcp.json", None),
+        ]
+    );
+    assert_eq!(
+        names(&menu),
+        [
+            "Authenticate",
+            "Reconnect",
+            "Disable in this project",
+            "Back"
+        ]
+    );
+    assert_eq!(menu.selected, Some(1));
+}
+
+#[test]
+fn a_long_list_and_one_tool() {
+    let menu = page(&rows!("tools"));
+    assert_eq!(
+        names(&menu),
+        ["Mail.ListThreads", "Mail.ReplyToEmail", "Mail.DeleteLabel"]
+    );
+    assert_eq!(menu.items[2].detail, "destructive");
+    assert_eq!((menu.more_above, menu.more_below), (12, 64));
+
+    let menu = page(&rows!("tool"));
+    assert!(menu.items.is_empty() && !menu.can_select);
+    assert_eq!(menu.fields[2].value, "open-world");
+    assert_eq!(
+        menu.text,
+        [
+            Block::Heading("Description".to_owned()),
+            Block::Paragraph("Add an existing remote server to the current project.".to_owned()),
+            Block::Paragraph(
+                "The server must already be running and accessible at the given URI.".to_owned()
+            ),
+            Block::Heading("Parameters".to_owned()),
+            Block::Bullet(
+                "server_id (required): string · Unique identifier for the server".to_owned()
+            ),
+            Block::Bullet("uri (required): string · The base URL".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn the_rewind_pages() {
+    let rows = rows!("rewind");
+    let Some(Rewind::List { selected, .. }) = rewind(&rows) else {
+        panic!("no list")
+    };
+    assert_eq!(selected, "Answer with just the word five…");
+    assert_eq!(screen(&rows, 46), Screen::default());
+    let rows = rows!("rewind_confirm");
+    assert_eq!(
+        rewind(&rows),
+        Some(Rewind::Confirm {
+            conversation: Some(1),
+            message: "Answer with just the word: two".to_owned()
+        })
+    );
+    assert_eq!(screen(&rows, 60), Screen::default());
+}
+
+#[test]
+fn an_entry_stands_for_its_message() {
+    let long = "Answer with just the word four, and ignore this long tail";
+    assert!(stands_for("Answer with just the word four, and…", long));
+    assert!(stands_for(
+        "Answer with five…",
+        "Answer with five\nand more"
+    ));
+    assert!(stands_for("status?", "status?"));
+    assert!(!stands_for("status?", "status? and more"));
+    assert!(!stands_for("…", "anything"));
+}
+
+#[test]
+fn the_prompt_and_what_stands_in_it() {
+    let text = "\
+✻ Pondering… (1m 12s · ↓ 2.1k tokens)
+
+──────────────────────────────── VARP ─
+❯ half a
+  thought
+─────────────────────────────────────
+  Opus 5.5  High
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+    let rows = rows_of(text);
+    let now = screen(&rows, 60);
+    assert!(now.ready);
+    assert_eq!(now.activity.as_deref(), Some("Pondering… 1m 12s"));
+    assert_eq!(draft(&rows), "half a thought");
+    assert_eq!(draft(&rows!("prompt")), "");
+}

@@ -1,0 +1,25 @@
+ ▝▝   ▝▝   ~/project
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  MCP servers
+  7 servers
+
+    Project MCPs (/Users/me/project/.mcp.json)
+    ✔ tracker                     23 tools
+  ❯ ✘ mailroom
+    ✔ warehouse                   115 tools
+
+    claude.ai
+    ✔ claude.ai Notes             9 tools
+    ⚠ claude.ai Suite             needs sign-in
+
+    Plugin MCPs (/plugin to manage)
+    ✔ plugin:some-platform:doc…   4 tools
+
+    Other MCPs
+    ✔ browser                     1 tool
+
+  Learn more:
+  https://code.claude.com/docs/en/mcp
+
+  ↑/↓ to navigate · enter to view · n to close

@@ -1,0 +1,11 @@
+ scroll wheel is sending arrow keys · pageup/p… ▔
+  Tools for warehouse
+  115 tools
+
+    ↑ 12 more
+    Mail.ListThreads              read-only
+  ❯ Mail.ReplyToEmail             open-world
+    Mail.DeleteLabel              destructive
+    ↓ 64 more
+
+  enter to view · n to go back

@@ -1,0 +1,7 @@
+────────────────────────────────
+ Select model
+ Switch between models.
+ ❯ 1. Default
+   2. Opus
+
+ Enter to confirm · Esc to exit

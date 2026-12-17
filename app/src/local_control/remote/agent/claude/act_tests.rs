@@ -1,0 +1,289 @@
+use std::sync::Mutex;
+
+use super::*;
+
+/// A stand-in for the program: pages, and what a key does on each.
+struct Fake(Mutex<State>);
+
+struct State {
+    page: Page,
+    marker: usize,
+    draft: String,
+    pressed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Page {
+    Prompt,
+    Question,
+    Servers,
+    Server,
+    Rewind,
+    Confirm,
+}
+
+const SENT: [&str; 4] = ["status?", "look at this", "/model opus", "status?"];
+const SERVERS: [&str; 3] = ["tracker", "mailroom", "warehouse"];
+
+impl Fake {
+    fn at(page: Page) -> Self {
+        Self(Mutex::new(State {
+            page,
+            marker: 0,
+            draft: String::new(),
+            pressed: Vec::new(),
+        }))
+    }
+
+    fn page(&self) -> Page {
+        self.0.lock().unwrap().page
+    }
+
+    fn pressed(&self) -> Vec<String> {
+        self.0.lock().unwrap().pressed.clone()
+    }
+
+    async fn question(&self) -> String {
+        screen(self).await.unwrap().question.unwrap().id
+    }
+
+    async fn menu(&self) -> String {
+        screen(self).await.unwrap().menu.unwrap().id
+    }
+}
+
+impl State {
+    fn rows(&self) -> String {
+        let list = |entries: &[&str]| -> String {
+            let line = |(index, entry): (usize, &&str)| {
+                let marker = if index == self.marker { '❯' } else { ' ' };
+                format!("  {marker} {entry}\n")
+            };
+            entries.iter().enumerate().map(line).collect()
+        };
+        match self.page {
+            Page::Prompt => format!(
+                "────────────\n❯ {}\n────────────\n  ⏵⏵ plan mode on (shift+tab to cycle)",
+                self.draft
+            ),
+            Page::Question => "────────────\n Bash command\n  ls\n\n Go on?\n ❯ 1. Yes\n   2. No\n".to_owned(),
+            Page::Servers => {
+                let servers = SERVERS.map(|name| format!("✔ {name}    3 tools"));
+                let servers: Vec<&str> = servers.iter().map(String::as_str).collect();
+                format!("▔▔▔▔\n  MCP servers\n\n{}\n  enter to view · n to close", list(&servers))
+            }
+            Page::Server => format!(
+                "▔▔▔▔\n  mailroom\n\n{}\n  enter to select · n to go back",
+                list(&["Reconnect", "Back"])
+            ),
+            Page::Rewind => {
+                let mut entries = SENT.to_vec();
+                entries.push(CURRENT);
+                format!("▔▔▔▔\n  Rewind\n\n{}\n  enter to continue · n to cancel", list(&entries))
+            }
+            Page::Confirm => "▔▔▔▔\n  Rewind\n\n  ❯ 1. Restore conversation\n    2. Never mind\n\n  enter to confirm · esc to go back".to_owned(),
+        }
+    }
+
+    fn key(&mut self, key: &str) {
+        let last = match self.page {
+            Page::Servers => SERVERS.len() - 1,
+            Page::Rewind => SENT.len(),
+            _ => 1,
+        };
+        match (self.page, key) {
+            (Page::Prompt, "\r") => match std::mem::take(&mut self.draft).as_str() {
+                "/mcp" => (self.page, self.marker) = (Page::Servers, 0),
+                "/rewind" => (self.page, self.marker) = (Page::Rewind, SENT.len()),
+                _ => {}
+            },
+            (Page::Prompt, "\x1b") => self.draft.clear(),
+            (Page::Prompt, text) => self.draft.push_str(text),
+            (Page::Question, "1" | "2") => self.page = Page::Prompt,
+            (Page::Servers, "\r") => (self.page, self.marker) = (Page::Server, 0),
+            (Page::Server, "\x1b") => self.page = Page::Servers,
+            (Page::Rewind, "\r") => self.page = Page::Confirm,
+            (Page::Confirm, "1") => {
+                self.page = Page::Prompt;
+                self.draft = SENT[self.marker].to_owned();
+            }
+            (Page::Servers | Page::Rewind | Page::Confirm, "\x1b") => self.page = Page::Prompt,
+            (_, "\x1b[A") => self.marker = self.marker.saturating_sub(1),
+            (_, "\x1b[B") => self.marker = (self.marker + 1).min(last),
+            _ => {}
+        }
+    }
+}
+
+impl Pane for Fake {
+    async fn look(&self) -> Result<(Vec<String>, usize), OpError> {
+        let rows = self.0.lock().unwrap().rows();
+        Ok((rows.lines().map(str::to_owned).collect(), 80))
+    }
+
+    async fn press(&self, keys: &[u8]) -> Result<(), OpError> {
+        let text = std::str::from_utf8(keys).unwrap();
+        let mut state = self.0.lock().unwrap();
+        state.pressed.push(text.to_owned());
+        if text.starts_with("\x1b[") {
+            for key in text.split_inclusive(['A', 'B']) {
+                state.key(key);
+            }
+        } else {
+            state.key(text);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_answer_is_given_to_the_question_that_was_seen() {
+    let pane = Fake::at(Page::Question);
+    let question = pane.question().await;
+    let answer = |question: &str, choice| Task::Answer {
+        question: question.to_owned(),
+        choice,
+    };
+    assert_eq!(
+        run(&pane, answer("another", 1)).await.unwrap_err().code,
+        "stale"
+    );
+    assert_eq!(
+        run(&pane, answer(&question, 3)).await.unwrap_err().code,
+        "bad_request"
+    );
+    assert!(pane.pressed().is_empty());
+    run(&pane, answer(&question, 2)).await.unwrap();
+    assert_eq!(pane.pressed(), ["2"]);
+    // Answered twice: at the prompt a 2 would be text.
+    assert_eq!(
+        run(&pane, answer(&question, 2)).await.unwrap_err().code,
+        "stale"
+    );
+}
+
+#[tokio::test]
+async fn through_the_connectors_and_out_again() {
+    let pane = Fake::at(Page::Prompt);
+    run(&pane, Task::Connectors).await.unwrap();
+    let menu = pane.menu().await;
+    run(&pane, Task::MenuPick { menu, item: 1 }).await.unwrap();
+    assert_eq!(pane.page(), Page::Server);
+    let menu = pane.menu().await;
+    run(&pane, Task::MenuBack { menu: menu.clone() })
+        .await
+        .unwrap();
+    assert_eq!(pane.page(), Page::Servers);
+    assert_eq!(
+        run(&pane, Task::MenuBack { menu }).await.unwrap_err().code,
+        "stale"
+    );
+    run(&pane, Task::MenuLeave).await.unwrap();
+    assert_eq!(pane.page(), Page::Prompt);
+}
+
+#[tokio::test]
+async fn back_to_the_right_one_of_equal_messages() {
+    let pane = Fake::at(Page::Prompt);
+    let sent = |messages: &[&str]| Task::Rewind {
+        messages: messages.iter().map(|m| (*m).to_owned()).collect(),
+    };
+    run(
+        &pane,
+        sent(&["status?", "/model opus", "look at this", "status?"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pane.page(), Page::Prompt);
+    assert_eq!(pane.0.lock().unwrap().marker, 0);
+    // What the program put into its box is gone.
+    assert!(pane.0.lock().unwrap().draft.is_empty());
+
+    let gone = run(&pane, sent(&["status?", "never sent"])).await;
+    assert_eq!(gone.unwrap_err().code, "not_found");
+    assert_eq!(pane.page(), Page::Prompt);
+}
+
+#[tokio::test]
+async fn only_one_word_becomes_a_command() {
+    let pane = Fake::at(Page::Prompt);
+    for bad in ["opus\r/exit", "opus; ls", "a b"] {
+        let refused = run(&pane, Task::Model(bad.to_owned())).await;
+        assert_eq!(refused.unwrap_err().code, "bad_request");
+    }
+    assert!(pane.pressed().is_empty());
+    run(&pane, Task::Effort("xhigh".to_owned())).await.unwrap();
+    assert_eq!(pane.pressed(), ["/effort xhigh", "\r"]);
+    assert_eq!(
+        run(&Fake::at(Page::Question), Task::Model("opus".to_owned()))
+            .await
+            .unwrap_err()
+            .code,
+        "busy"
+    );
+}
+
+/// A pane of a tmux server of its own, for the tests by hand.
+struct Tmux(String);
+
+impl Tmux {
+    fn run(&self, args: &[&str]) -> String {
+        let out = std::process::Command::new("/opt/homebrew/bin/tmux")
+            .env_remove("TMUX")
+            .args(["-L", &self.0])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+impl Pane for Tmux {
+    async fn look(&self) -> Result<(Vec<String>, usize), OpError> {
+        let rows = self.run(&["capture-pane", "-p"]);
+        let cols = self.run(&["display-message", "-p", "#{pane_width}"]);
+        let rows = rows.lines().map(str::to_owned).collect();
+        Ok((rows, cols.trim().parse().unwrap()))
+    }
+
+    async fn press(&self, keys: &[u8]) -> Result<(), OpError> {
+        let keys: Vec<String> = keys.iter().map(|key| format!("{key:02x}")).collect();
+        let mut args = vec!["send-keys", "-H"];
+        args.extend(keys.iter().map(String::as_str));
+        self.run(&args);
+        Ok(())
+    }
+}
+
+/// By hand, against a real session in a tmux server of its own:
+/// `AGENT_TMUX=<socket name> AGENT_DO='{"do": "connectors"}' cargo test -p warp --lib -- --ignored
+/// --nocapture a_real_session`. Without `AGENT_DO` it only says what is on screen.
+#[tokio::test]
+#[ignore = "needs a session in a tmux server of its own"]
+async fn a_real_session() {
+    let pane = Tmux(std::env::var("AGENT_TMUX").unwrap());
+    if let Ok(task) = std::env::var("AGENT_DO") {
+        let mut task: serde_json::Value = serde_json::from_str(&task).unwrap();
+        // The id of what is on screen now.
+        let now = screen(&pane).await.unwrap();
+        if let Some(menu) = now.menu {
+            task["menu"] = menu.id.into();
+        }
+        if let Some(question) = now.question {
+            task["question"] = question.id.into();
+        }
+        let started = Instant::now();
+        let done = run(&pane, Task::from_args(&task).unwrap()).await;
+        println!("{done:?} after {:?}", started.elapsed());
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    let now = screen(&pane).await.unwrap();
+    println!("{}", serde_json::to_string_pretty(&now).unwrap());
+    let (rows, _) = pane.look().await.unwrap();
+    println!(
+        "rewind {:?}\ndraft {:?}",
+        read::rewind(&rows),
+        read::draft(&rows)
+    );
+}
