@@ -37,6 +37,9 @@ pub(in super::super) async fn run(pane: &impl Pane, task: Task) -> Result<(), Op
             }
             pane.press(ESCAPE).await
         }
+        Task::Say(_) => Err(OpError::bad_request(
+            "Claude Code takes messages at its prompt: type them",
+        )),
         Task::Model(id) => command(pane, "model", &id).await,
         Task::Effort(id) => command(pane, "effort", &id).await,
         Task::Connectors => {
