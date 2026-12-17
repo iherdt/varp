@@ -120,7 +120,7 @@ pub(super) async fn pass_on(answer: Value, args: &Value, spawner: &BridgeSpawner
             sessions::resolve(
                 Some(shell),
                 &rows,
-                &sessions::records(&home),
+                &sessions::records(&home, &processes),
                 &processes,
                 sessions::tmux_location,
             )
