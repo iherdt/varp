@@ -16,6 +16,10 @@ const LOOK_EVERY = 250
 const LOOK_ANYWAY = 2000
 const TAKEN_WITHIN = 5000
 const MOST_MODELS = 40
+// The terminal holds only the end of a long conversation; the plugin asks for
+// the part before it, up to this many messages.
+const PAGE = 100
+const MOST_MESSAGES = 2000
 const MOST_DETAILS = 300
 
 const list = (value) => (Array.isArray(value) ? value : [])
@@ -46,7 +50,8 @@ function toolLabel(value) {
   for (const key of ["description", "command", "path", "filePath", "pattern", "url", "query", "name"]) {
     if (string(input[key])) return input[key]
   }
-  return Object.values(input).find((field) => string(field)) ?? ""
+  const asked = string(record(list(input.questions)[0]).question)
+  return asked || (Object.values(input).find((field) => string(field)) ?? "")
 }
 
 /** The items of a message, as far as they are finished, and whether all are. */
@@ -348,11 +353,19 @@ export class Reporter {
       const old = this.conversation?.file
       this.conversation = new Conversation(path.join(this.folder, `${this.name}-${++this.conversations}.jsonl`))
       this.shown = sessionID
+      this.older = undefined
       if (old) fs.rmSync(old, { force: true })
+      if (sessionID) this.fetch(sessionID, this.conversation)
     }
     const session = sessionID && data.session.get(sessionID)
-    if (sessionID) {
-      const messages = data.session.message.list(sessionID) ?? []
+    // Written once the part before is known: a file only grows at its end.
+    if (sessionID && this.older) {
+      let messages = list(data.session.message.list(sessionID))
+      if (this.conversation.written.length === 0 && messages.length) {
+        const first = this.older.findIndex((message) => message.id === messages[0].id)
+        messages = [...this.older.slice(0, Math.max(first, 0)), ...messages]
+        this.older = []
+      }
       this.conversation.update(messages, session?.revert?.messageID, data.session.status(sessionID) === "running")
     }
     const text = JSON.stringify(this.said(sessionID, session))
@@ -361,6 +374,27 @@ export class Reporter {
     fs.writeFileSync(half, text, { mode: 0o600 })
     fs.renameSync(half, this.file)
     this.before = text
+  }
+
+  /** The conversation from the server, which has all of it. */
+  async fetch(sessionID, conversation) {
+    const found = []
+    try {
+      let cursor
+      while (found.length < MOST_MESSAGES) {
+        const from = cursor ? { cursor } : { order: "desc" }
+        const page = await this.context.client.message.list({ sessionID, limit: PAGE, ...from })
+        found.push(...list(page.data))
+        cursor = page.cursor?.next
+        if (!cursor || list(page.data).length < PAGE) break
+      }
+    } catch {
+      // Then it begins where the terminal's own part does.
+    }
+    if (this.conversation !== conversation) return
+    this.older = found.reverse()
+    this.changed = true
+    this.look()
   }
 
   said(sessionID, session) {
