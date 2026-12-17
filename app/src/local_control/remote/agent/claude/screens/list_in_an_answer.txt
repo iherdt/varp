@@ -1,0 +1,9 @@
+● Two ways to do it:
+  1. Rebuild the cache
+  2. Skip the step
+
+────────────────────────────────
+❯ 
+────────────────────────────────
+  [TEST] Opus 5.5  High
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

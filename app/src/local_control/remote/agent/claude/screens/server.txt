@@ -1,0 +1,20 @@
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  mailroom
+  MCP server
+
+  Status:           ✘ failed
+  Issue:            Error POSTing to endpoint:
+                    {"type":"https://developers
+                    .example.com/support","titl
+                    e":"Error 1033"}
+  Auth:             ◯ not authenticated
+  URL:              https://mail.example.com/ro
+                    om/mcp
+  Config location:  /Users/me/project/.mcp.json
+
+    Authenticate
+  ❯ Reconnect
+    Disable in this project
+    Back
+
+  enter to select · n to go back
