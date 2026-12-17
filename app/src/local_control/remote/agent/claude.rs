@@ -20,12 +20,15 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::DateTime;
 use serde_json::Value;
 
+pub(super) mod act;
+mod read;
+
 use super::super::far::{self, Route};
 use super::super::sessions::{self, Record};
 use super::super::transcript;
 use super::{
     Choice, Choices, Doing, FORMAT_VERSION, Kind, Meter, Model, Session, Snapshot, Source, State,
-    addon, millis, now,
+    addon, millis, now, screen::Screen,
 };
 
 /// How long the numbers of the account stand before they are read again.
@@ -142,6 +145,18 @@ impl Report {
         }
         Some(report)
     }
+}
+
+/// What the agent shows. The question the program asks is also its state.
+pub(super) fn seen(snapshot: &mut Snapshot, rows: &[String], cols: usize) {
+    let screen: Screen = read::screen(rows, cols);
+    if screen.question.is_some() {
+        snapshot.state = Some(State {
+            is: Doing::Asking,
+            since: snapshot.state.as_ref().and_then(|state| state.since),
+        });
+    }
+    snapshot.screen = Some(screen);
 }
 
 /// The session in a pane, here or on the machine the pane is connected to.
@@ -497,7 +512,14 @@ fn snapshot(
         "waiting" => Some(Doing::Asking),
         _ => None,
     };
-    let mut can = vec!["message", "interrupt", "commands", "rewind", "effort"];
+    let mut can = vec![
+        "message",
+        "interrupt",
+        "commands",
+        "connectors",
+        "rewind",
+        "effort",
+    ];
     if anthropic {
         can.push("model");
     }
@@ -525,6 +547,7 @@ fn snapshot(
             .or_else(|| own.and_then(|own| own["context_window"]["total_input_tokens"].as_u64())),
         meters,
         can,
+        screen: None,
         choices: Choices {
             models: if anthropic {
                 MODELS.to_vec()

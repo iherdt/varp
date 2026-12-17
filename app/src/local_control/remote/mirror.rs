@@ -10,12 +10,14 @@
 //! no byte is lost or sent twice at the seam.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use warp_terminal::model::TermMode;
+use warp_terminal::model::grid::grid_handler::GridHandler;
 use warp_terminal::model::grid::{Dimensions as _, RespectDisplayedOutput};
 use warp_terminal::model::index::Point;
 use warp_terminal::model::secrets::RespectObfuscatedSecrets;
@@ -166,26 +168,48 @@ pub(super) fn screen_rows(model: &TerminalModel) -> Vec<String> {
         return Vec::new();
     }
     let grid = model.alt_screen().grid_handler();
+    let first = grid.history_size();
+    rows_of(grid, first..first + grid.visible_rows())
+}
+
+/// The rows a program shows, full-screen or not, and how wide they are. For
+/// one that draws into its block these are the last rows of the block, as
+/// many as the pane has. Empty when nothing runs.
+pub(super) fn program_rows(model: &TerminalModel) -> (Vec<String>, usize) {
+    let size = model.block_list().size();
+    let rows = if model.is_alt_screen_active() {
+        screen_rows(model)
+    } else {
+        let block = model.block_list().active_block();
+        if block.is_active_and_long_running() {
+            let output = block.output_grid();
+            let end = output.len();
+            rows_of(output.grid_handler(), end.saturating_sub(size.rows())..end)
+        } else {
+            Vec::new()
+        }
+    };
+    (rows, size.columns())
+}
+
+fn rows_of(grid: &GridHandler, rows: Range<usize>) -> Vec<String> {
     let columns = grid.columns();
     if columns == 0 {
         return Vec::new();
     }
-    let first_row = grid.history_size();
-    (0..grid.visible_rows())
-        .map(|screen_row| {
-            let row = first_row + screen_row;
-            grid.bounds_to_string(
-                Point::new(row, 0),
-                Point::new(row, columns - 1),
-                false, /* include_esc_sequences */
-                RespectObfuscatedSecrets::No,
-                false,
-                RespectDisplayedOutput::No,
-            )
-            .trim_end_matches(['\r', '\n'])
-            .to_owned()
-        })
-        .collect()
+    rows.map(|row| {
+        grid.bounds_to_string(
+            Point::new(row, 0),
+            Point::new(row, columns - 1),
+            false, /* include_esc_sequences */
+            RespectObfuscatedSecrets::No,
+            false,
+            RespectDisplayedOutput::No,
+        )
+        .trim_end_matches(['\r', '\n'])
+        .to_owned()
+    })
+    .collect()
 }
 
 /// A full-screen program (tmux, vim, mosh): every visible row, placed by

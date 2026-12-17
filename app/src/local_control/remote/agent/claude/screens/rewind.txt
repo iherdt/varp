@@ -1,0 +1,25 @@
+⏺ two
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to
+  the point before…
+
+    Answer with just the word: one
+    No code changes
+
+    Answer with just the word four, and…
+    No code changes
+
+  ❯ Answer with just the word five…
+    No code changes
+
+    Answer with just the word: two
+    No code changes
+
+    (current)
+
+
+
+  enter to continue · n to cancel

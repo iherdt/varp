@@ -20,29 +20,37 @@
 //! there is none) and sends it again, whole, as an `agent` event whenever it
 //! changes, until `agent.close` or the end of the connection. `agent.addon`
 //! is about the optional helper that lets an agent report more; see `addon`.
+//! `agent.do` asks the agent for something; see `screen`.
 
 pub(super) mod addon;
 mod claude;
+mod screen;
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::ops::PaneRef;
-use super::{BridgeSpawner, OpError, OpResult, chat};
+use self::screen::Pane;
+use super::ops::{self, PaneRef};
+use super::{BridgeSpawner, OpError, OpResult, chat, mirror};
 
 /// Version of [`Snapshot`]. New fields may come without a new version;
 /// a client leaves out what it does not know.
 const FORMAT_VERSION: u32 = 1;
 
-/// How often a followed agent is looked at.
-const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the screen of a followed agent is looked at.
+const LOOK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Every how many looks its files are read too.
+const READ_EVERY: u32 = 4;
 
 /// Every how many looks the pane is searched again for the session in it: it
 /// may have ended, or another one may have been started.
-const FIND_EVERY: u32 = 4;
+const FIND_EVERY: u32 = 16;
 
 /// An agent as a client sees it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -63,6 +71,9 @@ pub(super) struct Snapshot {
     pub tokens: Option<u64>,
     /// The levels worth a ring, the most important first.
     pub meters: Vec<Meter>,
+    /// What it shows right now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<screen::Screen>,
     /// What a client can do with this agent.
     pub can: Vec<&'static str>,
     pub choices: Choices,
@@ -175,7 +186,11 @@ pub(super) async fn open(
     spawner: BridgeSpawner,
     out_tx: mpsc::Sender<String>,
 ) -> Result<(Value, tokio::task::JoinHandle<()>), OpError> {
-    let (found, snapshot) = look(find(&pane, &spawner).await?).await;
+    let (found, mut snapshot) = look(find(&pane, &spawner).await?).await;
+    let (rows, cols) = InPane::new(&pane, &spawner).look().await?;
+    if let Some(snapshot) = &mut snapshot {
+        claude::seen(snapshot, &rows, cols);
+    }
     let answer = json!({ "sub": key, "agent": snapshot });
     let task = tokio::spawn(follow(pane, key, found, snapshot, spawner, out_tx));
     Ok((answer, task))
@@ -216,7 +231,11 @@ async fn follow(
     spawner: BridgeSpawner,
     out_tx: mpsc::Sender<String>,
 ) {
+    let here = InPane::new(&pane, &spawner);
     let mut looks = 0;
+    // What the files said last, and the rows that went with it.
+    let mut said = sent.clone();
+    let mut shown = Vec::new();
     loop {
         tokio::time::sleep(LOOK_INTERVAL).await;
         looks += 1;
@@ -227,8 +246,21 @@ async fn follow(
             };
             found = claude::carried_on(found, now);
         }
-        let (kept, snapshot) = look(found).await;
-        found = kept;
+        let read = looks % READ_EVERY == 0;
+        if read {
+            (found, said) = look(found).await;
+        }
+        let Ok((rows, cols)) = here.look().await else {
+            return;
+        };
+        if !read && rows == shown {
+            continue;
+        }
+        let mut snapshot = said.clone();
+        if let Some(snapshot) = &mut snapshot {
+            claude::seen(snapshot, &rows, cols);
+        }
+        shown = rows;
         if snapshot == sent {
             continue;
         }
@@ -238,6 +270,77 @@ async fn follow(
             return;
         }
     }
+}
+
+/// A pane of this app.
+struct InPane {
+    pane: PaneRef,
+    spawner: BridgeSpawner,
+}
+
+impl InPane {
+    fn new(pane: &PaneRef, spawner: &BridgeSpawner) -> Self {
+        Self {
+            pane: pane.clone(),
+            spawner: spawner.clone(),
+        }
+    }
+}
+
+impl Pane for InPane {
+    async fn look(&self) -> Result<(Vec<String>, usize), OpError> {
+        let pane = self.pane.clone();
+        self.spawner
+            .spawn(move |_, ctx| {
+                let terminal_view = pane.terminal_view(ctx)?;
+                let model = terminal_view.read(ctx, |terminal_view, _| terminal_view.model.clone());
+                let model = model.lock();
+                Ok::<_, OpError>(mirror::program_rows(&model))
+            })
+            .await
+            .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
+    }
+
+    async fn press(&self, keys: &[u8]) -> Result<(), OpError> {
+        let (pane, keys) = (self.pane.clone(), keys.to_vec());
+        self.spawner
+            .spawn(move |_, ctx| ops::write(&pane, keys, ctx))
+            .await
+            .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
+    }
+}
+
+/// The panes in which something is being done for a client: one thing at a
+/// time, whichever client asks.
+static AT_WORK: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+struct AtWork(String);
+
+impl AtWork {
+    fn begin(key: String) -> Option<Self> {
+        let mut all = AT_WORK.lock().unwrap_or_else(PoisonError::into_inner);
+        all.insert(key.clone()).then_some(Self(key))
+    }
+}
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        AT_WORK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// `agent.do`: asks the agent in a pane for something, with its own keys. The
+/// answer comes when it is done.
+pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
+    let (pane, key) = key(args)?;
+    let task = screen::Task::from_args(args)?;
+    let _at_work = AtWork::begin(key)
+        .ok_or_else(|| OpError::new("busy", "something is still being done in this pane"))?;
+    claude::act::run(&InPane::new(&pane, &spawner), task).await?;
+    Ok(json!({}))
 }
 
 /// `agent.addon {"do": "status" | "install" | "remove"}`: the helper for
