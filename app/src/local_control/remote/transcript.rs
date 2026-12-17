@@ -34,6 +34,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::sessions;
+
 /// How far back from the end of the file the history is read.
 const HISTORY_BYTES: u64 = 6_000_000;
 
@@ -200,8 +202,10 @@ pub(super) fn session_file(home: &Path, id: &str) -> Option<PathBuf> {
             newest = Some((modified, path));
         }
     };
-    let projects = std::fs::read_dir(home.join(".claude").join("projects")).ok()?;
-    for dir in projects
+    for dir in sessions::folders(home)
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder.join("projects")).ok())
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
@@ -478,6 +482,22 @@ pub(super) fn history(path: &Path, places: Places) -> std::io::Result<History> {
         reader,
         rest,
         earlier,
+    })
+}
+
+/// How much of the end of a session file is searched for its last answer.
+const LAST_ANSWER_BYTES: u64 = 2_000_000;
+
+/// Model, effort and tokens of the last answer in a session file (a `meta`
+/// item).
+pub(super) fn last_answer(path: &Path) -> Option<Value> {
+    let size = std::fs::metadata(path).ok()?.len();
+    let (_, lines) = lines_between(path, size.saturating_sub(LAST_ANSWER_BYTES), size).ok()?;
+    lines.iter().rev().find_map(|(_, line)| {
+        Reader::default()
+            .items(line)
+            .into_iter()
+            .find(|item| item["t"] == "meta")
     })
 }
 

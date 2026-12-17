@@ -1,0 +1,725 @@
+//! Claude Code, as a [`Snapshot`].
+//!
+//! Where its parts come from:
+//!
+//! - who and where, and whether it works: Claude Code's record of the running
+//!   session (`sessions`);
+//! - model, effort and tokens of the last answer: the session's file
+//!   (`transcript`);
+//! - how full the context is: only the report of the add-on (`addon`), in
+//!   which Claude Code says it itself;
+//! - the account's limits: that report, and the numbers Claude Code keeps in
+//!   its own `.claude.json` (`cachedUsageUtilization`, not documented, so
+//!   anything in it may be missing). Only they have a model's own share.
+//!
+//! A session on another machine is asked for there; see `far`.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::DateTime;
+use serde_json::Value;
+
+use super::super::far::{self, Route};
+use super::super::sessions::{self, Record};
+use super::super::transcript;
+use super::{
+    Choice, Choices, Doing, FORMAT_VERSION, Kind, Meter, Model, Session, Snapshot, Source, State,
+    addon, millis, now,
+};
+
+/// How long the numbers of the account stand before they are read again.
+const USAGE_FRESH: Duration = Duration::from_secs(5);
+
+/// How long the answer of another machine stands.
+const FAR_FRESH: Duration = Duration::from_secs(15);
+
+/// Two ends of a limit's window this close are the same window.
+const SAME_WINDOW: u64 = 10 * 60 * 1000;
+
+const MODELS: [Choice; 4] = [
+    Choice {
+        id: "fable",
+        name: "Fable",
+    },
+    Choice {
+        id: "opus",
+        name: "Opus",
+    },
+    Choice {
+        id: "sonnet",
+        name: "Sonnet",
+    },
+    Choice {
+        id: "haiku",
+        name: "Haiku",
+    },
+];
+
+const EFFORTS: [Choice; 5] = [
+    Choice {
+        id: "low",
+        name: "Low",
+    },
+    Choice {
+        id: "medium",
+        name: "Medium",
+    },
+    Choice {
+        id: "high",
+        name: "High",
+    },
+    Choice {
+        id: "xhigh",
+        name: "Extra high",
+    },
+    Choice {
+        id: "max",
+        name: "Max",
+    },
+];
+
+/// A running session and what was read of it last.
+pub(super) struct Found {
+    record: Record,
+    place: Place,
+    /// The last answer in the session's file.
+    last: Option<Value>,
+    numbers: Numbers,
+    read_at: Option<Instant>,
+}
+
+enum Place {
+    Here {
+        home: PathBuf,
+        file: Option<PathBuf>,
+        /// The file's length and time when `last` was read.
+        seen: Option<(u64, SystemTime)>,
+    },
+    Far {
+        route: Route,
+        /// Looked at before: the first look does not wait for the machine.
+        known: bool,
+    },
+}
+
+/// What the add-on and Claude Code's own file say.
+#[derive(Debug, Default)]
+struct Numbers {
+    /// The report of this session.
+    own: Option<Report>,
+    /// Those of the others: the limits are the account's.
+    others: Vec<Report>,
+    usage: Option<Value>,
+}
+
+/// One report of the add-on.
+#[derive(Debug, Clone)]
+struct Report {
+    at: u64,
+    status: Value,
+}
+
+impl Report {
+    fn parse(text: &str) -> Option<Self> {
+        let value = serde_json::from_str::<Value>(text).ok()?;
+        Some(Self {
+            at: value["at"].as_u64()? * 1000,
+            status: value.get("status")?.clone(),
+        })
+    }
+
+    /// From a file. The status line is drawn again on a timer too, with what
+    /// the session knew at its last answer: the numbers are from then.
+    fn read(path: &Path) -> Option<Self> {
+        let mut report = Self::parse(&std::fs::read_to_string(path).ok()?)?;
+        let answered = report.status["transcript_path"]
+            .as_str()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| meta.modified().ok());
+        if let Some(answered) = answered {
+            report.at = report.at.min(millis(answered));
+        }
+        Some(report)
+    }
+}
+
+/// The session in a pane, here or on the machine the pane is connected to.
+pub(super) fn find(shell: Option<u32>, rows: &[String]) -> Option<Found> {
+    let home = dirs::home_dir()?;
+    let processes = sessions::processes();
+    let records = sessions::records(&home, &processes);
+    let here = sessions::resolve_record(shell, rows, &records, &processes, sessions::tmux_location);
+    let (record, place) = match here {
+        Some(record) => {
+            let file = transcript::session_file(&home, &record.session);
+            let seen = None;
+            (record, Place::Here { home, file, seen })
+        }
+        None => {
+            let name = sessions::name_on_screen(rows)?;
+            let route = far::route(shell?, &processes, far::args_of)?;
+            let records = far::sessions(&route)?;
+            let mut named = records.into_iter().filter(|record| record.name == name);
+            let record = match (named.next(), named.next()) {
+                (Some(record), None) => record,
+                _ => return None,
+            };
+            let known = false;
+            (record, Place::Far { route, known })
+        }
+    };
+    Some(Found {
+        record,
+        place,
+        last: None,
+        numbers: Numbers::default(),
+        read_at: None,
+    })
+}
+
+/// What was found before, brought up to date with a new look at the pane:
+/// the same session keeps what was read of it.
+pub(super) fn carried_on(before: Option<Found>, now: Option<Found>) -> Option<Found> {
+    match (before, now) {
+        (Some(before), Some(now))
+            if before.record.session == now.record.session && before.is_far() == now.is_far() =>
+        {
+            Some(Found {
+                record: now.record,
+                ..before
+            })
+        }
+        (_, now) => now,
+    }
+}
+
+impl Found {
+    pub(super) fn is_far(&self) -> bool {
+        matches!(self.place, Place::Far { .. })
+    }
+
+    /// Reads what has changed and puts the snapshot together.
+    pub(super) fn snapshot(&mut self) -> Option<Snapshot> {
+        let id = self.record.session.clone();
+        let stale = |at: Option<Instant>, fresh| at.is_none_or(|at| at.elapsed() >= fresh);
+        match &mut self.place {
+            Place::Here { home, file, seen } => {
+                if file.is_none() {
+                    // A session has no file before its first message.
+                    *file = transcript::session_file(home, &id);
+                }
+                let size = file
+                    .as_deref()
+                    .and_then(|file| std::fs::metadata(file).ok())
+                    .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+                if size.is_some() && size != *seen {
+                    if let Some(last) = file.as_deref().and_then(transcript::last_answer) {
+                        self.last = Some(last);
+                    }
+                    *seen = size;
+                }
+                let reports = addon::reports(home);
+                self.numbers.own = Report::read(&reports.join(format!("{id}.json")));
+                if stale(self.read_at, USAGE_FRESH) {
+                    self.numbers.others = others(&reports, &id);
+                    self.numbers.usage = usage(&self.record.config_file(home));
+                    self.read_at = Some(Instant::now());
+                }
+            }
+            Place::Far { route, known } => {
+                if *known && stale(self.read_at, FAR_FRESH) {
+                    if let Some((report, usage)) = far::numbers(route, &id) {
+                        self.numbers.own = report.as_deref().and_then(Report::parse);
+                        self.numbers.usage = usage.as_ref().and_then(account_usage);
+                    }
+                    self.read_at = Some(Instant::now());
+                }
+                *known = true;
+            }
+        }
+        Some(snapshot(
+            &self.record,
+            self.is_far(),
+            self.last.as_ref(),
+            &self.numbers,
+            now(),
+        ))
+    }
+}
+
+fn others(reports: &Path, own: &str) -> Vec<Report> {
+    std::fs::read_dir(reports)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "json")
+                && path.file_stem().is_some_and(|stem| stem != own)
+        })
+        .filter_map(|path| Report::read(&path))
+        .collect()
+}
+
+fn usage(file: &Path) -> Option<Value> {
+    account_usage(&serde_json::from_slice(&std::fs::read(file).ok()?).ok()?)
+}
+
+/// The saved numbers, unless they are another account's.
+fn account_usage(config: &Value) -> Option<Value> {
+    let usage = config.get("cachedUsageUtilization")?;
+    let now = config["oauthAccount"]["accountUuid"].as_str();
+    let then = usage["accountUuid"].as_str();
+    (now.is_none() || then.is_none() || now == then).then(|| usage.clone())
+}
+
+/// One reading of one limit.
+#[derive(Debug, Clone)]
+struct Reading {
+    id: String,
+    label: String,
+    percent: f64,
+    resets_at: u64,
+    at: u64,
+    source: Source,
+}
+
+const FIVE_HOURS: (&str, &str) = ("five_hour", "5 hours");
+const WEEK: (&str, &str) = ("week", "7 days");
+
+fn reading((id, label): (&str, &str), percent: &Value, resets_at: Option<u64>) -> Option<Reading> {
+    Some(Reading {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        percent: percent.as_f64()?,
+        resets_at: resets_at?,
+        at: 0,
+        source: Source::Saved,
+    })
+}
+
+/// A percentage as it is, where Claude Code also keeps it rounded up.
+fn precise<'a>(limit: &'a Value, key: &str) -> &'a Value {
+    limit
+        .get(format!("{key}_precise"))
+        .filter(|precise| precise.is_number())
+        .unwrap_or(&limit[key])
+}
+
+fn saved_readings(usage: &Value) -> Vec<Reading> {
+    let time = |value: &Value| {
+        let time = DateTime::parse_from_rfc3339(value.as_str()?).ok()?;
+        u64::try_from(time.timestamp_millis()).ok()
+    };
+    let at = usage["fetchedAtMs"].as_u64().unwrap_or_default();
+    let all = &usage["utilization"];
+    let mut found: Vec<Reading> = [(FIVE_HOURS, "five_hour"), (WEEK, "seven_day")]
+        .into_iter()
+        .filter_map(|(what, key)| {
+            let limit = &all[key];
+            let percent = precise(limit, "utilization");
+            reading(what, percent, time(&limit["resets_at"]))
+        })
+        .collect();
+    for limit in all["limits"].as_array().into_iter().flatten() {
+        let Some(name) = limit["scope"]["model"]["display_name"].as_str() else {
+            continue;
+        };
+        if limit["kind"] == "weekly_scoped" {
+            let id = format!("{}:{}", WEEK.0, name.to_lowercase());
+            found.extend(reading(
+                (&id, name),
+                precise(limit, "percent"),
+                time(&limit["resets_at"]),
+            ));
+        }
+    }
+    for reading in &mut found {
+        reading.at = at;
+    }
+    found
+}
+
+fn reported_readings(report: &Report) -> Vec<Reading> {
+    let limits = &report.status["rate_limits"];
+    [(FIVE_HOURS, "five_hour"), (WEEK, "seven_day")]
+        .into_iter()
+        .filter_map(|(what, key)| {
+            let limit = &limits[key];
+            let resets_at = limit["resets_at"].as_u64().map(|at| at * 1000);
+            let reading = reading(what, &limit["used_percentage"], resets_at)?;
+            Some(Reading {
+                at: report.at,
+                source: Source::Reported,
+                ..reading
+            })
+        })
+        .collect()
+}
+
+/// The account's limits. A session only knows them as of its own last answer,
+/// so the sessions and the saved numbers differ: within one window a level
+/// only rises, the highest is the latest. Which window counts is said by the
+/// saved numbers (they are this account's), else by this session, else by the
+/// latest report. A window that is over says nothing any more.
+fn limits(numbers: &Numbers, now: u64) -> Vec<Meter> {
+    let saved = numbers
+        .usage
+        .as_ref()
+        .map(saved_readings)
+        .unwrap_or_default();
+    let own = numbers
+        .own
+        .as_ref()
+        .map(reported_readings)
+        .unwrap_or_default();
+    let mut others: Vec<&Report> = numbers.others.iter().collect();
+    others.sort_by_key(|report| std::cmp::Reverse(report.at));
+    let others = others.into_iter().flat_map(reported_readings);
+    let all: Vec<Reading> = saved
+        .into_iter()
+        .chain(own)
+        .chain(others)
+        .filter(|reading| reading.resets_at > now)
+        .collect();
+
+    let mut ids: Vec<&str> = vec![FIVE_HOURS.0, WEEK.0];
+    for reading in &all {
+        if !ids.contains(&reading.id.as_str()) {
+            ids.push(&reading.id);
+        }
+    }
+    ids.into_iter()
+        .filter_map(|id| {
+            let of_it: Vec<&Reading> = all.iter().filter(|reading| reading.id == id).collect();
+            let window = of_it.first()?.resets_at;
+            let same: Vec<&&Reading> = of_it
+                .iter()
+                .filter(|reading| reading.resets_at.abs_diff(window) < SAME_WINDOW)
+                .collect();
+            let latest = same.iter().max_by_key(|reading| reading.at)?;
+            let percent = same
+                .iter()
+                .map(|reading| reading.percent)
+                .fold(0.0, f64::max);
+            Some(Meter {
+                id: id.to_owned(),
+                label: latest.label.clone(),
+                percent: whole(percent),
+                used: None,
+                size: None,
+                resets_at: Some(window),
+                source: latest.source,
+                at: latest.at,
+            })
+        })
+        .collect()
+}
+
+fn whole(percent: f64) -> u8 {
+    percent.round().clamp(0.0, 100.0) as u8
+}
+
+fn context(report: &Report) -> Option<Meter> {
+    let window = &report.status["context_window"];
+    Some(Meter {
+        id: "context".to_owned(),
+        label: "Context".to_owned(),
+        percent: whole(window["used_percentage"].as_f64()?),
+        used: window["total_input_tokens"].as_u64(),
+        size: window["context_window_size"].as_u64(),
+        resets_at: None,
+        source: Source::Reported,
+        at: report.at,
+    })
+}
+
+/// "claude-opus-5-5" is "Opus 5.5". `None` for a model that is not
+/// Anthropic's.
+fn model_name(id: &str) -> Option<String> {
+    let id = id.split('[').next().unwrap_or(id);
+    let mut parts = id.strip_prefix("claude-")?.split('-');
+    let family = parts.next().filter(|family| !family.is_empty())?;
+    let version: Vec<&str> = parts
+        .take_while(|part| part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    let mut name = family[..1].to_uppercase() + &family[1..];
+    if !version.is_empty() {
+        name.push(' ');
+        name.push_str(&version.join("."));
+    }
+    Some(name)
+}
+
+fn snapshot(
+    record: &Record,
+    far: bool,
+    last: Option<&Value>,
+    numbers: &Numbers,
+    now: u64,
+) -> Snapshot {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let own = numbers.own.as_ref().map(|report| &report.status);
+    // The report has a pick at once, the session's file with the next answer.
+    let model = own
+        .and_then(|status| text(&status["model"]["id"]))
+        .or_else(|| last.and_then(|last| text(&last["model"])))
+        .map(|id| Model {
+            name: own
+                .filter(|status| status["model"]["id"] == id.as_str())
+                .and_then(|status| text(&status["model"]["display_name"]))
+                .or_else(|| model_name(&id))
+                .unwrap_or_else(|| id.clone()),
+            id,
+        });
+    let effort = own
+        .and_then(|status| text(&status["effort"]["level"]))
+        .or_else(|| last.and_then(|last| text(&last["effort"])));
+    // A model of one's own: the account's limits do not count it, and Claude
+    // Code would keep a pick among Anthropic's models for all sessions.
+    let anthropic = model
+        .as_ref()
+        .is_none_or(|model| model_name(&model.id).is_some());
+
+    let mut meters: Vec<Meter> = numbers.own.as_ref().and_then(context).into_iter().collect();
+    if anthropic {
+        meters.extend(limits(numbers, now));
+    }
+    let is = match record.status.as_str() {
+        "busy" => Some(Doing::Working),
+        "idle" => Some(Doing::Idle),
+        "waiting" => Some(Doing::Asking),
+        _ => None,
+    };
+    let mut can = vec!["message", "interrupt", "commands", "rewind", "effort"];
+    if anthropic {
+        can.push("model");
+    }
+    Snapshot {
+        v: FORMAT_VERSION,
+        agent: Kind {
+            id: "claude",
+            name: "Claude Code",
+        },
+        session: Session {
+            id: record.session.clone(),
+            name: record.name.clone(),
+            cwd: record.cwd.clone(),
+            far,
+        },
+        state: is.map(|is| State {
+            is,
+            since: (record.updated > 0).then_some(record.updated),
+        }),
+        model,
+        effort,
+        tokens: last
+            .and_then(|last| last["tokens"].as_u64())
+            .filter(|tokens| *tokens > 0)
+            .or_else(|| own.and_then(|own| own["context_window"]["total_input_tokens"].as_u64())),
+        meters,
+        can,
+        choices: Choices {
+            models: if anthropic {
+                MODELS.to_vec()
+            } else {
+                Vec::new()
+            },
+            efforts: EFFORTS.to_vec(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: u64 = 1_797_500_000_000;
+    const HOUR: u64 = 3_600_000;
+
+    fn record() -> Record {
+        sessions::record(&json!({
+            "pid": 1, "sessionId": "01933c3f-fdc9", "name": "VARP", "cwd": "/x",
+            "status": "busy", "statusUpdatedAt": NOW - 5,
+        }))
+        .unwrap()
+    }
+
+    fn iso(at: u64) -> String {
+        DateTime::from_timestamp_millis(at as i64)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    fn report(at: u64, week: u64, resets_at: u64) -> Report {
+        Report {
+            at,
+            status: json!({
+                "model": {"id": "claude-fable-5-2", "display_name": "Fable 5.2"},
+                "effort": {"level": "high"},
+                "context_window": {"used_percentage": 37, "total_input_tokens": 370_000, "context_window_size": 1_000_000},
+                "rate_limits": {"seven_day": {"used_percentage": week, "resets_at": resets_at / 1000}},
+            }),
+        }
+    }
+
+    fn saved(week: u64, fable: u64, resets_at: u64) -> Value {
+        json!({
+            "fetchedAtMs": NOW - 1000,
+            "utilization": {
+                "five_hour": null,
+                "seven_day": {"utilization": week + 1, "utilization_precise": week as f64 + 0.2, "resets_at": iso(resets_at)},
+                "limits": [
+                    {"kind": "weekly_all", "percent": week, "resets_at": iso(resets_at), "scope": null},
+                    {"kind": "weekly_scoped", "percent": fable, "resets_at": iso(resets_at),
+                     "scope": {"model": {"id": null, "display_name": "Fable"}}},
+                ],
+            },
+        })
+    }
+
+    fn levels(snapshot: &Snapshot) -> Vec<(&str, u8)> {
+        snapshot
+            .meters
+            .iter()
+            .map(|meter| (meter.label.as_str(), meter.percent))
+            .collect()
+    }
+
+    #[test]
+    fn context_then_the_limits() {
+        let end = NOW + 100 * HOUR;
+        let numbers = Numbers {
+            own: Some(report(NOW - 50 * HOUR, 12, end)),
+            others: vec![report(NOW - HOUR, 23, end + 30_000)],
+            usage: Some(saved(24, 45, end)),
+        };
+        let found = snapshot(&record(), false, None, &numbers, NOW);
+        assert_eq!(
+            levels(&found),
+            [("Context", 37), ("7 days", 24), ("Fable", 45)]
+        );
+        assert_eq!(found.model.as_ref().unwrap().name, "Fable 5.2");
+        assert_eq!(found.effort.as_deref(), Some("high"));
+        assert_eq!(found.meters[1].at, NOW - 1000);
+        let sent = serde_json::to_value(&found).unwrap();
+        assert_eq!(sent["state"], json!({"is": "working", "since": NOW - 5}));
+        assert_eq!(sent["meters"][0]["source"], "reported");
+        assert_eq!(sent["meters"][2]["id"], "week:fable");
+        assert!(sent["meters"][0].get("resets_at").is_none());
+    }
+
+    #[test]
+    fn nothing_is_made_up_without_the_add_on() {
+        let last = json!({"model": "claude-opus-5-5", "effort": "max", "tokens": 214_000});
+        let found = snapshot(&record(), false, Some(&last), &Numbers::default(), NOW);
+        assert!(found.meters.is_empty());
+        assert_eq!(found.tokens, Some(214_000));
+        assert_eq!(found.model.unwrap().name, "Opus 5.5");
+        assert_eq!(found.effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn a_window_that_is_over_is_left_out() {
+        let numbers = Numbers {
+            own: Some(report(NOW - 90 * HOUR, 98, NOW - HOUR)),
+            others: vec![report(NOW - HOUR / 2, 2, NOW + 160 * HOUR)],
+            usage: Some(saved(99, 99, NOW - HOUR)),
+        };
+        let found = snapshot(&record(), false, None, &numbers, NOW);
+        assert_eq!(levels(&found), [("Context", 37), ("7 days", 2)]);
+    }
+
+    #[test]
+    fn another_accounts_numbers_do_not_count() {
+        let end = NOW + 100 * HOUR;
+        // A session that still reports for the account used before.
+        let numbers = Numbers {
+            own: None,
+            others: vec![report(NOW, 80, end + 20 * HOUR)],
+            usage: Some(saved(5, 6, end)),
+        };
+        assert_eq!(limits(&numbers, NOW)[0].percent, 5);
+        let mut config = json!({
+            "oauthAccount": {"accountUuid": "b"},
+            "cachedUsageUtilization": saved(5, 6, end),
+        });
+        assert!(account_usage(&config).is_some());
+        config["cachedUsageUtilization"]["accountUuid"] = json!("a");
+        assert!(account_usage(&config).is_none());
+    }
+
+    #[test]
+    fn a_model_of_ones_own_has_no_limits_and_no_choice() {
+        let mut own = report(NOW, 20, NOW + HOUR);
+        own.status["model"] = json!({"id": "qwen4-local", "display_name": "qwen4-local"});
+        let numbers = Numbers {
+            own: Some(own),
+            others: Vec::new(),
+            usage: Some(saved(24, 45, NOW + HOUR)),
+        };
+        let found = snapshot(&record(), false, None, &numbers, NOW);
+        assert_eq!(levels(&found), [("Context", 37)]);
+        assert!(found.choices.models.is_empty() && !found.can.contains(&"model"));
+        assert_eq!(found.model.unwrap().name, "qwen4-local");
+    }
+
+    /// By hand: what is said about every session that runs on this Mac.
+    /// `cargo test -p warp --lib -- --ignored --nocapture running_sessions`
+    #[test]
+    #[ignore = "reads this Mac's own sessions"]
+    fn running_sessions() {
+        let home = dirs::home_dir().unwrap();
+        let processes = sessions::processes();
+        for record in sessions::records(&home, &processes) {
+            if !processes.contains_key(&record.pid) {
+                continue;
+            }
+            let mut found = Found {
+                place: Place::Here {
+                    home: home.clone(),
+                    file: None,
+                    seen: None,
+                },
+                record,
+                last: None,
+                numbers: Numbers::default(),
+                read_at: None,
+            };
+            let started = Instant::now();
+            let snapshot = found.snapshot().unwrap();
+            println!(
+                "{:24} {:?} {:?} {:?} {:?} {:?} {:?}",
+                snapshot.session.name,
+                snapshot.state.as_ref().map(|state| state.is),
+                snapshot.model.as_ref().map(|model| model.name.as_str()),
+                snapshot.effort,
+                snapshot.tokens,
+                levels(&snapshot),
+                started.elapsed(),
+            );
+        }
+    }
+
+    #[test]
+    fn names_of_models() {
+        assert_eq!(
+            model_name("claude-fable-5-2[1m]").as_deref(),
+            Some("Fable 5.2")
+        );
+        assert_eq!(
+            model_name("claude-haiku-4-5-20251001").as_deref(),
+            Some("Haiku 4.5")
+        );
+        assert_eq!(model_name("claude-opus-5").as_deref(), Some("Opus 5"));
+        assert_eq!(model_name("qwen4-local"), None);
+        assert_eq!(model_name("claude-"), None);
+    }
+}
