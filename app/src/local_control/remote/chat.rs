@@ -93,7 +93,7 @@ pub(super) async fn open(
                 let here = sessions::resolve(
                     shell,
                     &rows,
-                    &sessions::records(&home),
+                    &sessions::records(&home, &processes),
                     &processes,
                     sessions::tmux_location,
                 );
