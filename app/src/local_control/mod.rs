@@ -97,6 +97,8 @@ use permissions::{ensure_action_allowed, ensure_protocol_version};
 #[cfg(unix)]
 pub use remote::RemoteBridgeServer;
 #[cfg(unix)]
+pub(crate) use remote::agent::reports as agent_reports;
+#[cfg(unix)]
 pub(crate) use remote::shown;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

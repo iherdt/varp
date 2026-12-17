@@ -24693,6 +24693,10 @@ impl TypedActionView for Workspace {
             }
             ShowSettings => self.show_settings(ctx),
             ShowSettingsPage(section) => self.show_settings_with_section(Some(*section), ctx),
+            TurnOnAgentReports => {
+                #[cfg(all(feature = "local_fs", unix))]
+                crate::local_control::agent_reports::set(true, ctx.window_id(), ctx);
+            }
             ShowSettingsPageWithSearch {
                 search_query,
                 section,
