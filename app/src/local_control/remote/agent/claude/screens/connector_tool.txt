@@ -1,0 +1,28 @@
+❯ what is the status
+  ⎿  1 agent type available
+
+● Listing 1 directory, calling demo-notes 5
+  times…
+
+─────────────────────────────────────────────
+ Tool use
+ demo-notes — Notes.Search Tool: (MCP)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ tasks:
+   │ ["read the notes of a meeting by its
+   │ title"]
+ top_k: 2
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ About the demo-notes — Notes.Search To…
+  │ Discover notes and their fields.
+ (ctrl+o to expand description)
+
+  │ This tool: demo-notes — Notes.Search
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for this tool in
+      this project
+   3. No
+
+ tab to amend · esc to cancel
+─────────────────────────────────── TEST ─

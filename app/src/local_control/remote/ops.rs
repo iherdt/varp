@@ -36,6 +36,7 @@ const OPERATIONS: &[&str] = &[
     "pane.restore",
     "agent.open",
     "agent.close",
+    "agent.do",
     "agent.addon",
     "chat.open",
     "chat.close",
@@ -264,9 +265,15 @@ fn pane_write(args: &Value, ctx: &mut Ctx) -> OpResult {
     if bytes.is_empty() {
         return Ok(json!({ "written": 0 }));
     }
-    let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
     let count = bytes.len();
-    let outcome = terminal_view.update(ctx, |terminal_view, ctx| {
+    write(&PaneRef::from_args(args)?, bytes, ctx)?;
+    Ok(json!({ "written": count }))
+}
+
+/// Types into the program that runs in a pane.
+pub(super) fn write(pane: &PaneRef, bytes: Vec<u8>, ctx: &mut Ctx) -> Result<(), OpError> {
+    let terminal_view = pane.terminal_view(ctx)?;
+    terminal_view.update(ctx, |terminal_view, ctx| {
         if !terminal_view.is_long_running() {
             return Err(OpError::new(
                 "pane_idle",
@@ -281,8 +288,7 @@ fn pane_write(args: &Value, ctx: &mut Ctx) -> OpResult {
                 "an agent controls this pane right now",
             ))
         }
-    });
-    outcome.map(|()| json!({ "written": count }))
+    })
 }
 
 /// Largest size a viewer may ask for; the pane's own size is the real limit.
