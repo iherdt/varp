@@ -97,7 +97,7 @@ pub(super) fn start(path: &Path, own: &str) -> Option<Start> {
         if buffered.read_until(b'\n', &mut line).ok()? == 0 {
             break;
         }
-        if after.is_none() && of_the_conversation(&line) {
+        if after.is_none() && Lines::Claude.of_the_conversation(&line) {
             let entry = serde_json::from_slice::<Value>(&line).ok()?;
             if entry["subtype"] != "compact_boundary" {
                 return None;
@@ -277,10 +277,23 @@ pub(super) struct Page {
     pub earlier: Option<u64>,
 }
 
-/// Whether a line of a session file is a record of the conversation; the
-/// others are bookkeeping, and some of them very long.
-fn of_the_conversation(line: &[u8]) -> bool {
-    memchr::memmem::find(line, b"\"uuid\":\"").is_some()
+/// What the lines of a file are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Lines {
+    /// Claude Code's records.
+    #[default]
+    Claude,
+    /// Items, one in each line, as an agent that reports itself writes them
+    /// (see `agent::live`).
+    Items,
+}
+
+impl Lines {
+    /// Whether a line is a record of the conversation; the others are
+    /// bookkeeping, and some of them very long.
+    fn of_the_conversation(self, line: &[u8]) -> bool {
+        self == Self::Items || memchr::memmem::find(line, b"\"uuid\":\"").is_some()
+    }
 }
 
 /// The lines of the session file that begin at `from` or later and before
@@ -288,6 +301,7 @@ fn of_the_conversation(line: &[u8]) -> bool {
 /// is `before` or more when there is none).
 pub(super) fn lines_between(
     path: &Path,
+    kind: Lines,
     from: u64,
     before: u64,
 ) -> std::io::Result<(u64, Vec<(u64, Vec<u8>)>)> {
@@ -309,7 +323,7 @@ pub(super) fn lines_between(
         if count == 0 || line.last() != Some(&b'\n') {
             break;
         }
-        if of_the_conversation(&line) {
+        if kind.of_the_conversation(&line) {
             lines.push((place, line));
         }
         place += count as u64;
@@ -323,6 +337,7 @@ pub(super) fn lines_between(
 /// a session on another machine, that machine is asked).
 pub(super) fn earlier<E>(
     before: u64,
+    kind: Lines,
     mut look: impl FnMut(u64, u64) -> Result<(u64, Vec<(u64, Vec<u8>)>), E>,
 ) -> Result<Page, E> {
     let mut before = before;
@@ -335,7 +350,7 @@ pub(super) fn earlier<E>(
         // No line begins in there (one line is longer than the stretch): the
         // next look ends inside that line and takes it whole.
         let floor = if first >= before { from } else { first };
-        let page = page(lines, (floor > 0).then_some(floor));
+        let page = page(lines, kind, (floor > 0).then_some(floor));
         if !page.items.is_empty() || page.earlier.is_none() {
             return Ok(page);
         }
@@ -351,8 +366,8 @@ pub(super) fn earlier<E>(
 /// [`EARLIER_ITEMS`], from the start of a line on. `floor` is where the lines
 /// were looked for from, when the file has more before that. Every step in
 /// there has ended, whether its end is among the lines or not.
-fn page(lines: Vec<(u64, Vec<u8>)>, floor: Option<u64>) -> Page {
-    let mut reader = Reader::default();
+fn page(lines: Vec<(u64, Vec<u8>)>, kind: Lines, floor: Option<u64>) -> Page {
+    let mut reader = Reader::of(kind);
     let mut items: Vec<Value> = Vec::new();
     for (place, line) in lines {
         for mut item in reader.items(&line) {
@@ -415,7 +430,7 @@ fn last_of(mut items: Vec<Value>, count: usize, floor: Option<u64>) -> (Vec<Valu
     (items, earlier)
 }
 
-pub(super) fn history(path: &Path, places: Places) -> std::io::Result<History> {
+pub(super) fn history(path: &Path, kind: Lines, places: Places) -> std::io::Result<History> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     let mut buffered = BufReader::new(&mut file);
@@ -429,7 +444,7 @@ pub(super) fn history(path: &Path, places: Places) -> std::io::Result<History> {
     }
     // Where what is read begins in the session file, as far as that is known.
     let mut floor = (places == Places::Own).then_some(place);
-    let mut reader = Reader::default();
+    let mut reader = Reader::of(kind);
     let mut items: Vec<Value> = Vec::new();
     let mut rest = Vec::new();
     loop {
@@ -492,7 +507,13 @@ const LAST_ANSWER_BYTES: u64 = 2_000_000;
 /// item).
 pub(super) fn last_answer(path: &Path) -> Option<Value> {
     let size = std::fs::metadata(path).ok()?.len();
-    let (_, lines) = lines_between(path, size.saturating_sub(LAST_ANSWER_BYTES), size).ok()?;
+    let (_, lines) = lines_between(
+        path,
+        Lines::Claude,
+        size.saturating_sub(LAST_ANSWER_BYTES),
+        size,
+    )
+    .ok()?;
     lines.iter().rev().find_map(|(_, line)| {
         Reader::default()
             .items(line)
@@ -521,6 +542,7 @@ fn rewind(items: &mut Vec<Value>, rewind: &Value) {
 /// follow each other, so that it notices when the conversation went back.
 #[derive(Default)]
 pub(super) struct Reader {
+    kind: Lines,
     meta: Option<Value>,
     /// The place in the file of every record read, by its uuid.
     records: HashMap<String, usize>,
@@ -532,10 +554,20 @@ pub(super) struct Reader {
 }
 
 impl Reader {
+    fn of(kind: Lines) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
+
     pub fn items(&mut self, line: &[u8]) -> Vec<Value> {
         let Ok(entry) = serde_json::from_slice::<Value>(line) else {
             return Vec::new();
         };
+        if self.kind == Lines::Items {
+            return reported(&entry).into_iter().collect();
+        }
         let mut found = Vec::new();
         found.extend(self.link(&entry));
         let place = self.records.len().saturating_sub(1);
@@ -809,6 +841,52 @@ fn without_escapes(text: &str) -> String {
     out
 }
 
+/// An item that an agent wrote itself: the fields a client knows, and nothing
+/// when one is missing.
+fn reported(entry: &Value) -> Option<Value> {
+    let id = entry["id"].as_str().filter(|id| !id.is_empty())?;
+    let kind = entry["t"].as_str()?;
+    let text = || {
+        entry["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| limited(text, TEXT_LIMIT))
+    };
+    let mut item = json!({ "t": kind, "id": limited(id, 200) });
+    match kind {
+        "user" => {
+            let images = entry["images"].as_u64().unwrap_or_default();
+            let text = text();
+            if text.is_none() && images == 0 {
+                return None;
+            }
+            item["text"] = json!(text.unwrap_or_default());
+            if images > 0 {
+                item["images"] = json!(images);
+            }
+        }
+        "text" | "note" => item["text"] = json!(text()?),
+        "tool" => {
+            item["name"] = json!(short(entry["name"].as_str()?));
+            item["label"] = json!(short(entry["label"].as_str().unwrap_or_default()));
+        }
+        "done" => item["error"] = json!(entry["error"].as_bool().unwrap_or_default()),
+        "rewind" => {
+            item["after"] = match &entry["after"] {
+                Value::String(after) => json!(after),
+                _ => Value::Null,
+            }
+        }
+        _ => return None,
+    }
+    if matches!(kind, "user" | "text" | "note")
+        && let Some(at) = entry["at"].as_str()
+    {
+        item["at"] = json!(limited(at, 40));
+    }
+    Some(item)
+}
+
 fn limited(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((end, _)) => text[..end].to_owned(),
@@ -1063,7 +1141,7 @@ mod tests {
         }
         text += "{\"type\":\"user\",\"uuid\":\"half";
         std::fs::write(&path, &text).unwrap();
-        let history = history(&path, Places::Own).unwrap();
+        let history = history(&path, Lines::Claude, Places::Own).unwrap();
         assert_eq!(history.items.len(), HISTORY_ITEMS);
         assert_eq!(history.items.last().unwrap()["text"], "message 199");
         assert_eq!(history.rest, b"{\"type\":\"user\",\"uuid\":\"half");
@@ -1071,23 +1149,77 @@ mod tests {
         // What is before can be asked for, a page at a time, up to the start.
         let first_sent = text.match_indices('\n').nth(39).unwrap().0 as u64 + 1;
         assert_eq!(history.earlier, Some(first_sent));
-        let look = |from, before| lines_between(&path, from, before);
-        let page = earlier(first_sent, look).unwrap();
+        let look = |from, before| lines_between(&path, Lines::Claude, from, before);
+        let page = earlier(first_sent, Lines::Claude, look).unwrap();
         assert_eq!(page.items.len(), 40);
         assert_eq!(page.items[0]["text"], "message 0");
         assert_eq!(page.items[39]["text"], "message 39");
         assert_eq!(page.earlier, None);
         assert!(page.items[0].get(PLACE).is_none());
         // From a place inside a line: that line belongs to what is before.
-        let (first, lines) = lines_between(&path, 5, first_sent).unwrap();
+        let (first, lines) = lines_between(&path, Lines::Claude, 5, first_sent).unwrap();
         assert_eq!(first, text.find('\n').unwrap() as u64 + 1);
         assert_eq!(lines.len(), 39);
-        assert_eq!(lines_between(&path, first, first + 1).unwrap().1.len(), 1);
+        assert_eq!(
+            lines_between(&path, Lines::Claude, first, first + 1)
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A page is cut at the start of a line; a step whose end is not in it
     /// has ended all the same, and an end without its step is left out.
+    #[test]
+    fn items_an_agent_wrote_itself() {
+        let path = std::env::temp_dir().join(format!("varp-items-{}", std::process::id()));
+        let mut text = String::new();
+        for number in 0..200 {
+            let user = json!({"t": "user", "id": format!("u{number}"), "text": "Go on", "x": 1});
+            let step =
+                json!({"t": "tool", "id": format!("s{number}"), "name": "Shell", "label": "ls"});
+            let done = json!({"t": "done", "id": format!("s{number}")});
+            text += &format!("{user}\n{step}\n{done}\n");
+        }
+        text += "{\"t\":\"text\",\"id\":\"a\"}\nnot an item\n{\"t\":\"menu\",\"id\":\"b\"}\n";
+        text += &format!("{}\n", json!({"t": "text", "id": "c", "text": "Gone"}));
+        text += &format!("{}\n", json!({"t": "rewind", "id": "r", "after": "s199"}));
+        text += &format!(
+            "{}\n",
+            json!({"t": "text", "id": "d", "text": "Hi", "at": "2026-12-17"})
+        );
+        text += "{\"t\":\"text\"";
+        std::fs::write(&path, &text).unwrap();
+        let history = history(&path, Lines::Items, Places::Own).unwrap();
+        assert_eq!(
+            history.items.last().unwrap(),
+            &json!({"t": "text", "id": "d", "text": "Hi", "at": "2026-12-17"})
+        );
+        assert!(!history.items.iter().any(|item| item["id"] == "c"));
+        assert_eq!(history.rest, b"{\"t\":\"text\"");
+        let mut ids = Vec::new();
+        let mut place = history.earlier;
+        while let Some(before) = place {
+            let look = |from, before| lines_between(&path, Lines::Items, from, before);
+            let page = earlier(before, Lines::Items, look).unwrap();
+            let own = page.items.iter().filter(|item| item["t"] == "user");
+            ids.splice(0..0, own.map(|item| item["id"].clone()).collect::<Vec<_>>());
+            place = page.earlier;
+        }
+        ids.extend(
+            history
+                .items
+                .iter()
+                .filter(|i| i["t"] == "user")
+                .map(|i| i["id"].clone()),
+        );
+        let all: Vec<Value> = (0..200).map(|number| json!(format!("u{number}"))).collect();
+        assert_eq!(ids, all);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn an_earlier_page_is_whole() {
         let mut lines: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -1110,7 +1242,7 @@ mod tests {
             {"type": "text", "text": "one"},
             {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}),
         );
-        let all = page(lines.clone(), Some(500));
+        let all = page(lines.clone(), Lines::Claude, Some(500));
         // The last line gave two items: the page begins with a whole line.
         assert_eq!(all.items[0]["text"], "message 12");
         assert_eq!(all.items[0]["at"], "2026-12-11T05:10:00.000Z");
@@ -1118,10 +1250,10 @@ mod tests {
         let last = &all.items[all.items.len() - 1];
         assert_eq!(*last, json!({"t": "done", "id": "t1", "error": false}));
         // Few lines: all of them, and what is before them is at the floor.
-        let few = page(lines[..3].to_vec(), Some(500));
+        let few = page(lines[..3].to_vec(), Lines::Claude, Some(500));
         assert_eq!(few.items.len(), 2);
         assert_eq!(few.earlier, Some(500));
-        assert_eq!(page(lines[..3].to_vec(), None).earlier, None);
+        assert_eq!(page(lines[..3].to_vec(), Lines::Claude, None).earlier, None);
     }
 
     /// Megabytes without a line of the conversation are passed over in one
@@ -1133,7 +1265,7 @@ mod tests {
             json!({"type": "user", "uuid": "u1", "message": {"content": "far back"}})
         );
         let mut asked = Vec::new();
-        let found = earlier(40_000_000, |from, before| {
+        let found = earlier(40_000_000, Lines::Claude, |from, before| {
             asked.push((from, before));
             let lines = if from == 0 {
                 vec![(0, record.clone().into_bytes())]
@@ -1147,7 +1279,7 @@ mod tests {
         assert_eq!(found.earlier, None);
         assert_eq!(asked.len(), 7);
         assert_eq!(asked[1].1, asked[0].0 + 7);
-        let none = earlier(HISTORY_BYTES * 40, |from, _| {
+        let none = earlier(HISTORY_BYTES * 40, Lines::Claude, |from, _| {
             Ok::<_, ()>((from, Vec::new()))
         })
         .unwrap();
@@ -1225,8 +1357,13 @@ mod tests {
         let (id, place) = origin(&fork_path, fork, file_of).unwrap();
         assert_eq!((id.as_str(), place), (source, before.len() as u64));
         // The page before the start of the fork: the source up to that record.
-        let page = earlier(place, |from, before| {
-            lines_between(&dir.join(format!("{source}.jsonl")), from, before)
+        let page = earlier(place, Lines::Claude, |from, before| {
+            lines_between(
+                &dir.join(format!("{source}.jsonl")),
+                Lines::Claude,
+                from,
+                before,
+            )
         })
         .unwrap();
         let texts: Vec<&str> = page
@@ -1237,7 +1374,7 @@ mod tests {
         assert_eq!(texts, vec!["the first question", "the first answer"]);
         assert_eq!(page.earlier, None);
         // What the fork repeats of it after its summary is known by its id.
-        let (_, first) = lines_between(&fork_path, 0, START_BYTES).unwrap();
+        let (_, first) = lines_between(&fork_path, Lines::Claude, 0, START_BYTES).unwrap();
         let repeated = ids_of(&first);
         assert!(repeated.contains("s1") && repeated.contains("u3") && !repeated.contains("b1"));
         // The source begins with its own first message: nothing is before it.

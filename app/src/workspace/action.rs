@@ -123,6 +123,13 @@ pub enum AutoCloudHandoffTrigger {
     Uri,
 }
 
+/// Varp: the agents that can be made to report themselves (`agent_reports`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportingAgent {
+    Claude,
+    OpenCode,
+}
+
 #[derive(Debug, Clone)]
 pub enum WorkspaceAction {
     ActivateTab(usize),
@@ -275,8 +282,8 @@ pub enum WorkspaceAction {
     },
     ShowSettings,
     ShowSettingsPage(SettingsSection),
-    /// Varp: lets Claude Code report its context, after a click on the notice.
-    TurnOnAgentReports,
+    /// Varp: lets an agent report itself, after a click on the notice.
+    TurnOnAgentReports(ReportingAgent),
     ShowSettingsPageWithSearch {
         search_query: String,
         section: Option<SettingsSection>,
@@ -1025,7 +1032,7 @@ impl WorkspaceAction {
             | ExportAllWarpDriveObjects
             | ShowSettings
             | ShowSettingsPage(_)
-            | TurnOnAgentReports
+            | TurnOnAgentReports(_)
             | ShowSettingsPageWithSearch { .. }
             | ShowThemeChooser(_)
             | ShowThemeChooserForActiveTheme
