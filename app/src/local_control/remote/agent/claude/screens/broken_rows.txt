@@ -1,0 +1,19 @@
+──────────────────────────────────────────────
+ Bash command
+ Write the current date to a file
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ date > /private/tmp/demo-501/s/510175627809/s
+ cratchpad/zzask/zz-ask-one.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to
+      /private/tmp/demo-501/s/510175627809/scra
+      tchpad/zzask from this project
+   3. Yes, and switch to auto mode · auto mode
+      handles these prompts for you
+   4. No
+
+ tab to amend · ctrl+x r to report unwanted
+ prompt · esc to cancel

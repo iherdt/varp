@@ -341,6 +341,17 @@ async fn serve_connection(
             }
         };
         let id = request.id.clone();
+        if request.op == "agent.do" {
+            // Takes as long as the agent's screen does, and the client goes on
+            // meanwhile. It is finished also when the client goes away: not
+            // left in the middle of a menu.
+            let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
+            tokio::spawn(async move {
+                let result = agent::do_op(&request.args, spawner).await;
+                let _ = out_tx.send(response_line(&id, result)).await;
+            });
+            continue;
+        }
         let result = handle_request(request, &spawner, &out_tx, &mut tasks).await;
         if out_tx.send(response_line(&id, result)).await.is_err() {
             break;
