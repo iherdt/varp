@@ -17,9 +17,10 @@
 //! asks that machine.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use serde_json::Value;
 
@@ -38,13 +39,34 @@ pub(super) struct Record {
     pub status: String,
     /// When that last changed, in milliseconds since 1970. 0 when the record does not say.
     pub updated: u64,
+    /// It was started by a program and not for a person to type into (`claude -p`).
+    pub helper: bool,
+    /// Claude Code's folder it belongs to, when it is another one than `~/.claude`.
+    pub config: Option<PathBuf>,
+}
+
+impl Record {
+    /// Claude Code's own file with what it keeps about the account.
+    pub(super) fn config_file(&self, home: &Path) -> PathBuf {
+        self.config.as_deref().unwrap_or(home).join(".claude.json")
+    }
 }
 
 /// A process: its parent and the path it was started from.
 pub(super) type Processes = HashMap<u32, (u32, String)>;
 
-pub(super) fn records(home: &Path) -> Vec<Record> {
-    let Ok(entries) = std::fs::read_dir(home.join(".claude").join("sessions")) else {
+/// The records in every folder Claude Code is known to use.
+pub(super) fn records(home: &Path, processes: &Processes) -> Vec<Record> {
+    let mut found = records_in(&home.join(".claude"), None);
+    learn_folders(processes, &found);
+    for folder in other_folders() {
+        found.extend(records_in(&folder, Some(&folder)));
+    }
+    found
+}
+
+fn records_in(folder: &Path, config: Option<&Path>) -> Vec<Record> {
+    let Ok(entries) = std::fs::read_dir(folder.join("sessions")) else {
         return Vec::new();
     };
     entries
@@ -53,7 +75,87 @@ pub(super) fn records(home: &Path) -> Vec<Record> {
         .filter_map(|entry| std::fs::read(entry.path()).ok())
         .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter_map(|value| record(&value))
+        .map(|record| Record {
+            config: config.map(Path::to_owned),
+            ..record
+        })
         .collect()
+}
+
+/// Folders other than `~/.claude` that running sessions were started with
+/// (`CLAUDE_CONFIG_DIR`), and the processes that were asked for theirs.
+static FOLDERS: Mutex<(Vec<PathBuf>, BTreeSet<u32>)> = Mutex::new((Vec::new(), BTreeSet::new()));
+
+fn other_folders() -> Vec<PathBuf> {
+    FOLDERS
+        .lock()
+        .map(|known| known.0.clone())
+        .unwrap_or_default()
+}
+
+/// Every folder in which Claude Code keeps sessions, as far as is known.
+pub(super) fn folders(home: &Path) -> Vec<PathBuf> {
+    let mut folders = vec![home.join(".claude")];
+    folders.extend(other_folders());
+    folders
+}
+
+/// Looks once at each running `claude` that has no record in `~/.claude`:
+/// its environment says which folder it uses.
+fn learn_folders(processes: &Processes, records: &[Record]) {
+    let Ok(mut known) = FOLDERS.lock() else {
+        return;
+    };
+    known.1.retain(|pid| processes.contains_key(pid));
+    let new: Vec<String> = processes
+        .iter()
+        .filter(|(pid, (_, command))| {
+            Path::new(command)
+                .file_name()
+                .is_some_and(|name| name == "claude")
+                && !known.1.contains(pid)
+                && !records.iter().any(|record| record.pid == **pid)
+        })
+        .map(|(pid, _)| pid.to_string())
+        .collect();
+    if new.is_empty() {
+        return;
+    }
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-E", "-ww", "-o", "command=", "-p", &new.join(",")])
+        .output()
+    else {
+        return;
+    };
+    known
+        .1
+        .extend(new.iter().filter_map(|pid| pid.parse::<u32>().ok()));
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(folder) = folder_in(line) {
+            if folder.is_absolute() && folder.is_dir() && !known.0.contains(&folder) {
+                known.0.push(folder);
+            }
+        }
+    }
+}
+
+/// `CLAUDE_CONFIG_DIR` in a command line followed by its environment, as `ps
+/// -E` prints it: the value goes on to the next ` NAME=`.
+fn folder_in(line: &str) -> Option<PathBuf> {
+    let (_, rest) = line.split_once(" CLAUDE_CONFIG_DIR=")?;
+    let is_next = |at: usize| {
+        let name = rest[at + 1..].split(['=', ' ']).next().unwrap_or_default();
+        !name.is_empty()
+            && rest[at + 1 + name.len()..].starts_with('=')
+            && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+    };
+    let end = rest
+        .match_indices(' ')
+        .map(|(at, _)| at)
+        .find(|at| is_next(*at))
+        .unwrap_or(rest.len());
+    let value = rest[..end].trim_end_matches('/');
+    (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
 /// A record as Claude Code writes it.
@@ -69,6 +171,10 @@ pub(super) fn record(value: &Value) -> Option<Record> {
             .as_u64()
             .or_else(|| value["updatedAt"].as_u64())
             .unwrap_or_default(),
+        helper: value["kind"]
+            .as_str()
+            .is_some_and(|kind| kind != "interactive"),
+        config: None,
     })
 }
 
@@ -112,6 +218,20 @@ pub(super) fn descendants(root: u32, processes: &Processes) -> HashSet<u32> {
         }
     }
     found
+}
+
+/// How many steps `pid` is below `root`.
+fn depth(pid: u32, root: u32, processes: &Processes) -> usize {
+    let mut at = pid;
+    let mut steps = 0;
+    while at != root && steps < processes.len() {
+        let Some((parent, _)) = processes.get(&at) else {
+            break;
+        };
+        at = *parent;
+        steps += 1;
+    }
+    steps
 }
 
 /// The name Claude Code draws into the border above its prompt:
@@ -199,7 +319,13 @@ pub(super) fn resolve_record(
         .collect();
     if let Some(shell) = shell {
         let inside = descendants(shell, processes);
-        if let Some(record) = live.iter().find(|record| inside.contains(&record.pid)) {
+        // A session may have started others (`claude -p` in a step of its
+        // own): the pane shows the one a person types into, the outermost.
+        if let Some(record) = live
+            .iter()
+            .filter(|record| inside.contains(&record.pid))
+            .min_by_key(|record| (record.helper, depth(record.pid, shell, processes)))
+        {
             return Some((*record).clone());
         }
         for pid in &inside {
@@ -215,13 +341,19 @@ pub(super) fn resolve_record(
             let Some(location) = tmux_location(*pid, command) else {
                 continue;
             };
-            if let Some(record) = live.iter().find(|record| record.tmux == location) {
+            if let Some(record) = live
+                .iter()
+                .filter(|record| record.tmux == location)
+                .min_by_key(|record| (record.helper, depth(record.pid, 1, processes)))
+            {
                 return Some((*record).clone());
             }
         }
     }
     let name = name_on_screen(rows)?;
-    let mut named = live.iter().filter(|record| record.name == name);
+    let mut named = live
+        .iter()
+        .filter(|record| record.name == name && !record.helper);
     match (named.next(), named.next()) {
         (Some(record), None) => Some((*record).clone()),
         _ => None,
@@ -362,6 +494,8 @@ mod tests {
             cwd: String::new(),
             status: String::new(),
             updated: 0,
+            helper: false,
+            config: None,
         }
     }
 
@@ -416,6 +550,40 @@ mod tests {
         ];
         let found = resolve(Some(200), &[], &records, &table(), |_, _| None);
         assert_eq!(found.as_deref(), Some("direct"));
+    }
+
+    #[test]
+    fn a_session_that_started_others_is_the_one_shown() {
+        let processes = parse_processes(
+            " 100 1 stable\n 200 100 -zsh\n 230 200 claude\n 240 230 /bin/zsh\n 215 240 claude\n 216 240 claude\n",
+        );
+        let mut helper = record(216, "helper", "A:@1.%1", "A");
+        helper.helper = true;
+        // The inner ones first, as a folder may list them.
+        let records = [
+            helper,
+            record(215, "inner", "A:@1.%1", ""),
+            record(230, "outer", "A:@1.%1", "A"),
+        ];
+        let found = resolve(Some(200), &[], &records, &processes, |_, _| None);
+        assert_eq!(found.as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn the_folder_in_an_environment() {
+        let folder = |line: &str| folder_in(line).map(|path| path.display().to_string());
+        assert_eq!(
+            folder(
+                "claude --resume x HOME=/Users/a CLAUDE_CONFIG_DIR=/Users/a/My Claude/ TERM=xterm"
+            ),
+            Some("/Users/a/My Claude".to_owned())
+        );
+        assert_eq!(
+            folder("claude CLAUDE_CONFIG_DIR=/tmp/c"),
+            Some("/tmp/c".to_owned())
+        );
+        assert_eq!(folder("claude CLAUDE_CONFIG_DIR= TERM=x"), None);
+        assert_eq!(folder("claude HOME=/Users/a"), None);
     }
 
     #[test]
