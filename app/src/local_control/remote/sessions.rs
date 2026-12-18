@@ -367,7 +367,77 @@ pub(super) fn tmux_location(pid: u32, command: &str) -> Option<String> {
 }
 
 /// A tmux server: the program to ask and the options that lead to the server.
-type TmuxServer = (PathBuf, Vec<String>);
+pub(super) type TmuxServer = (PathBuf, Vec<String>);
+
+/// The tmux servers that run, as far as the processes tell: every `tmux`
+/// process, a client or a server, was started with what leads to its server.
+pub(super) fn tmux_servers(processes: &Processes) -> Vec<TmuxServer> {
+    let mut lines = None;
+    let mut found: Vec<TmuxServer> = Vec::new();
+    for (pid, (_, command)) in processes {
+        if Path::new(command)
+            .file_name()
+            .is_none_or(|name| name != "tmux")
+        {
+            continue;
+        }
+        let Some(tmux) = tmux_binary(command) else {
+            continue;
+        };
+        let Some(line) = lines.get_or_insert_with(command_lines).get(pid) else {
+            continue;
+        };
+        let server = (tmux, server_args(line));
+        if !found.contains(&server) {
+            found.push(server);
+        }
+    }
+    found
+}
+
+/// What a tmux server prints for a command. `None` when it does not answer.
+pub(super) fn ask_tmux((tmux, server): &TmuxServer, command: &[&str]) -> Option<String> {
+    let output = Command::new(tmux)
+        .args(server)
+        .args(command)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether `pid` runs below a tmux server: in a pane of tmux.
+pub(super) fn under_tmux(pid: u32, processes: &Processes) -> bool {
+    let mut at = pid;
+    for _ in 0..processes.len() {
+        let Some((parent, _)) = processes.get(&at) else {
+            return false;
+        };
+        at = *parent;
+        if is_named(at, &["tmux"], processes) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `pid` is `root` or runs below it.
+pub(super) fn below(pid: u32, root: u32, processes: &Processes) -> bool {
+    let mut at = pid;
+    for _ in 0..=processes.len() {
+        if at == root {
+            return true;
+        }
+        let Some((parent, _)) = processes.get(&at) else {
+            return false;
+        };
+        at = *parent;
+    }
+    false
+}
 
 /// As [`tmux_location`], for many panes in one look: every tmux server is
 /// asked once, and so is the system for the clients' command lines.
