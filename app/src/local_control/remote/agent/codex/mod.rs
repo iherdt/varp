@@ -566,6 +566,7 @@ fn snapshot(said: &Said, thread: &Thread, by: By) -> Snapshot {
 
 /// A conversation in the words of the tab list.
 pub(in super::super) struct Listed {
+    pub agent: Kind,
     pub id: String,
     pub name: String,
     pub cwd: String,
@@ -587,6 +588,10 @@ pub(in super::super) async fn listed(all: Vec<Running>) -> Vec<Option<Listed>> {
         .map(|running| {
             let (thread, _) = shown(said.shown(), running)?;
             Some(Listed {
+                agent: Kind {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                },
                 id: thread.id.clone(),
                 name: thread.name.clone().unwrap_or_default(),
                 cwd: thread.cwd.clone(),
