@@ -44,6 +44,7 @@ mod files;
 mod mirror;
 mod named;
 mod ops;
+mod push;
 mod sessions;
 pub(crate) mod shown;
 mod state;
@@ -211,6 +212,7 @@ impl RemoteBridgeServer {
 
         let spawner = LocalControlBridge::handle(ctx).update(ctx, |_, ctx| ctx.spawner());
         agent::codex::server::live_on(runtime.handle().clone());
+        push::start(runtime.handle(), spawner.clone());
         runtime.spawn(accept_loop(listener, spawner));
 
         log::info!("remote bridge listening on {}", socket_path.display());
@@ -456,6 +458,7 @@ async fn handle_request(
             chat::closed(was_open)
         }
         "agent.addon" => agent::addon_op(request.args).await,
+        op if op.starts_with("push.") => push::op(op, &request.args).await,
         "chat.earlier" => {
             let key = chat::Target::from_args(&request.args)?.key();
             let before = request

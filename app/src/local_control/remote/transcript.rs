@@ -522,6 +522,62 @@ pub(super) fn last_answer(path: &Path) -> Option<Value> {
     })
 }
 
+/// How much of the end of a conversation is read for [`latest`].
+const LATEST_BYTES: u64 = 1_500_000;
+
+/// Where a conversation stands, for a notification about it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Latest {
+    /// What the agent said last in its turn.
+    pub said: Option<String>,
+    /// The step it has begun and not ended: what it waits with when it asks.
+    pub step: Option<String>,
+}
+
+/// Reads the end of a conversation's file. Nothing is found in a file that
+/// cannot be read.
+pub(super) fn latest(path: &Path, kind: Lines) -> Latest {
+    let Ok(size) = std::fs::metadata(path).map(|meta| meta.len()) else {
+        return Latest::default();
+    };
+    let Ok((_, lines)) = lines_between(path, kind, size.saturating_sub(LATEST_BYTES), size) else {
+        return Latest::default();
+    };
+    let mut reader = Reader::of(kind);
+    let mut said = None;
+    let mut begun: Vec<(String, String)> = Vec::new();
+    for (_, line) in lines {
+        for item in reader.items(&line) {
+            let id = item["id"].as_str().unwrap_or_default();
+            match item["t"].as_str() {
+                // The person's turn, or the conversation went back: what was
+                // before is not the latest.
+                Some("user" | "rewind") => {
+                    said = None;
+                    begun.clear();
+                }
+                Some("text") => said = item["text"].as_str().map(str::to_owned),
+                Some("tool") => {
+                    let label = ["label", "name"]
+                        .iter()
+                        .filter_map(|key| item[*key].as_str())
+                        .find(|text| !text.is_empty());
+                    begun.push((id.to_owned(), label.unwrap_or_default().to_owned()));
+                }
+                Some("done") => begun.retain(|(step, _)| step != id),
+                _ => {}
+            }
+        }
+    }
+    Latest {
+        said,
+        step: begun
+            .pop()
+            .map(|(_, label)| label)
+            .filter(|label| !label.is_empty()),
+    }
+}
+
 /// Takes out of `items` what a `rewind` item says is gone. The model and
 /// effort of the last answer stay known.
 fn rewind(items: &mut Vec<Value>, rewind: &Value) {
@@ -554,7 +610,7 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    fn of(kind: Lines) -> Self {
+    pub(super) fn of(kind: Lines) -> Self {
         Self {
             kind,
             ..Self::default()
@@ -923,6 +979,12 @@ fn label(name: &str, input: &Value) -> String {
     };
     if name == "Bash" {
         return short(text("description").or(text("command")).unwrap_or("Command"));
+    }
+    // A question to the person is the step.
+    if let Some(question) = input["questions"][0]["question"].as_str() {
+        if !question.trim().is_empty() {
+            return short(question);
+        }
     }
     if matches!(name, "Read" | "Edit" | "Write" | "NotebookEdit") {
         if let Some(path) = text("file_path").or(text("notebook_path")) {
