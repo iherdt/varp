@@ -184,6 +184,11 @@ impl Report {
         self.beside("chat").filter(|chat| chat.is_file())
     }
 
+    /// The process that reports.
+    pub(in super::super) fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub(in super::super) fn session(&self) -> String {
         line(&self.said["session"]["id"], 200).unwrap_or_else(|| format!("pid-{}", self.pid))
     }
@@ -298,6 +303,7 @@ impl Report {
     pub(in super::super) fn listed(&self) -> super::codex::Listed {
         let snapshot = self.snapshot();
         super::codex::Listed {
+            agent: snapshot.agent,
             id: snapshot.session.id,
             name: snapshot.session.name,
             cwd: snapshot.session.cwd,
