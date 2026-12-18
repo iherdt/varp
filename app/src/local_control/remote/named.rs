@@ -135,7 +135,7 @@ pub(super) fn saved(home: &Path) -> Vec<(String, u64)> {
             Some((meta.modified().ok()?, meta.len(), path))
         })
         .collect();
-    there.sort_by(|a, b| b.0.cmp(&a.0));
+    there.sort_by_key(|found| std::cmp::Reverse(found.0));
     there.truncate(MOST);
     let mut now = HashMap::with_capacity(there.len());
     for (modified, size, path) in there {
