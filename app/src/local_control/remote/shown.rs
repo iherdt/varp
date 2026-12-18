@@ -102,15 +102,19 @@ pub(crate) struct Place {
     tab: String,
     /// The pane's id, as text.
     pub(crate) pane: String,
+    /// The agent's id and its name.
+    pub(super) agent: (String, String),
+    /// The file of the conversation, for an agent that reports itself.
+    pub(super) chat: Option<std::path::PathBuf>,
     pub(crate) name: String,
-    session: String,
+    pub(super) session: String,
     /// The folder it runs in.
     pub(crate) cwd: String,
     /// What it is doing, in Claude Code's word. Empty when not known.
     pub(crate) status: String,
     /// When that last changed, in milliseconds since 1970. 0 when not known.
     pub(crate) updated: u64,
-    far: bool,
+    pub(super) far: bool,
 }
 
 impl Place {
@@ -143,7 +147,20 @@ pub(super) fn places(shown: Vec<Shown>) -> Value {
 /// The sessions those panes show. Not for the app's own thread: it looks at
 /// the running processes and may ask other machines.
 pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
-    look(shown, false).places
+    let wanted = Wanted {
+        far: true,
+        named: false,
+    };
+    look(shown, wanted).places
+}
+
+/// How far a look goes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Wanted {
+    /// Also the sessions panes show from other machines: those are asked.
+    pub(crate) far: bool,
+    /// Also the sessions by their name (see `named`).
+    pub(crate) named: bool,
 }
 
 /// What a look at the panes finds.
@@ -154,10 +171,15 @@ pub(crate) struct Found {
     /// kept, here and on the machines the panes are connected to. Empty when
     /// it was not asked for.
     pub(crate) named: HashMap<String, u64>,
+    /// What the look went by: the processes that run, Claude Code's records
+    /// of this Mac, and the agents here that report themselves.
+    pub(super) processes: Processes,
+    pub(super) records: Vec<Record>,
+    pub(super) reports: Vec<live::Report>,
 }
 
-/// [`find`], and with `named` also the sessions by their name (see `named`).
-pub(crate) fn look(shown: Vec<Shown>, named: bool) -> Found {
+/// The sessions the panes show, as far as `wanted` says.
+pub(crate) fn look(shown: Vec<Shown>, wanted: Wanted) -> Found {
     let tmux = sessions::TmuxClients::default();
     let processes = sessions::processes();
     let records = dirs::home_dir()
@@ -174,7 +196,9 @@ pub(crate) fn look(shown: Vec<Shown>, named: bool) -> Found {
             tmux.pane(pid, command)
         });
         if let Some(report) = report {
-            found.push(place(pane.tab, pane.pane, report.listed()));
+            let mut place = place(pane.tab, pane.pane, report.listed());
+            place.chat = report.chat();
+            found.push(place);
             continue;
         }
         let running = codex::running(pane.shell, &pane.title, &processes, |pid, command| {
@@ -192,12 +216,18 @@ pub(crate) fn look(shown: Vec<Shown>, named: bool) -> Found {
             |pid, command| tmux.location(pid, command),
         );
         let far = here.is_none();
-        let Some(record) = here.or_else(|| far_record(&pane, &processes, &mut machines)) else {
+        let there = || match wanted.far {
+            true => far_record(&pane, &processes, &mut machines),
+            false => None,
+        };
+        let Some(record) = here.or_else(there) else {
             continue;
         };
         found.push(Place {
             tab: pane.tab,
             pane: pane.pane,
+            agent: ("claude".to_owned(), "Claude Code".to_owned()),
+            chat: None,
             name: record.name,
             session: record.session,
             cwd: record.cwd,
@@ -207,7 +237,7 @@ pub(crate) fn look(shown: Vec<Shown>, named: bool) -> Found {
         });
     }
     found.extend(codex_places(codex));
-    let named = match named {
+    let named = match wanted.named {
         false => HashMap::new(),
         true => {
             let running =
@@ -235,6 +265,9 @@ pub(crate) fn look(shown: Vec<Shown>, named: bool) -> Found {
     Found {
         places: found,
         named,
+        processes,
+        records,
+        reports,
     }
 }
 
@@ -259,6 +292,8 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
     Place {
         tab,
         pane,
+        agent: (listed.agent.id.into_owned(), listed.agent.name.into_owned()),
+        chat: None,
         name: listed.name,
         session: listed.id,
         cwd: listed.cwd,
