@@ -2308,10 +2308,15 @@ fn arranged_sections(
                         .as_ref(app)
                         .pwd()
                 });
+            let seen = match place {
+                Some(_) => None,
+                None => SessionPlaces::last_active(tab.pane_group.id(), app),
+            };
             TabFacts {
                 index,
                 pinned: tab.pinned,
                 place,
+                seen,
                 folder,
             }
         })
@@ -2447,21 +2452,25 @@ fn render_session_mark(props: &PaneProps<'_>, app: &AppContext) -> Option<Box<dy
     let TypedPane::Terminal(terminal_pane) = &props.typed else {
         return None;
     };
-    if !terminal_pane
+    let place = terminal_pane
         .terminal_view(app)
         .as_ref(app)
         .is_long_running()
-    {
-        return None;
-    }
-    let place = SessionPlaces::of(props.pane_id, app)?;
+        .then(|| SessionPlaces::of(props.pane_id, app))
+        .flatten();
+    // A tab that shows no session says when the one it is named after last
+    // did something.
+    let updated = match place {
+        Some(place) => place.updated,
+        None => Some(SessionPlaces::last_active(props.pane_group_id, app)?),
+    };
     let appearance = Appearance::as_ref(app);
     let theme = appearance.theme();
     let mut mark = Flex::row()
         .with_main_axis_size(MainAxisSize::Min)
         .with_cross_axis_alignment(CrossAxisAlignment::Center)
         .with_spacing(4.);
-    if let Some(updated) = place.updated {
+    if let Some(updated) = updated {
         mark.add_child(
             Text::new_inline(
                 tab_arrangement::age(updated, chrono::Utc::now()),
@@ -2472,6 +2481,23 @@ fn render_session_mark(props: &PaneProps<'_>, app: &AppContext) -> Option<Box<dy
             .finish(),
         );
     }
+    // A pinned row has its pin in this corner.
+    let margin = if props.is_pinned { 12. } else { 0. };
+    let Some(place) = place else {
+        // Where a session has its mark this row has nothing: the times stand
+        // in one column.
+        mark.add_child(
+            ConstrainedBox::new(Empty::new().finish())
+                .with_width(10.)
+                .with_height(10.)
+                .finish(),
+        );
+        return Some(
+            Container::new(mark.finish())
+                .with_margin_right(margin)
+                .finish(),
+        );
+    };
     let (icon, color, size) = if place.is_working() {
         (WarpIcon::ClockLoader, theme.ansi_fg_magenta(), 10.)
     } else {
@@ -2491,8 +2517,6 @@ fn render_session_mark(props: &PaneProps<'_>, app: &AppContext) -> Option<Box<dy
         .with_height(10.)
         .finish(),
     );
-    // A pinned row has its pin in this corner.
-    let margin = if props.is_pinned { 12. } else { 0. };
     Some(
         Container::new(mark.finish())
             .with_margin_right(margin)

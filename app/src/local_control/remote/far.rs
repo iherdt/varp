@@ -426,6 +426,65 @@ pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
     records
 }
 
+/// Prints, for each of the newest conversations kept on the far machine, a
+/// line `==file==` and then every name and every time in the end of its file,
+/// in their order there. (No single quote in here: it is sent inside a pair.)
+const NAMED: &str = r#"ls -t "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null | head -n 2000 | while IFS= read -r f; do echo ==file==; tail -c 262144 "$f" | LC_ALL=C grep -a -o -e "\"customTitle\":\"[^\"]*\"" -e "\"timestamp\":\"20[0-9T:.-]*Z\""; done; echo ==named=="#;
+const NAMED_FILE: &str = "==file==";
+const NAMED_END: &str = "==named==";
+
+/// Reading the ends of some hundred files takes the far machine a moment.
+const NAMED_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// How long the conversations kept on a far machine answer the next question
+/// too: the ones that matter here have ended and do not change, and a session
+/// that runs says for itself when it last did something.
+const NAMED_FRESH: Duration = Duration::from_secs(600);
+const NAMED_AWAY: Duration = Duration::from_secs(120);
+
+/// The names and times in the answer to [`NAMED`]. `None` when the answer is
+/// not whole.
+fn named_found(printed: &str) -> Option<Vec<(String, u64)>> {
+    let (files, _) = printed.rsplit_once(NAMED_END)?;
+    Some(
+        files
+            .split(NAMED_FILE)
+            .filter_map(|file| super::named::said(file.as_bytes()))
+            .filter_map(|said| Some((said.name, said.at?)))
+            .collect(),
+    )
+}
+
+/// The conversations kept on the far machine that carry a name, and when each
+/// session last did something. `None` when the machine does not answer. Asked
+/// again at the earliest after [`NAMED_FRESH`].
+pub(super) fn named(route: &Route) -> Option<Vec<(String, u64)>> {
+    type Known = Vec<(Route, Instant, Option<Vec<(String, u64)>>)>;
+    static KNOWN: Mutex<Known> = Mutex::new(Vec::new());
+    if let Ok(mut known) = KNOWN.lock() {
+        known.retain(|(_, at, found)| {
+            at.elapsed()
+                < if found.is_some() {
+                    NAMED_FRESH
+                } else {
+                    NAMED_AWAY
+                }
+        });
+        if let Some((_, _, found)) = known.iter().find(|(at, _, _)| at == route) {
+            return found.clone();
+        }
+    }
+    let found = reach(route, false, |options, timeout| {
+        printed(ssh_with(route, NAMED, options), timeout.max(NAMED_TIMEOUT)).ok_or(Missing::Machine)
+    })
+    .ok()
+    .and_then(|printed| named_found(&printed));
+    if let Ok(mut known) = KNOWN.lock() {
+        known.push((route.clone(), Instant::now(), found.clone()));
+    }
+    found
+}
+
 /// How long an answer about a far machine's sessions stands: its list for
 /// [`SESSIONS_FRESH`], "it does not answer" for [`SESSIONS_AWAY`].
 fn fresh_for(answered: bool) -> Duration {
@@ -783,6 +842,35 @@ fn open_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_conversations_a_far_machine_lists_are_read_by_name() {
+        let printed = concat!(
+            "==file==\n",
+            "\"timestamp\":\"2026-12-16T10:00:00.000Z\"\n",
+            "\"customTitle\":\"LINKS\"\n",
+            "\"timestamp\":\"2026-12-16T11:00:00.000Z\"\n",
+            "==file==\n",
+            "\"timestamp\":\"2026-12-16T09:00:00.000Z\"\n",
+            "==file==\n",
+            "\"customTitle\":\"NO TIME\"\n",
+            "==file==\n",
+            "\"customTitle\":\"POWER\"\n",
+            "\"timestamp\":\"2026-12-16T10:00:00.000Z\"\n",
+            "==named==\n",
+        );
+        assert_eq!(
+            named_found(printed),
+            Some(vec![
+                ("LINKS".to_owned(), 1_797_418_800_000),
+                ("POWER".to_owned(), 1_797_415_200_000),
+            ])
+        );
+        // An answer that was cut off is none.
+        assert_eq!(named_found("==file==\n\"customTitle\":\"LINKS\"\n"), None);
+        assert_eq!(named_found("==named==\n"), Some(Vec::new()));
+        assert!(!NAMED.contains('\''));
+    }
 
     fn route_of(words: &[&str]) -> Option<Route> {
         Some(Route(words.iter().map(|word| (*word).to_owned()).collect()))
