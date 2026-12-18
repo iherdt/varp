@@ -19,7 +19,7 @@ use crate::workspace::view::remote_ops::RemoteGroupOp;
 type Ctx<'a> = ModelContext<'a, LocalControlBridge>;
 
 /// The operations `handle` answers. `pane.subscribe`, `pane.unsubscribe`,
-/// `agent.*`, `chat.open`, `chat.close`, `chat.earlier`, `sessions`, `watch` and `unwatch` are handled by the
+/// `agent.*`, `chat.open`, `chat.close`, `chat.earlier`, `push.*`, `sessions`, `watch` and `unwatch` are handled by the
 /// connection, which owns their tasks, and so are `pane.resize` and
 /// `pane.restore`, which it undoes when it ends, and `file.put`, whose
 /// unfinished files it removes.
@@ -42,6 +42,11 @@ const OPERATIONS: &[&str] = &[
     "chat.close",
     "chat.earlier",
     "file.put",
+    "push.register",
+    "push.unregister",
+    "push.get",
+    "push.test",
+    "push.seen",
     "sessions",
     "group.collapse",
     "group.expand",
@@ -147,7 +152,7 @@ fn hello() -> Value {
     })
 }
 
-fn gethostname() -> Option<String> {
+pub(super) fn gethostname() -> Option<String> {
     let mut buffer = [0u8; 256];
     // SAFETY: the buffer is valid for its whole length and the call writes at most that much.
     let status = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };

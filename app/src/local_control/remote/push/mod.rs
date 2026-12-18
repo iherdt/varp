@@ -1,0 +1,559 @@
+//! Notifications for a phone: an agent on this Mac asks something, or has
+//! finished.
+//!
+//! A phone that is not connected can only be reached through its maker's push
+//! service, and that takes messages only from whoever holds the phone app's
+//! key. This app does not hold it, and must not: anyone can download it. So
+//! what is to be told is sealed for the one phone (`seal`) and handed to a
+//! relay, which holds the key and passes on what it cannot read. All of it is
+//! described in `protocol/PUSH.md` in the phone app's repository.
+//!
+//! Nothing here runs until a phone has registered itself over the bridge
+//! (`push.register`); the phone's owner turned notifications on there. From
+//! then on the sessions of this Mac are looked at every few seconds:
+//!
+//! - those in a tab of the app, and those in a tmux session of this Mac (they
+//!   go on when no tab shows them). A session a tab shows from another
+//!   machine is that machine's to tell about;
+//! - `watch` says when something is due; `there` says whether the person is
+//!   at the Mac, or at another computer in a terminal on this Mac, and then
+//!   nothing is sent;
+//! - a phone on which the session is open right now (`push.seen`) is not told
+//!   about that session.
+
+mod devices;
+mod seal;
+mod there;
+mod watch;
+mod words;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::runtime::Handle;
+
+use self::devices::{Device, Last};
+use self::watch::{Doing, Due, Watch};
+use self::words::Source;
+use super::agent::now;
+use super::{BridgeSpawner, OpError, OpResult, ops, sessions, shown};
+
+/// How often the sessions are looked at while a phone wants to be told.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a phone's word that a session is open on it is believed.
+const SEEN_FOR: Duration = Duration::from_secs(45);
+
+/// How long the relay has to answer.
+const RELAY_ANSWERS: Duration = Duration::from_secs(20);
+
+/// For how long the relay keeps a message for a phone that cannot be
+/// reached, in seconds. A question is worth telling for as long as the relay
+/// may keep it; that an agent finished, for some hours.
+const ASK_KEPT: u64 = 86_400;
+const DONE_KEPT: u64 = 21_600;
+const TEST_KEPT: u64 = 300;
+
+/// A session that is watched.
+#[derive(Debug, Clone)]
+struct Session {
+    /// Tells it from every other: the agent's id and the session's.
+    key: String,
+    agent: (String, String),
+    id: String,
+    name: String,
+    doing: Option<Doing>,
+    since: u64,
+    /// The tab and the pane that show it, when one does.
+    shown: Option<(String, String)>,
+    words: Source,
+}
+
+/// The pane each phone says its owner is looking at, and since when it said so.
+static SEEN: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
+
+fn looks_at(device: &str, pane: &str) -> bool {
+    SEEN.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|seen| seen.get(device))
+        .is_some_and(|(seen, at)| seen == pane && at.elapsed() < SEEN_FOR)
+}
+
+fn device_of(args: &Value) -> Result<String, OpError> {
+    args["device"]
+        .as_str()
+        .filter(|device| devices::is_id(device))
+        .map(str::to_owned)
+        .ok_or_else(|| OpError::bad_request("device: the phone's id"))
+}
+
+/// The `push.` operations.
+pub(super) async fn op(op: &str, args: &Value) -> OpResult {
+    match op {
+        "push.register" => {
+            let device = Device::from_args(args).map_err(OpError::bad_request)?;
+            let put = tokio::task::spawn_blocking(move || devices::put(device)).await;
+            if !put.unwrap_or(false) {
+                return Err(OpError::new(
+                    "push_failed",
+                    "too many phones are registered with this Mac",
+                ));
+            }
+            Ok(json!({ "host": ops::gethostname() }))
+        }
+        "push.unregister" => {
+            let device = device_of(args)?;
+            let removed = tokio::task::spawn_blocking(move || devices::remove(&device)).await;
+            Ok(json!({ "removed": removed.unwrap_or(false) }))
+        }
+        "push.get" => {
+            let device = device_of(args)?;
+            let found = tokio::task::spawn_blocking(move || devices::get(&device)).await;
+            Ok(match found.ok().flatten() {
+                Some(device) => device.shown(),
+                None => json!({ "registered": false }),
+            })
+        }
+        "push.test" => {
+            let id = device_of(args)?;
+            let found = tokio::task::spawn_blocking(move || devices::get(&id)).await;
+            let device = found.ok().flatten().ok_or_else(|| {
+                OpError::not_found("that phone is not registered: push.register comes first")
+            })?;
+            let message = json!({
+                "v": 1,
+                "id": uuid::Uuid::new_v4().to_string(),
+                "kind": "test",
+                "at": now(),
+                "machine": device.machine,
+                "host": ops::gethostname(),
+            });
+            tell(&device, "test", &message, None, TEST_KEPT)
+                .await
+                .map(|()| json!({}))
+                .map_err(|error| OpError::new("push_failed", error))
+        }
+        "push.seen" => {
+            let device = device_of(args)?;
+            let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+            let seen = seen.get_or_insert_with(HashMap::new);
+            match args["pane"].as_str().filter(|pane| !pane.is_empty()) {
+                Some(pane) => seen.insert(device, (pane.to_owned(), Instant::now())),
+                None => seen.remove(&device),
+            };
+            Ok(json!({}))
+        }
+        other => Err(OpError::new(
+            "unknown_op",
+            format!("unknown operation {other:?}"),
+        )),
+    }
+}
+
+/// Starts the watch. It ends with the runtime, and does nothing while no
+/// phone is registered.
+pub(super) fn start(runtime: &Handle, spawner: BridgeSpawner) {
+    runtime.spawn(run(spawner));
+}
+
+async fn run(spawner: BridgeSpawner) {
+    let mut watch = Watch::default();
+    loop {
+        tokio::time::sleep(LOOK_EVERY).await;
+        let wanted = tokio::task::spawn_blocking(devices::any).await;
+        if !wanted.unwrap_or(false) {
+            // A phone that registers later starts with what is so then.
+            watch = Watch::default();
+            continue;
+        }
+        let Ok(panes) = spawner.spawn(|_, ctx| shown::panes(ctx)).await else {
+            return;
+        };
+        // The watch goes along and comes back: asking who is there asks tmux.
+        let looked = tokio::task::spawn_blocking(move || {
+            let (sessions, processes) = look(panes);
+            let seen: Vec<_> = sessions
+                .iter()
+                .map(|session| (session.key.clone(), session.doing, session.since))
+                .collect();
+            let due = watch.step(now(), &seen, || there::away(&processes));
+            (watch, sessions, due)
+        });
+        let Ok((kept, sessions, due)) = looked.await else {
+            watch = Watch::default();
+            continue;
+        };
+        watch = kept;
+        for due in due {
+            let (key, kind, worked) = match &due {
+                Due::Ask { session } => (session, "ask", None),
+                Due::Done { session, worked } => (session, "done", Some(*worked)),
+            };
+            let Some(session) = sessions.iter().find(|session| session.key == *key) else {
+                continue;
+            };
+            about(session.clone(), kind, worked).await;
+        }
+    }
+}
+
+/// The sessions of this Mac that are watched, and the processes that run.
+fn look(panes: Vec<shown::Shown>) -> (Vec<Session>, sessions::Processes) {
+    let wanted = shown::Wanted {
+        far: false,
+        named: false,
+    };
+    let found = shown::look(panes, wanted);
+    let mut sessions: Vec<Session> = found
+        .places
+        .iter()
+        .filter(|place| !place.far)
+        .map(|place| Session {
+            key: format!("{}:{}", place.agent.0, place.session),
+            agent: place.agent.clone(),
+            id: place.session.clone(),
+            name: place.name.clone(),
+            doing: Doing::of(&place.status),
+            since: place.updated,
+            shown: Some((place.tab().to_owned(), place.pane.clone())),
+            words: match (&place.chat, place.agent.0.as_str()) {
+                (Some(chat), _) => Source::Items(chat.clone()),
+                (None, "claude") => Source::Claude(place.session.clone()),
+                _ => Source::Unknown,
+            },
+        })
+        .collect();
+    // What runs in tmux and is in no tab.
+    let mut known: HashSet<String> = sessions.iter().map(|session| session.key.clone()).collect();
+    let processes = &found.processes;
+    for record in &found.records {
+        let key = format!("claude:{}", record.session);
+        let runs = processes.contains_key(&record.pid)
+            && (!record.tmux.is_empty() || sessions::under_tmux(record.pid, processes));
+        if record.helper || !runs || !known.insert(key.clone()) {
+            continue;
+        }
+        sessions.push(Session {
+            key,
+            agent: ("claude".to_owned(), "Claude Code".to_owned()),
+            id: record.session.clone(),
+            name: record.name.clone(),
+            doing: Doing::of(&record.status),
+            since: record.updated,
+            shown: None,
+            words: Source::Claude(record.session.clone()),
+        });
+    }
+    for report in &found.reports {
+        let listed = report.listed();
+        let key = format!("{}:{}", listed.agent.id, listed.id);
+        if !sessions::under_tmux(report.pid(), processes) || !known.insert(key.clone()) {
+            continue;
+        }
+        sessions.push(Session {
+            key,
+            agent: (listed.agent.id.into_owned(), listed.agent.name.into_owned()),
+            id: listed.id,
+            name: listed.name,
+            doing: Doing::of(listed.status),
+            since: listed.updated,
+            shown: None,
+            words: report.chat().map_or(Source::Unknown, Source::Items),
+        });
+    }
+    (sessions, found.processes)
+}
+
+/// Whether `device` wants to hear this about `session`.
+fn wants(device: &Device, session: &Session, kind: &str, worked: Option<u64>) -> bool {
+    let wanted = match kind {
+        "ask" => device.want.ask,
+        _ => device.want.done && worked.is_some_and(|worked| worked >= device.want.done_after),
+    };
+    let name = match session.name.is_empty() {
+        true => &session.id,
+        false => &session.name,
+    };
+    wanted && !device.muted.contains(name)
+}
+
+/// Tells every phone that wants to hear it.
+async fn about(session: Session, kind: &'static str, worked: Option<u64>) {
+    let Ok(all) = tokio::task::spawn_blocking(devices::all).await else {
+        return;
+    };
+    let phones: Vec<Device> = all
+        .into_iter()
+        .filter(|device| wants(device, &session, kind, worked))
+        .filter(|device| {
+            let open = session
+                .shown
+                .as_ref()
+                .is_some_and(|(_, pane)| looks_at(&device.device, pane));
+            !open
+        })
+        .collect();
+    if phones.is_empty() {
+        return;
+    }
+    let source = session.words.clone();
+    let text = tokio::task::spawn_blocking(move || match kind {
+        "ask" => source.question(),
+        _ => source.answer(),
+    })
+    .await
+    .ok()
+    .flatten();
+    for device in phones {
+        let mut message = json!({
+            "v": 1,
+            "id": uuid::Uuid::new_v4().to_string(),
+            "kind": kind,
+            "at": now(),
+            "machine": device.machine,
+            "host": ops::gethostname(),
+            "agent": { "id": session.agent.0, "name": session.agent.1 },
+            "session": { "id": session.id, "name": session.name },
+        });
+        if let Some((tab, pane)) = &session.shown {
+            message["tab"] = json!(tab);
+            message["pane"] = json!(pane);
+        }
+        if let Some(text) = &text {
+            message["text"] = json!(text);
+        }
+        if let Some(worked) = worked {
+            message["worked"] = json!(worked);
+        }
+        let kept = if kind == "ask" { ASK_KEPT } else { DONE_KEPT };
+        let collapse = collapse(&device, &session.key);
+        if let Err(error) = tell(&device, kind, &message, Some(collapse), kept).await {
+            log::info!("a notification did not go out: {error}");
+        }
+    }
+}
+
+/// What makes a later notification about a session take the place of the one
+/// before it on that phone. It says nothing to anyone who has not the
+/// phone's key.
+fn collapse(device: &Device, session: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(device.key.as_bytes());
+    hash.update([0]);
+    hash.update(session.as_bytes());
+    hash.finalize()
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Seals `message` for the phone and hands it to the relay. The error says
+/// what went wrong, in words a person can read.
+async fn tell(
+    device: &Device,
+    kind: &str,
+    message: &Value,
+    collapse: Option<String>,
+    kept: u64,
+) -> Result<(), String> {
+    let result = hand_over(device, message, collapse, kept).await;
+    let last = Last {
+        at: now(),
+        kind: kind.to_owned(),
+        ok: result.is_ok(),
+        error: result.as_ref().err().map(|(_, error)| error.clone()),
+    };
+    let id = device.device.clone();
+    // An address the relay no longer passes on to is of no use: the phone
+    // sees that it is not registered and registers again.
+    let forget = matches!(&result, Err((true, _)));
+    let _ = tokio::task::spawn_blocking(move || match forget {
+        true => drop(devices::remove(&id)),
+        false => devices::told(&id, last),
+    })
+    .await;
+    result.map_err(|(_, error)| error)
+}
+
+/// The error is whether the address is of no use any more, and what the
+/// relay said.
+async fn hand_over(
+    device: &Device,
+    message: &Value,
+    collapse: Option<String>,
+    kept: u64,
+) -> Result<(), (bool, String)> {
+    let failed = |text: &str| (false, text.to_owned());
+    let key = device
+        .key()
+        .ok_or_else(|| failed("the phone's key is not one"))?;
+    let data = seal::seal(&key, message.to_string().as_bytes())
+        .ok_or_else(|| failed("the message could not be sealed"))?;
+    let mut body = json!({ "to": device.address, "data": data, "ttl": kept });
+    if let Some(collapse) = collapse {
+        body["collapse"] = json!(collapse);
+    }
+    static CLIENT: OnceLock<http_client::Client> = OnceLock::new();
+    let client = CLIENT.get_or_init(http_client::Client::new_external);
+    let request = client
+        .post(format!("{}/v1/send", device.relay))
+        .timeout(RELAY_ANSWERS)
+        .json(&body)
+        .send();
+    let response = request
+        .await
+        .map_err(|_| failed("the relay could not be reached"))?;
+    let status = response.status().as_u16();
+    if status == 200 {
+        return Ok(());
+    }
+    let said: Value = response.json().await.unwrap_or_default();
+    let word = said["error"].as_str().unwrap_or_default();
+    Err(match word {
+        "gone" => (true, "the phone no longer takes notifications".to_owned()),
+        "expired" | "bad_address" => (true, "the phone's address is no longer good".to_owned()),
+        "rate" => failed("too many notifications at once"),
+        "too_large" => failed("the message was too long"),
+        "upstream" => {
+            let reason = said["reason"].as_str().filter(|reason| !reason.is_empty());
+            let reason = reason.map_or(String::new(), |reason| format!(" ({reason})"));
+            (false, format!("the push service did not take it{reason}"))
+        }
+        _ => (false, format!("the relay answered {status}")),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(want: (bool, bool, u64), muted: &[&str]) -> Device {
+        Device {
+            device: "d".to_owned(),
+            name: String::new(),
+            machine: "M".to_owned(),
+            relay: "https://push.example".to_owned(),
+            address: "v1.a".to_owned(),
+            expires: 0,
+            key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+            want: devices::Want {
+                ask: want.0,
+                done: want.1,
+                done_after: want.2,
+            },
+            muted: muted.iter().map(|name| (*name).to_owned()).collect(),
+            last: None,
+        }
+    }
+
+    fn session(name: &str) -> Session {
+        Session {
+            key: "claude:s-1".to_owned(),
+            agent: ("claude".to_owned(), "Claude Code".to_owned()),
+            id: "s-1".to_owned(),
+            name: name.to_owned(),
+            doing: None,
+            since: 0,
+            shown: None,
+            words: Source::Unknown,
+        }
+    }
+
+    #[test]
+    fn a_phone_hears_what_it_wants() {
+        let both = device((true, true, 60), &[]);
+        assert!(wants(&both, &session("API"), "ask", None));
+        assert!(wants(&both, &session("API"), "done", Some(60)));
+        assert!(!wants(&both, &session("API"), "done", Some(59)));
+        assert!(!wants(
+            &device((false, true, 0), &[]),
+            &session("API"),
+            "ask",
+            None
+        ));
+        assert!(!wants(
+            &device((true, false, 0), &[]),
+            &session("API"),
+            "done",
+            Some(900)
+        ));
+        // A muted session, by its name, and by its id when it has none.
+        assert!(!wants(
+            &device((true, true, 0), &["API"]),
+            &session("API"),
+            "ask",
+            None
+        ));
+        assert!(wants(
+            &device((true, true, 0), &["API"]),
+            &session("DOCS"),
+            "ask",
+            None
+        ));
+        assert!(!wants(
+            &device((true, true, 0), &["s-1"]),
+            &session(""),
+            "ask",
+            None
+        ));
+    }
+
+    /// Against a relay on this Mac (`node relay/test/local.mjs` in the phone app's
+    /// repository), with an address that relay gave out:
+    /// `VARP_PUSH_RELAY=http://127.0.0.1:18941 VARP_PUSH_ADDRESS=v1.… cargo test -p warp --lib
+    /// reaches_the_relay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_message_reaches_the_relay() {
+        let mut phone = device((true, true, 0), &[]);
+        phone.relay = std::env::var("VARP_PUSH_RELAY").expect("VARP_PUSH_RELAY");
+        phone.address = std::env::var("VARP_PUSH_ADDRESS").expect("VARP_PUSH_ADDRESS");
+        let message = json!({
+            "v": 1, "id": "live", "kind": "ask", "at": now(), "machine": "M", "host": "studio",
+            "agent": { "id": "claude", "name": "Claude Code" },
+            "session": { "id": "s-1", "name": "API" },
+            "text": "Which of the two drafts?",
+        });
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let sent = runtime.block_on(hand_over(&phone, &message, Some("c0ffee".to_owned()), 60));
+        assert_eq!(sent, Ok(()));
+        phone.address = "v1.nothing".to_owned();
+        let refused = runtime.block_on(hand_over(&phone, &message, None, 60));
+        println!("{refused:?}");
+        assert!(matches!(refused, Err((true, _))));
+        phone.relay = "http://127.0.0.1:9".to_owned();
+        let unreachable = runtime.block_on(hand_over(&phone, &message, None, 60));
+        println!("{unreachable:?}");
+        assert!(matches!(unreachable, Err((false, _))));
+    }
+
+    #[test]
+    fn a_later_notification_takes_the_place_of_the_one_before() {
+        let phone = device((true, true, 0), &[]);
+        let one = collapse(&phone, "claude:s-1");
+        assert_eq!(one, collapse(&phone, "claude:s-1"));
+        assert_ne!(one, collapse(&phone, "claude:s-2"));
+        assert_eq!(one.len(), 32);
+        assert!(one.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!one.contains("s-1"));
+    }
+
+    #[test]
+    fn a_phone_that_looks_at_a_pane_says_so_for_a_while() {
+        let seen = |device: &str, pane: Option<&str>| {
+            let args = json!({ "device": device, "pane": pane });
+            futures_lite::future::block_on(op("push.seen", &args)).expect("answered");
+        };
+        seen("phone-a", Some("7"));
+        assert!(looks_at("phone-a", "7"));
+        assert!(!looks_at("phone-a", "8"));
+        assert!(!looks_at("phone-b", "7"));
+        seen("phone-a", None);
+        assert!(!looks_at("phone-a", "7"));
+    }
+}

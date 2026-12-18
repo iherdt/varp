@@ -171,8 +171,12 @@ impl SessionPlaces {
             self.looking = true;
             let panes = shown::panes(ctx);
             let named = shown::named_tabs(ctx);
+            let wanted = shown::Wanted {
+                far: true,
+                named: true,
+            };
             ctx.spawn(
-                async move { tokio::task::spawn_blocking(move || shown::look(panes, true)).await },
+                async move { tokio::task::spawn_blocking(move || shown::look(panes, wanted)).await },
                 move |me, found, ctx| {
                     if let Ok(found) = found {
                         me.last_active = last_active(&named, &found);
