@@ -18,7 +18,17 @@ fn session(index: usize, status: &str, ago: Option<Duration>, folder: &str) -> T
             status: status.to_owned(),
             updated: ago.map(|ago| (noon() - ago).with_timezone(&Utc)),
         }),
+        seen: None,
         folder: Some(folder.to_owned()),
+    }
+}
+
+/// A tab that shows no session and is named after one that last did
+/// something `ago`.
+fn named(index: usize, ago: Duration) -> TabFacts {
+    TabFacts {
+        seen: Some((noon() - ago).with_timezone(&Utc)),
+        ..shell(index, Some("/a"))
     }
 }
 
@@ -27,6 +37,7 @@ fn shell(index: usize, folder: Option<&str>) -> TabFacts {
         index,
         pinned: false,
         place: None,
+        seen: None,
         folder: folder.map(str::to_owned),
     }
 }
@@ -148,4 +159,35 @@ fn ages_are_short() {
     assert_eq!(of(Duration::hours(23)), "23h");
     assert_eq!(of(Duration::days(3)), "3d");
     assert_eq!(of(-Duration::hours(1)), "now");
+}
+
+#[test]
+fn tabs_without_a_session_go_by_the_session_they_are_named_after() {
+    let tabs = vec![
+        shell(0, Some("/a")),
+        named(1, Duration::days(3)),
+        session(2, "idle", Some(Duration::hours(30)), "/a"),
+        named(3, Duration::minutes(5)),
+        shell(4, Some("/a")),
+        named(5, Duration::hours(2)),
+    ];
+    // They stay under their own heading, the latest on top, and those about
+    // which nothing is known after them in tab order.
+    assert_eq!(
+        shown(tabs, VerticalTabsArrangement::Date),
+        expect(&[("Yesterday", &[2]), ("No session", &[3, 5, 1, 0, 4])])
+    );
+}
+
+#[test]
+fn in_a_folder_they_are_sorted_with_the_sessions() {
+    let tabs = vec![
+        named(0, Duration::days(3)),
+        session(1, "idle", Some(Duration::hours(30)), "/a"),
+        named(2, Duration::minutes(5)),
+    ];
+    assert_eq!(
+        shown(tabs, VerticalTabsArrangement::Folder),
+        expect(&[("/a", &[2, 1, 0])])
+    );
 }
