@@ -509,11 +509,15 @@ async fn handle_request(
             let again = tasks.sessions_again.clone();
             tasks.sessions = Some(tokio::spawn(async move {
                 loop {
-                    let Ok(panes) = spawner.spawn(|_, ctx| shown::panes(ctx)).await else {
+                    let asked = spawner
+                        .spawn(|_, ctx| (shown::panes(ctx), shown::named_tabs(ctx)))
+                        .await;
+                    let Ok((panes, named)) = asked else {
                         return;
                     };
-                    let Ok(found) = tokio::task::spawn_blocking(move || shown::places(panes)).await
-                    else {
+                    let looked =
+                        tokio::task::spawn_blocking(move || shown::places(panes, named)).await;
+                    let Ok(found) = looked else {
                         return;
                     };
                     if out_tx
