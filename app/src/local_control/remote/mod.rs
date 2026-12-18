@@ -42,6 +42,7 @@ mod chat;
 mod far;
 mod files;
 mod mirror;
+mod named;
 mod ops;
 mod sessions;
 pub(crate) mod shown;

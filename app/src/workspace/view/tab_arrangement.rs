@@ -21,6 +21,9 @@ pub(super) struct TabFacts {
     pub pinned: bool,
     /// The session the tab shows.
     pub place: Option<SessionPlace>,
+    /// For a tab that shows none: when the session it is named after last
+    /// did something.
+    pub seen: Option<DateTime<Utc>>,
     /// Where the session runs, else where the tab's shell is.
     pub folder: Option<String>,
 }
@@ -67,8 +70,11 @@ pub(super) fn sections(
         .collect();
     tabs.retain(|tab| !tab.pinned);
     // The one that did something last comes first. The sort is stable, so tabs
-    // without a session keep their order.
-    let updated = |tab: &TabFacts| tab.place.as_ref().and_then(|place| place.updated);
+    // about which nothing is known keep their order.
+    let updated = |tab: &TabFacts| match &tab.place {
+        Some(place) => place.updated,
+        None => tab.seen,
+    };
     tabs.sort_by_key(|tab| std::cmp::Reverse(updated(tab)));
 
     let mut found: HashMap<String, Vec<usize>> = HashMap::new();
