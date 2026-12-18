@@ -6,15 +6,19 @@
 //! connected to another machine asking that machine. So it is looked for only
 //! while the panel is set to something that needs it, and off the app's own
 //! thread.
+//!
+//! A tab that shows no session may carry the name of one that has ended, or
+//! that runs where the tab does not show it. For such a tab the look also
+//! says when that session last did something (`last_active`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use settings::Setting as _;
 use warpui::r#async::Timer;
 use warpui::windowing::WindowManager;
-use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
+use warpui::{AppContext, Entity, EntityId, ModelContext, SingletonEntity};
 
 use crate::pane_group::PaneId;
 use crate::workspace::tab_settings::{
@@ -89,6 +93,9 @@ impl SessionPlace {
 pub struct SessionPlaces {
     /// By the pane's id as text.
     places: HashMap<String, SessionPlace>,
+    /// By the tab's id as text, for a named tab none of whose panes shows a
+    /// session: when the session of that name last did something.
+    last_active: HashMap<String, DateTime<Utc>>,
     /// Whether a look has come back since they were last needed.
     known: bool,
     /// Whether a look, or the wait for the next one, is under way.
@@ -115,6 +122,7 @@ impl SessionPlaces {
         });
         let mut me = Self {
             places: HashMap::new(),
+            last_active: HashMap::new(),
             known: false,
             looking: false,
         };
@@ -134,6 +142,15 @@ impl SessionPlaces {
         Self::as_ref(app).places.get(&pane_id.to_string())
     }
 
+    /// When the session `tab` is named after last did something, for a tab
+    /// that shows none. `tab` is the id of the tab's pane group.
+    pub fn last_active(tab: EntityId, app: &AppContext) -> Option<DateTime<Utc>> {
+        if !app.has_singleton_model::<Self>() {
+            return None;
+        }
+        Self::as_ref(app).last_active.get(&tab.to_string()).copied()
+    }
+
     fn look(&mut self, ctx: &mut ModelContext<Self>) {
         if self.looking {
             return;
@@ -142,6 +159,7 @@ impl SessionPlaces {
             if self.known {
                 self.known = false;
                 self.places.clear();
+                self.last_active.clear();
                 ctx.notify();
             }
             return;
@@ -152,11 +170,14 @@ impl SessionPlaces {
 
             self.looking = true;
             let panes = shown::panes(ctx);
+            let named = shown::named_tabs(ctx);
             ctx.spawn(
-                async move { tokio::task::spawn_blocking(move || shown::find(panes)).await },
-                |me, found, ctx| {
+                async move { tokio::task::spawn_blocking(move || shown::look(panes, true)).await },
+                move |me, found, ctx| {
                     if let Ok(found) = found {
+                        me.last_active = last_active(&named, &found);
                         me.places = found
+                            .places
                             .into_iter()
                             .map(|place| {
                                 let updated = i64::try_from(place.updated)
@@ -215,9 +236,28 @@ impl SessionPlaces {
     pub fn new_for_test() -> Self {
         Self {
             places: HashMap::new(),
+            last_active: HashMap::new(),
             known: false,
             // Never looks by itself.
             looking: true,
         }
     }
+}
+
+/// For every named tab that shows no session: when the session of its name
+/// last did something, where that is known.
+#[cfg(all(feature = "local_fs", unix))]
+fn last_active(
+    named: &[(String, String)],
+    found: &crate::local_control::shown::Found,
+) -> HashMap<String, DateTime<Utc>> {
+    let showing: HashSet<&str> = found.places.iter().map(|place| place.tab()).collect();
+    named
+        .iter()
+        .filter(|(tab, _)| !showing.contains(tab.as_str()))
+        .filter_map(|(tab, name)| {
+            let at = i64::try_from(*found.named.get(name)?).ok()?;
+            Some((tab.clone(), DateTime::from_timestamp_millis(at)?))
+        })
+        .collect()
 }
