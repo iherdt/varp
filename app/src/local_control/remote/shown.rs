@@ -12,12 +12,15 @@
 //! connected to another machine, that machine's records are asked for once
 //! (`far::sessions`), however many panes show sessions there.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use warpui::AppContext;
 
 use super::agent::{codex, live};
 use super::far::{self, Route};
 use super::mirror;
+use super::named;
 use super::sessions::{self, Processes, Record};
 use crate::workspace::Workspace;
 
@@ -69,6 +72,31 @@ pub(crate) fn panes(ctx: &AppContext) -> Vec<Shown> {
     found
 }
 
+/// The tabs that carry a name somebody gave them: the tab's id as text, and
+/// the name.
+pub(crate) fn named_tabs(ctx: &AppContext) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for window_id in ctx.window_ids().collect::<Vec<_>>() {
+        let Some(workspace) = ctx
+            .views_of_type::<Workspace>(window_id)
+            .and_then(|workspaces| workspaces.into_iter().next())
+        else {
+            continue;
+        };
+        found.extend(workspace.read(ctx, |workspace, ctx| {
+            workspace
+                .tabs
+                .iter()
+                .filter_map(|tab| {
+                    let name = tab.pane_group.as_ref(ctx).custom_title(ctx)?;
+                    Some((tab.pane_group.id().to_string(), name))
+                })
+                .collect::<Vec<_>>()
+        }));
+    }
+    found
+}
+
 /// The session a pane shows.
 pub(crate) struct Place {
     tab: String,
@@ -83,6 +111,13 @@ pub(crate) struct Place {
     /// When that last changed, in milliseconds since 1970. 0 when not known.
     pub(crate) updated: u64,
     far: bool,
+}
+
+impl Place {
+    /// The id of the tab the pane is in, as text.
+    pub(crate) fn tab(&self) -> &str {
+        &self.tab
+    }
 }
 
 /// [`find`], as the answer to a client.
@@ -108,6 +143,21 @@ pub(super) fn places(shown: Vec<Shown>) -> Value {
 /// The sessions those panes show. Not for the app's own thread: it looks at
 /// the running processes and may ask other machines.
 pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
+    look(shown, false).places
+}
+
+/// What a look at the panes finds.
+pub(crate) struct Found {
+    pub(crate) places: Vec<Place>,
+    /// When the session of each name last did something, in milliseconds
+    /// since 1970: the sessions that run and the conversations that are
+    /// kept, here and on the machines the panes are connected to. Empty when
+    /// it was not asked for.
+    pub(crate) named: HashMap<String, u64>,
+}
+
+/// [`find`], and with `named` also the sessions by their name (see `named`).
+pub(crate) fn look(shown: Vec<Shown>, named: bool) -> Found {
     let tmux = sessions::TmuxClients::default();
     let processes = sessions::processes();
     let records = dirs::home_dir()
@@ -157,7 +207,35 @@ pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
         });
     }
     found.extend(codex_places(codex));
-    found
+    let named = match named {
+        false => HashMap::new(),
+        true => {
+            let running =
+                |record: &Record| (!record.helper).then(|| (record.name.clone(), record.updated));
+            let mut all: Vec<(String, u64)> = records.iter().filter_map(running).collect();
+            all.extend(reports.iter().map(|report| {
+                let listed = report.listed();
+                (listed.name, listed.updated)
+            }));
+            all.extend(
+                found
+                    .iter()
+                    .map(|place| (place.name.clone(), place.updated)),
+            );
+            if let Some(home) = dirs::home_dir() {
+                all.extend(named::saved(&home));
+            }
+            for (route, records) in &machines {
+                all.extend(records.iter().flatten().filter_map(running));
+                all.extend(far::named(route).unwrap_or_default());
+            }
+            named::newest(all)
+        }
+    };
+    Found {
+        places: found,
+        named,
+    }
 }
 
 /// The conversations of the panes in which Codex runs.
