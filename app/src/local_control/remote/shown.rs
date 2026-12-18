@@ -124,9 +124,24 @@ impl Place {
     }
 }
 
-/// [`find`], as the answer to a client.
-pub(super) fn places(shown: Vec<Shown>) -> Value {
-    let sessions = find(shown)
+/// Not for the app's own thread: it looks at the running processes and may
+/// ask other machines.
+///
+/// What the panes show, as the answer to a client: the sessions, and for
+/// every tab of `named` (a tab's id and its name) that shows none, when the
+/// session of that name last did something.
+pub(super) fn places(shown: Vec<Shown>, named: Vec<(String, String)>) -> Value {
+    let wanted = Wanted {
+        far: true,
+        named: true,
+    };
+    let found = look(shown, wanted);
+    let resting = resting(&named, &found)
+        .into_iter()
+        .map(|(tab, updated)| json!({ "tab": tab, "updated": updated }))
+        .collect::<Vec<_>>();
+    let sessions = found
+        .places
         .into_iter()
         .map(|place| {
             json!({
@@ -141,17 +156,19 @@ pub(super) fn places(shown: Vec<Shown>) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    json!({ "sessions": sessions })
+    json!({ "sessions": sessions, "named": resting })
 }
 
-/// The sessions those panes show. Not for the app's own thread: it looks at
-/// the running processes and may ask other machines.
-pub(crate) fn find(shown: Vec<Shown>) -> Vec<Place> {
-    let wanted = Wanted {
-        far: true,
-        named: false,
-    };
-    look(shown, wanted).places
+/// For every named tab that shows no session: when the session of its name
+/// last did something (milliseconds since 1970), where that is known.
+pub(crate) fn resting(named: &[(String, String)], found: &Found) -> Vec<(String, u64)> {
+    let showing: std::collections::HashSet<&str> =
+        found.places.iter().map(|place| place.tab()).collect();
+    named
+        .iter()
+        .filter(|(tab, _)| !showing.contains(tab.as_str()))
+        .filter_map(|(tab, name)| Some((tab.clone(), *found.named.get(name)?)))
+        .collect()
 }
 
 /// How far a look goes.

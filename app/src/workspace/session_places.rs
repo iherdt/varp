@@ -11,7 +11,7 @@
 //! that runs where the tab does not show it. For such a tab the look also
 //! says when that session last did something (`last_active`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -255,13 +255,11 @@ fn last_active(
     named: &[(String, String)],
     found: &crate::local_control::shown::Found,
 ) -> HashMap<String, DateTime<Utc>> {
-    let showing: HashSet<&str> = found.places.iter().map(|place| place.tab()).collect();
-    named
-        .iter()
-        .filter(|(tab, _)| !showing.contains(tab.as_str()))
-        .filter_map(|(tab, name)| {
-            let at = i64::try_from(*found.named.get(name)?).ok()?;
-            Some((tab.clone(), DateTime::from_timestamp_millis(at)?))
+    crate::local_control::shown::resting(named, found)
+        .into_iter()
+        .filter_map(|(tab, at)| {
+            let at = i64::try_from(at).ok()?;
+            Some((tab, DateTime::from_timestamp_millis(at)?))
         })
         .collect()
 }
