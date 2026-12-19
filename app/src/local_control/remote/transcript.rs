@@ -679,6 +679,9 @@ impl Reader {
 
     fn read(&mut self, entry: &Value) -> Vec<Value> {
         let kind = entry["type"].as_str().unwrap_or_default();
+        if kind == "attachment" {
+            return queued(entry);
+        }
         if !matches!(kind, "user" | "assistant") || entry["isSidechain"].as_bool() == Some(true) {
             return Vec::new();
         }
@@ -789,6 +792,33 @@ fn starts_a_turn(entry: &Value) -> bool {
         return text.starts_with("<local-command-caveat>");
     }
     true
+}
+
+/// A message the person sent while Claude was at work. Claude Code keeps it
+/// as an attachment to the step it came in with, not as a message of its own.
+fn queued(entry: &Value) -> Vec<Value> {
+    let attachment = &entry["attachment"];
+    if attachment["type"] != "queued_command"
+        || entry["isSidechain"].as_bool() == Some(true)
+        || attachment["commandMode"].as_str().is_some_and(|mode| mode != "prompt")
+    {
+        return Vec::new();
+    }
+    let id = entry["uuid"].as_str().unwrap_or_default();
+    let prompt = &attachment["prompt"];
+    if let Some(text) = prompt.as_str() {
+        return user_text(id, text, 0);
+    }
+    let mut texts: Vec<&str> = Vec::new();
+    let mut images = 0;
+    for block in prompt.as_array().map(Vec::as_slice).unwrap_or_default() {
+        match block["type"].as_str() {
+            Some("text") => texts.push(block["text"].as_str().unwrap_or_default()),
+            Some("image") => images += 1,
+            _ => {}
+        }
+    }
+    user_text(id, &texts.join("\n\n"), images)
 }
 
 /// What the person typed, without what Claude Code wraps around it.
@@ -1104,6 +1134,27 @@ mod tests {
         let mut side = user(json!("from a helper agent"));
         side["isSidechain"] = json!(true);
         assert!(items(&mut reader, side).is_empty());
+        let sent_meanwhile = |prompt: Value, mode: &str| {
+            json!({"type": "attachment", "uuid": "q1", "attachment": {
+                "type": "queued_command", "prompt": prompt, "commandMode": mode}})
+        };
+        assert_eq!(
+            items(&mut reader, sent_meanwhile(json!("also this"), "prompt")),
+            vec![json!({"t": "user", "id": "q1", "text": "also this"})]
+        );
+        assert_eq!(
+            items(
+                &mut reader,
+                sent_meanwhile(json!([{"type": "image"}, {"type": "text", "text": "and this"}]), "prompt")
+            ),
+            vec![json!({"t": "user", "id": "q1", "text": "and this", "images": 1})]
+        );
+        assert!(items(&mut reader, sent_meanwhile(json!("ls"), "bash")).is_empty());
+        assert!(items(
+            &mut reader,
+            json!({"type": "attachment", "uuid": "a1", "attachment": {"type": "todo_reminder"}})
+        )
+        .is_empty());
     }
 
     #[test]
