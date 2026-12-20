@@ -345,3 +345,13 @@ fn a_draft_under_a_long_name() {
     let rows: Vec<String> = rows.lines().map(str::to_owned).collect();
     assert_eq!(draft(&rows), "not yet");
 }
+
+#[test]
+fn a_question_of_the_agents_own() {
+    let found = question(&rows!("ask_own"), 46);
+    assert_eq!(found.title, "Ask · Banner test");
+    assert_eq!(found.text, "Second banner test: pick either one (in the app is fine).");
+    let choices: Vec<_> = found.choices.iter().map(|choice| (choice.id, choice.text.as_str())).collect();
+    assert_eq!(choices, [(1, "Red · First choice."), (2, "Yellow · Second choice.")]);
+    assert_eq!(found.selected, 1);
+}
