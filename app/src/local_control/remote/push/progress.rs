@@ -138,6 +138,11 @@ impl Progress {
     }
 
     fn line(&mut self, line: &str, now: bool) {
+        // A far conversation's earlier lines come with their place in front: "123\t{…}".
+        let line = match line.split_once('\t') {
+            Some((place, rest)) if !place.is_empty() && place.bytes().all(|byte| byte.is_ascii_digit()) => rest,
+            _ => line,
+        };
         // Most lines say nothing that is shown: those are not parsed.
         let user = line.contains("\"type\":\"user\"");
         if !user && !line.contains("\"tool_use\"") && !line.contains("\"model\"") {
@@ -411,6 +416,20 @@ mod tests {
         let sealed = serde_json::to_string(&progress.shown("done", Some("Both are in out/.".to_owned()), "mini")).unwrap();
         assert!(sealed.contains("\"answer\":\"Both are in out/.\""));
         assert!(!sealed.contains("question"));
+    }
+
+    #[test]
+    fn a_far_copy_asked_before_it_began_still_offers_the_answers() {
+        // A far copy's earlier lines carry their place in front; the question was asked
+        // before the copy was made.
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("feed");
+        let asked = tool("AskUserQuestion", serde_json::json!({ "questions": [{ "question": "Which tree?",
+            "options": [{ "label": "Maple" }, { "label": "Birch" }] }] }));
+        std::fs::write(&path, format!("0\t{{\"varp\":\"start\"}}\n5123\t{asked}\n{{\"varp\":\"history\"}}\n")).unwrap();
+        let mut progress = Progress::of(path.clone());
+        progress.read();
+        assert_eq!(progress.shown("asking", None, "mini").choices, vec!["Maple", "Birch"]);
     }
 
     #[test]
