@@ -47,6 +47,8 @@ pub(super) struct Progress {
     step: Option<String>,
     model: Option<String>,
     choices: Vec<String>,
+    /// The id of the question's tool call: its result is the answer.
+    asked: Option<String>,
 }
 
 /// What the activity shows, sealed for the phone.
@@ -85,6 +87,7 @@ impl Progress {
             step: None,
             model: None,
             choices: Vec::new(),
+            asked: None,
         }
     }
 
@@ -121,6 +124,19 @@ impl Progress {
         }
     }
 
+    /// Whether a user line answers the question or is a new message, not only the result of
+    /// another tool call.
+    fn ends_question(&self, content: &Value) -> bool {
+        let Some(parts) = content.as_array() else {
+            return true;
+        };
+        parts.iter().any(|part| {
+            part["type"] != "tool_result"
+                || self.asked.is_none()
+                || part["tool_use_id"].as_str() == self.asked.as_deref()
+        })
+    }
+
     fn line(&mut self, line: &str, now: bool) {
         // Most lines say nothing that is shown: those are not parsed.
         let user = line.contains("\"type\":\"user\"");
@@ -132,9 +148,11 @@ impl Progress {
         };
         let message = &value["message"];
         if message["role"] != "assistant" {
-            if now && message["role"] == "user" && value["type"] == "user" {
-                // An answer or a new message ends the question's answers.
+            if now && message["role"] == "user" && value["type"] == "user" && self.ends_question(&message["content"]) {
+                // An answer or a new message ends the question's answers. The results of
+                // other calls made alongside the question do not.
                 self.choices.clear();
+                self.asked = None;
             }
             return;
         }
@@ -198,6 +216,7 @@ impl Progress {
                         .collect();
                 }
                 "AskUserQuestion" => {
+                    self.asked = part["id"].as_str().map(str::to_owned);
                     let first = &input["questions"][0];
                     self.choices = first["options"]
                         .as_array()
@@ -377,6 +396,15 @@ mod tests {
         assert_eq!(shown.question.as_deref(), Some("Which draft?"));
         assert_eq!(shown.choices, vec!["First", "Second", "Third"]);
         assert!(progress.shown("working", None, "mini").choices.is_empty());
+        // The result of a call made alongside the question leaves its answers.
+        file.write_all(line(serde_json::json!({ "type": "user", "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "other", "content": "ready" }] } })).as_bytes()).unwrap();
+        progress.read();
+        assert_eq!(progress.shown("asking", None, "mini").choices, vec!["First", "Second", "Third"]);
+        file.write_all(line(serde_json::json!({ "type": "user", "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "t", "content": "First" }] } })).as_bytes()).unwrap();
+        progress.read();
+        assert!(progress.shown("asking", None, "mini").choices.is_empty());
         file.write_all(line(serde_json::json!({ "type": "user", "message": { "role": "user", "content": "First" } })).as_bytes()).unwrap();
         progress.read();
         assert!(progress.shown("asking", None, "mini").choices.is_empty());
