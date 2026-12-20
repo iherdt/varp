@@ -67,6 +67,9 @@ struct State {
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
+/// The bridge's runtime, where the server and its sessions live.
+static RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -203,8 +206,13 @@ pub fn remove_phone(key: &str) -> Result<(), String> {
         state.live = kept;
         ended
     };
+    // Called from Settings on the app's main thread too, which has no tokio
+    // runtime: the sessions are ended on the bridge's.
+    let Some(runtime) = tokio::runtime::Handle::try_current().ok().or_else(|| RUNTIME.get().cloned()) else {
+        return Ok(());
+    };
     for (_, handle) in ended {
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             let _ = handle
                 .disconnect(russh::Disconnect::ByApplication, "removed".into(), "en".into())
                 .await;
@@ -220,6 +228,7 @@ pub(super) fn start(
     spawner: super::BridgeSpawner,
 ) {
     notice::set(spawner);
+    let _ = RUNTIME.set(runtime.clone());
     let Some(folder) = store::folder() else {
         state().listening = Some(Err("no home folder".into()));
         return;
@@ -283,6 +292,7 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
         });
         (receiver, expires)
     };
+    log::info!("pairing: \u{201c}{name}\u{201d} showed the code and waits");
     notice::tell(notice::Notice::Asking(name.clone()));
     // The person gets the rest of the code's three minutes and one more.
     let wait = expires
@@ -299,6 +309,7 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
         state.request = None;
         state.invite = None;
     }
+    log::info!("pairing: the person answered {answer:?}");
     match answer {
         Answer::Allow => {}
         Answer::Deny => return fail("denied"),
@@ -309,7 +320,10 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
         .and_then(|folder| store::add(&folder, &phone_key, &name));
     match saved {
         Ok(()) => {
+            log::info!("pairing: \u{201c}{name}\u{201d} is paired");
             notice::tell(notice::Notice::Paired(name.clone()));
+            // Tests never reach real phones.
+            #[cfg(not(test))]
             super::push::paired(&name);
             serde_json::json!({ "ok": true, "mac": mac_name() }).to_string()
         }
