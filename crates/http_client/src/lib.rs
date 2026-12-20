@@ -311,9 +311,12 @@ impl Client {
         })
     }
 
+    /// Varp: the client ID, version and OS headers go to Warp's own servers
+    /// only, not to GitHub, npm or any other host (and a build without Warp's
+    /// servers sends them nowhere).
     #[cfg(not(target_family = "wasm"))]
-    fn include_warp_http_headers<U: IntoUrl + Clone>(_url: U) -> bool {
-        true
+    fn include_warp_http_headers<U: IntoUrl + Clone>(url: U) -> bool {
+        url.into_url().is_ok_and(|url| is_warp_server_origin(&url))
     }
 
     fn add_warp_http_headers(mut builder: RequestBuilder) -> RequestBuilder {
