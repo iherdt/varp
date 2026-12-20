@@ -253,6 +253,8 @@ impl SettingsWidget for PhoneWidget {
             appearance,
             "Follow and answer your coding agents from the Varp app on your iPhone. The phone \
              connects to Varp itself, over your network or VPN; Remote Login is not needed. \
+             On the same network, the phone finds this Mac by itself: pick it there, then click \
+             here the code the phone shows. Or click Pair a phone and scan the code. \
              Pair only phones you own: a paired phone can type into your terminals."
                 .to_owned(),
         ));
