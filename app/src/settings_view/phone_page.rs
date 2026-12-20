@@ -1,0 +1,371 @@
+//! Settings > Phone: pairing a phone with this Mac by a code, and the phones
+//! that are paired (Varp; see `local_control::remote::phone`).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
+
+use pathfinder_color::ColorU;
+use warp_core::ui::appearance::Appearance;
+use warpui::elements::{
+    Align, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Element, Empty, Flex,
+    MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement, Radius,
+};
+use warpui::ui_components::button::ButtonVariant;
+use warpui::ui_components::components::UiComponent;
+use warpui::{AppContext, Entity, TypedActionView, View, ViewContext, ViewHandle};
+
+use super::SettingsSection;
+use super::settings_page::{
+    MatchData, PageType, SettingsPageEvent, SettingsPageMeta, SettingsPageViewHandle,
+    SettingsWidget, render_separator, render_sub_header,
+};
+use crate::drive::sharing::qr_code::{QUIET_ZONE_MODULES, QrMatrix, qr_matrix_for_url};
+use crate::local_control::remote::phone;
+
+const QR_SIZE: f32 = 220.;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhonePageAction {
+    Pair,
+    Stop,
+    Copy,
+    Allow,
+    Deny,
+    Remove(String),
+}
+
+pub struct PhonePageView {
+    page: PageType<Self>,
+    /// Pairing is open or a phone waits: the page looks again twice a second.
+    ticking: bool,
+}
+
+impl PhonePageView {
+    pub fn new(ctx: &mut ViewContext<Self>) -> Self {
+        let mut view = Self {
+            page: PageType::new_monolith(PhoneWidget::default(), Some("Phone"), false),
+            ticking: false,
+        };
+        view.tick(ctx);
+        view
+    }
+
+    fn tick(&mut self, ctx: &mut ViewContext<Self>) {
+        let snapshot = phone::snapshot();
+        if self.ticking || (snapshot.invite.is_none() && snapshot.request.is_none()) {
+            return;
+        }
+        self.ticking = true;
+        ctx.spawn(
+            async { warpui::r#async::Timer::after(Duration::from_millis(500)).await },
+            |view, _, ctx| {
+                view.ticking = false;
+                ctx.notify();
+                view.tick(ctx);
+            },
+        );
+    }
+}
+
+impl Entity for PhonePageView {
+    type Event = SettingsPageEvent;
+}
+
+impl TypedActionView for PhonePageView {
+    type Action = PhonePageAction;
+
+    fn handle_action(&mut self, action: &Self::Action, ctx: &mut ViewContext<Self>) {
+        match action {
+            PhonePageAction::Pair => {
+                if let Err(error) = phone::open_pairing() {
+                    log::warn!("pairing did not open: {error}");
+                }
+            }
+            PhonePageAction::Stop => phone::close_pairing(),
+            PhonePageAction::Copy => {
+                if let Some(invite) = phone::snapshot().invite {
+                    ctx.clipboard()
+                        .write(warpui::clipboard::ClipboardContent::plain_text(invite.text()));
+                }
+            }
+            PhonePageAction::Allow => phone::answer(true),
+            PhonePageAction::Deny => phone::answer(false),
+            PhonePageAction::Remove(key) => {
+                if let Err(error) = phone::remove_phone(key) {
+                    log::warn!("could not remove the phone: {error}");
+                }
+            }
+        }
+        self.tick(ctx);
+        ctx.notify();
+    }
+}
+
+impl View for PhonePageView {
+    fn ui_name() -> &'static str {
+        "PhonePage"
+    }
+
+    fn render(&self, app: &AppContext) -> Box<dyn Element> {
+        self.page.render(self, app)
+    }
+}
+
+impl SettingsPageMeta for PhonePageView {
+    fn section() -> SettingsSection {
+        SettingsSection::Phone
+    }
+
+    fn should_render(&self, _ctx: &AppContext) -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    fn update_filter(&mut self, query: &str, ctx: &mut ViewContext<Self>) -> MatchData {
+        self.page.update_filter(query, ctx)
+    }
+
+    fn scroll_to_widget(&mut self, widget_id: &'static str) {
+        self.page.scroll_to_widget(widget_id)
+    }
+
+    fn clear_highlighted_widget(&mut self) {
+        self.page.clear_highlighted_widget();
+    }
+}
+
+impl From<ViewHandle<PhonePageView>> for SettingsPageViewHandle {
+    fn from(view_handle: ViewHandle<PhonePageView>) -> Self {
+        SettingsPageViewHandle::Phone(view_handle)
+    }
+}
+
+#[derive(Default)]
+struct PhoneWidget {
+    pair: MouseStateHandle,
+    stop: MouseStateHandle,
+    copy: MouseStateHandle,
+    allow: MouseStateHandle,
+    deny: MouseStateHandle,
+    remove: RefCell<HashMap<String, MouseStateHandle>>,
+}
+
+impl PhoneWidget {
+    fn button(
+        &self,
+        appearance: &Appearance,
+        variant: ButtonVariant,
+        state: &MouseStateHandle,
+        label: &str,
+        action: PhonePageAction,
+    ) -> Box<dyn Element> {
+        appearance
+            .ui_builder()
+            .button(variant, state.clone())
+            .with_text_label(label.to_owned())
+            .build()
+            .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+            .finish()
+    }
+
+    fn text(appearance: &Appearance, text: String) -> Box<dyn Element> {
+        appearance.ui_builder().paragraph(text).build().finish()
+    }
+
+    fn row(children: Vec<Box<dyn Element>>) -> Box<dyn Element> {
+        let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
+        for (index, child) in children.into_iter().enumerate() {
+            row.add_child(
+                Container::new(child)
+                    .with_margin_left(if index == 0 { 0. } else { 8. })
+                    .finish(),
+            );
+        }
+        row.finish()
+    }
+
+    fn qr(matrix: &QrMatrix) -> Box<dyn Element> {
+        let modules = matrix.width() + QUIET_ZONE_MODULES * 2;
+        let module = QR_SIZE / modules as f32;
+        let mut column = Flex::column().with_main_axis_size(MainAxisSize::Max);
+        for y in 0..modules {
+            let mut row = Flex::row().with_main_axis_size(MainAxisSize::Max);
+            for x in 0..modules {
+                let dark = x >= QUIET_ZONE_MODULES
+                    && y >= QUIET_ZONE_MODULES
+                    && x - QUIET_ZONE_MODULES < matrix.width()
+                    && y - QUIET_ZONE_MODULES < matrix.width()
+                    && matrix.is_dark(x - QUIET_ZONE_MODULES, y - QUIET_ZONE_MODULES);
+                row.add_child(
+                    ConstrainedBox::new(
+                        Container::new(Empty::new().finish())
+                            .with_background(if dark { ColorU::black() } else { ColorU::white() })
+                            .finish(),
+                    )
+                    .with_width(module)
+                    .with_height(module)
+                    .finish(),
+                );
+            }
+            column.add_child(row.finish());
+        }
+        ConstrainedBox::new(
+            Container::new(Align::new(column.finish()).finish())
+                .with_background(ColorU::white())
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
+                .finish(),
+        )
+        .with_width(QR_SIZE)
+        .with_height(QR_SIZE)
+        .finish()
+    }
+
+    fn when(seconds: u64) -> String {
+        let ago = phone_now().saturating_sub(seconds);
+        match ago {
+            0..60 => "just now".to_owned(),
+            60..3600 => format!("{} min ago", ago / 60),
+            3600..86400 => format!("{} h ago", ago / 3600),
+            _ => format!("{} days ago", ago / 86400),
+        }
+    }
+}
+
+fn phone_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl SettingsWidget for PhoneWidget {
+    type View = PhonePageView;
+
+    fn search_terms(&self) -> &str {
+        "phone iphone pair pairing qr code mobile companion remote varp app"
+    }
+
+    fn render(&self, _view: &PhonePageView, appearance: &Appearance, _app: &AppContext) -> Box<dyn Element> {
+        let snapshot = phone::snapshot();
+        let mut column = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Start);
+        column.add_child(Self::text(
+            appearance,
+            "Follow and answer your coding agents from the Varp app on your iPhone. The phone \
+             connects to Varp itself, over your network or VPN; Remote Login is not needed."
+                .to_owned(),
+        ));
+        if let Some(Err(error)) = &snapshot.listening {
+            column.add_child(
+                Container::new(Self::text(appearance, format!("Phones cannot connect right now: {error}.")))
+                    .with_margin_top(8.)
+                    .finish(),
+            );
+        }
+
+        let pairing: Box<dyn Element> = if let Some((name, code)) = &snapshot.request {
+            Flex::column()
+                .with_cross_axis_alignment(CrossAxisAlignment::Start)
+                .with_child(Self::text(appearance, format!("\u{201c}{name}\u{201d} wants to control this Mac.")))
+                .with_child(
+                    Container::new(
+                        appearance
+                            .ui_builder()
+                            .span(code.clone())
+                            .with_style(warpui::ui_components::components::UiComponentStyles {
+                                font_size: Some(32.),
+                                ..Default::default()
+                            })
+                            .build()
+                            .finish(),
+                    )
+                    .with_vertical_margin(8.)
+                    .finish(),
+                )
+                .with_child(Self::text(
+                    appearance,
+                    "Allow it only if the phone shows the same code.".to_owned(),
+                ))
+                .with_child(
+                    Container::new(Self::row(vec![
+                        self.button(appearance, ButtonVariant::Accent, &self.allow, "Allow", PhonePageAction::Allow),
+                        self.button(appearance, ButtonVariant::Secondary, &self.deny, "Deny", PhonePageAction::Deny),
+                    ]))
+                    .with_margin_top(12.)
+                    .finish(),
+                )
+                .finish()
+        } else if let Some(invite) = &snapshot.invite {
+            let left = invite
+                .expires
+                .duration_since(SystemTime::now())
+                .unwrap_or_default()
+                .as_secs();
+            let qr = qr_matrix_for_url(&invite.text())
+                .map(|matrix| Self::qr(&matrix))
+                .unwrap_or_else(|_| Self::text(appearance, "The code could not be drawn.".to_owned()));
+            Flex::column()
+                .with_cross_axis_alignment(CrossAxisAlignment::Start)
+                .with_child(qr)
+                .with_child(
+                    Container::new(Self::text(
+                        appearance,
+                        format!(
+                            "In the Varp app, tap Pair a Mac and scan this code. It works once, for {}:{:02} more.",
+                            left / 60,
+                            left % 60
+                        ),
+                    ))
+                    .with_margin_top(12.)
+                    .finish(),
+                )
+                .with_child(
+                    Container::new(Self::row(vec![
+                        self.button(appearance, ButtonVariant::Secondary, &self.copy, "Copy code", PhonePageAction::Copy),
+                        self.button(appearance, ButtonVariant::Secondary, &self.stop, "Stop", PhonePageAction::Stop),
+                    ]))
+                    .with_margin_top(12.)
+                    .finish(),
+                )
+                .finish()
+        } else {
+            self.button(appearance, ButtonVariant::Accent, &self.pair, "Pair a phone", PhonePageAction::Pair)
+        };
+        column.add_child(Container::new(pairing).with_margin_top(16.).finish());
+
+        column.add_child(Container::new(render_separator(appearance)).with_vertical_margin(20.).finish());
+        column.add_child(render_sub_header(appearance, "Paired phones", None));
+        let phones = phone::phones();
+        if phones.is_empty() {
+            column.add_child(Self::text(appearance, "No phones yet.".to_owned()));
+        }
+        let mut states = self.remove.borrow_mut();
+        for paired in phones {
+            let state = states.entry(paired.key.clone()).or_default().clone();
+            let details = format!(
+                "{} \u{b7} paired {} \u{b7} last seen {}",
+                paired.name,
+                Self::when(paired.paired),
+                Self::when(paired.seen)
+            );
+            column.add_child(
+                Container::new(
+                    Flex::row()
+                        .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_child(Self::text(appearance, details))
+                        .with_child(self.button(
+                            appearance,
+                            ButtonVariant::Secondary,
+                            &state,
+                            "Remove",
+                            PhonePageAction::Remove(paired.key.clone()),
+                        ))
+                        .finish(),
+                )
+                .with_vertical_margin(4.)
+                .finish(),
+            );
+        }
+        column.finish()
+    }
+}
