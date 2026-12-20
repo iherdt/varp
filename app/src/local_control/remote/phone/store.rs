@@ -23,8 +23,16 @@ pub struct Phone {
 }
 
 pub fn folder() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(folder) = TEST_FOLDER.get() {
+        return Some(folder.clone());
+    }
     Some(dirs::home_dir()?.join(".varp").join("remote"))
 }
+
+/// Tests keep their host key and phones here, never in the home folder.
+#[cfg(test)]
+pub static TEST_FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 pub fn now() -> u64 {
     SystemTime::now()
