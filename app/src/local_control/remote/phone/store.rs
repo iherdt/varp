@@ -134,6 +134,21 @@ fn distinct_name(all: &[Phone], name: &str) -> String {
         .expect("a free number")
 }
 
+/// Gives a paired phone the name typed in Settings > Remote Control: trimmed, without
+/// control characters, at most 40 characters.
+pub fn rename(folder: &Path, key: &str, name: &str) -> Result<(), String> {
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name: String = name.trim().chars().take(40).collect();
+    let name = name.trim_end().to_owned();
+    if name.is_empty() {
+        return Err("the name is empty".to_owned());
+    }
+    let mut all = phones(folder);
+    let phone = all.iter_mut().find(|phone| phone.key == key).ok_or("no such phone")?;
+    phone.name = name;
+    save_phones(folder, &all)
+}
+
 pub fn remove(folder: &Path, key: &str) -> Result<(), String> {
     let mut all = phones(folder);
     all.retain(|phone| phone.key != key);
@@ -182,6 +197,15 @@ mod tests {
         let all = phones(&folder);
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].name, "Renamed");
+        // Named by hand on the Mac.
+        rename(&folder, "ecdsa-sha2-nistp256 AAAA1", "  Work\tphone \n").unwrap();
+        assert_eq!(phones(&folder)[0].name, "Workphone");
+        rename(&folder, "ecdsa-sha2-nistp256 AAAA1", "My  iPhone").unwrap();
+        assert_eq!(phones(&folder)[0].name, "My  iPhone");
+        assert!(rename(&folder, "ecdsa-sha2-nistp256 AAAA1", "   ").is_err());
+        assert!(rename(&folder, "ecdsa-sha2-nistp256 NONE", "X").is_err());
+        rename(&folder, "ecdsa-sha2-nistp256 AAAA1", &"x".repeat(60)).unwrap();
+        assert_eq!(phones(&folder)[0].name.len(), 40);
         remove(&folder, "ecdsa-sha2-nistp256 AAAA1").unwrap();
         assert_eq!(phones(&folder).len(), 1);
     }
