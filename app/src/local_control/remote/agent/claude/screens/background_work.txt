@@ -1,0 +1,14 @@
+  * Cogitated for 2s · done 5:10 PM · 1 shell still running
+
+────────────────────────────────────────────────────────────────────────────────
+  Background work is running
+  The following will stop when you exit:
+
+  shell · Archive and upload build 37, then set
+        its test no…
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  enter to confirm · n to cancel
