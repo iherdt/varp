@@ -19,6 +19,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use super::super::far::{self, Route};
 use super::devices;
 use super::progress::{Progress, Shown};
 use super::seal;
@@ -47,7 +48,14 @@ pub(super) struct Seen {
     pub id: String,
     pub doing: Option<Doing>,
     pub words: Source,
+    /// A session of another machine that a pane here shows: the road there
+    /// and the session's name. Its conversation is followed over that road.
+    pub far: Option<(Route, String)>,
 }
+
+/// A far conversation that did not open is tried again after this long
+/// (milliseconds): every try logs in there.
+const FAR_AGAIN: u64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -91,6 +99,10 @@ pub(super) struct Activity {
     shown_at: u64,
     /// Told that it ended: gone after this look.
     ended: bool,
+    /// The copy of a far session's conversation, while the activity lasts.
+    feed: Option<far::Feed>,
+    /// When opening that copy last failed.
+    far_failed: u64,
 }
 
 /// What is to be told to one activity.
@@ -160,6 +172,8 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
         shown: None,
         shown_at: 0,
         ended: false,
+        feed: None,
+        far_failed: 0,
     });
     Ok(json!({ "here": true }))
 }
@@ -208,7 +222,7 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
             continue;
         };
         let seen = sessions.iter().find(|seen| seen.id == activity.session);
-        if let Some((data, shown)) = seen.and_then(|seen| show(activity, seen, tell.phase, &host)) {
+        if let Some((data, shown)) = seen.and_then(|seen| show(activity, seen, tell.phase, &host, now)) {
             tell.data = Some(data);
             activity.shown = Some(shown);
             activity.shown_at = now;
@@ -221,7 +235,7 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
             continue;
         }
         let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) else { continue };
-        let Some((data, shown)) = show(activity, seen, activity.told, &host) else { continue };
+        let Some((data, shown)) = show(activity, seen, activity.told, &host, now) else { continue };
         if activity.shown.as_ref() == Some(&shown) {
             continue;
         }
@@ -240,18 +254,43 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
 }
 
 /// What the activity shows now, sealed, and as it is.
-fn show(activity: &mut Activity, seen: &Seen, phase: Phase, host: &str) -> Option<(String, Shown)> {
+fn show(activity: &mut Activity, seen: &Seen, phase: Phase, host: &str, now: u64) -> Option<(String, Shown)> {
     let key = activity.key.clone()?;
-    let Source::Claude(session) = &seen.words else { return None };
-    if activity.progress.is_none() {
-        let file = super::super::transcript::session_file(&dirs::home_dir()?, session)?;
-        activity.progress = Some(Progress::of(file));
-    }
+    let source = match (&seen.far, &seen.words) {
+        // Another machine's session: its conversation is copied here over the
+        // road the pane took, for as long as the activity lasts.
+        (Some((route, name)), _) => {
+            if activity.feed.is_none() {
+                if activity.far_failed != 0 && now.saturating_sub(activity.far_failed) < FAR_AGAIN {
+                    return None;
+                }
+                match far::open(route, name) {
+                    Ok((id, feed)) if id == activity.session => {
+                        activity.progress = Some(Progress::of(feed.path().to_owned()));
+                        activity.feed = Some(feed);
+                    }
+                    _ => {
+                        activity.far_failed = now.max(1);
+                        return None;
+                    }
+                }
+            }
+            Source::ClaudeFile(activity.feed.as_ref()?.path().to_owned())
+        }
+        (None, Source::Claude(session)) => {
+            if activity.progress.is_none() {
+                let file = super::super::transcript::session_file(&dirs::home_dir()?, session)?;
+                activity.progress = Some(Progress::of(file));
+            }
+            seen.words.clone()
+        }
+        _ => return None,
+    };
     let progress = activity.progress.as_mut()?;
     progress.read();
     let words = match phase {
-        Phase::Asking => seen.words.question(),
-        Phase::Done => seen.words.answer(),
+        Phase::Asking => source.question(),
+        Phase::Done => source.answer(),
         _ => None,
     };
     let name = if activity.name.is_empty() { host } else { activity.name.as_str() };
@@ -376,6 +415,8 @@ mod tests {
             shown: None,
             shown_at: 0,
             ended: false,
+            feed: None,
+            far_failed: 0,
         }
     }
 
