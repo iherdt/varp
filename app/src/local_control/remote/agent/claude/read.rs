@@ -86,8 +86,12 @@ pub(super) fn at_prompt(rows: &[String]) -> bool {
 fn activity(rows: &[String]) -> Option<String> {
     let spinner = rows.iter().rev().find_map(|row| {
         let found = SPINNER.captures(row.trim())?;
-        // One of Claude Code's own words while it works; in Varp it is Varping.
-        let word = found[1].replacen("Warping", "Varping", 1);
+        // Claude Code's own words while it works: in Varp, Warping is
+        // Varping, and so is any other word that starts with Warp.
+        let word = match found[1].strip_prefix("Warp") {
+            Some(rest) => format!("Varp{rest}"),
+            None => found[1].to_owned(),
+        };
         Some(format!("{} {}", word, &found[2]))
     });
     spinner.or_else(|| {
