@@ -12,14 +12,15 @@ use warpui::elements::{
     MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement, Radius,
 };
 use warpui::ui_components::button::ButtonVariant;
-use warpui::ui_components::components::UiComponent;
-use warpui::{AppContext, Entity, TypedActionView, View, ViewContext, ViewHandle};
+use warpui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
+use warpui::{AppContext, Entity, SingletonEntity, TypedActionView, View, ViewContext, ViewHandle};
 
 use super::SettingsSection;
 use super::settings_page::{
     MatchData, PageType, SettingsPageEvent, SettingsPageMeta, SettingsPageViewHandle,
     SettingsWidget, render_separator, render_sub_header,
 };
+use crate::editor::{EditorView, Event as EditorEvent, SingleLineEditorOptions, TextOptions};
 use crate::drive::sharing::qr_code::{QUIET_ZONE_MODULES, QrMatrix, qr_matrix_for_url};
 use crate::local_control::remote::phone;
 
@@ -33,6 +34,10 @@ pub enum PhonePageAction {
     /// One of the offered codes was clicked.
     Pick(String),
     Deny,
+    /// Rename was clicked for the phone with this key: its name becomes a text field.
+    Rename(String),
+    SaveName,
+    CancelName,
     Remove(String),
 }
 
@@ -44,16 +49,52 @@ pub struct PhonePageView {
     page: PageType<Self>,
     /// Pairing is open or a phone waits: the page looks again twice a second.
     ticking: bool,
+    /// The field for a phone's new name, and the key of the phone being renamed.
+    name_editor: ViewHandle<EditorView>,
+    renaming: Option<String>,
 }
 
 impl PhonePageView {
     pub fn new(ctx: &mut ViewContext<Self>) -> Self {
+        let name_editor = ctx.add_typed_action_view(|ctx| {
+            let options = SingleLineEditorOptions {
+                text: TextOptions {
+                    font_size_override: Some(Appearance::as_ref(ctx).ui_font_size()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            EditorView::single_line(options, ctx)
+        });
+        // Return saves, Escape keeps the old name. Clicking away leaves the field open
+        // with its Save and Cancel buttons, so a click on Cancel never saves first.
+        ctx.subscribe_to_view(&name_editor, |view, _, event, ctx| match event {
+            EditorEvent::Enter => view.save_name(ctx),
+            EditorEvent::Escape => {
+                view.renaming = None;
+                ctx.notify();
+            }
+            _ => {}
+        });
         let mut view = Self {
             page: PageType::new_monolith(PhoneWidget::default(), Some("Remote Control"), false),
             ticking: false,
+            name_editor,
+            renaming: None,
         };
         view.tick(ctx);
         view
+    }
+
+    fn save_name(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(key) = self.renaming.take() else {
+            return;
+        };
+        let name = self.name_editor.as_ref(ctx).buffer_text(ctx);
+        if let Err(error) = phone::rename_phone(&key, &name) {
+            log::warn!("could not rename the phone: {error}");
+        }
+        ctx.notify();
     }
 
     fn tick(&mut self, ctx: &mut ViewContext<Self>) {
@@ -97,7 +138,25 @@ impl TypedActionView for PhonePageView {
             }
             PhonePageAction::Pick(choice) => phone::pick(choice),
             PhonePageAction::Deny => phone::deny(),
+            PhonePageAction::Rename(key) => {
+                let name = phone::phones()
+                    .into_iter()
+                    .find(|paired| &paired.key == key)
+                    .map(|paired| paired.name)
+                    .unwrap_or_default();
+                self.renaming = Some(key.clone());
+                self.name_editor.update(ctx, |editor, ctx| {
+                    editor.set_buffer_text(&name, ctx);
+                    editor.select_all(ctx);
+                });
+                ctx.focus(&self.name_editor);
+            }
+            PhonePageAction::SaveName => self.save_name(ctx),
+            PhonePageAction::CancelName => self.renaming = None,
             PhonePageAction::Remove(key) => {
+                if self.renaming.as_ref() == Some(key) {
+                    self.renaming = None;
+                }
                 if let Err(error) = phone::remove_phone(key) {
                     log::warn!("could not remove the phone: {error}");
                 }
@@ -154,6 +213,9 @@ struct PhoneWidget {
     choices: [MouseStateHandle; 3],
     deny: MouseStateHandle,
     remove: RefCell<HashMap<String, MouseStateHandle>>,
+    rename: RefCell<HashMap<String, MouseStateHandle>>,
+    save_name: MouseStateHandle,
+    cancel_name: MouseStateHandle,
 }
 
 impl PhoneWidget {
@@ -251,7 +313,7 @@ impl SettingsWidget for PhoneWidget {
         "remote control phone iphone pair pairing qr code nearby mobile companion varp app"
     }
 
-    fn render(&self, _view: &PhonePageView, appearance: &Appearance, _app: &AppContext) -> Box<dyn Element> {
+    fn render(&self, view: &PhonePageView, appearance: &Appearance, _app: &AppContext) -> Box<dyn Element> {
         let snapshot = phone::snapshot();
         let mut column = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Start);
         column.add_child(Self::text(
@@ -352,6 +414,30 @@ impl SettingsWidget for PhoneWidget {
                     .with_margin_top(14.)
                     .finish()
                 }))
+                .with_children((snapshot.typed.is_some() && !snapshot.away.is_empty()).then(|| {
+                    // Away from this Wi-Fi the phone cannot find the Mac by itself: the
+                    // address to type with the digits, over the person's VPN.
+                    let mut lines = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Start);
+                    lines.add_child(Self::text(
+                        appearance,
+                        "Not on the same Wi-Fi? Also type this Mac's address:".to_owned(),
+                    ));
+                    for address in &snapshot.away {
+                        lines.add_child(
+                            appearance
+                                .ui_builder()
+                                .span(address.clone())
+                                .with_style(warpui::ui_components::components::UiComponentStyles {
+                                    font_size: Some(17.),
+                                    font_weight: Some(warpui::fonts::Weight::Bold),
+                                    ..Default::default()
+                                })
+                                .build()
+                                .finish(),
+                        );
+                    }
+                    Container::new(lines.finish()).with_margin_top(10.).finish()
+                }))
                 .with_child(
                     Container::new(Self::text(
                         appearance,
@@ -412,8 +498,33 @@ impl SettingsWidget for PhoneWidget {
             column.add_child(Self::text(appearance, "No phones yet.".to_owned()));
         }
         let mut states = self.remove.borrow_mut();
+        let mut rename_states = self.rename.borrow_mut();
         for paired in phones {
             let state = states.entry(paired.key.clone()).or_default().clone();
+            let rename_state = rename_states.entry(paired.key.clone()).or_default().clone();
+            if view.renaming.as_ref() == Some(&paired.key) {
+                let field = appearance
+                    .ui_builder()
+                    .text_input(view.name_editor.clone())
+                    .with_style(UiComponentStyles {
+                        width: Some(280.),
+                        padding: Some(Coords { top: 6., bottom: 6., left: 10., right: 10. }),
+                        background: Some(appearance.theme().surface_2().into()),
+                        ..Default::default()
+                    })
+                    .build()
+                    .finish();
+                column.add_child(
+                    Container::new(Self::row(vec![
+                        field,
+                        self.button(appearance, ButtonVariant::Accent, &self.save_name, "Save", PhonePageAction::SaveName),
+                        self.button(appearance, ButtonVariant::Secondary, &self.cancel_name, "Cancel", PhonePageAction::CancelName),
+                    ]))
+                    .with_vertical_margin(4.)
+                    .finish(),
+                );
+                continue;
+            }
             let details = format!(
                 "{} \u{b7} paired {} \u{b7} last seen {}",
                 paired.name,
@@ -426,13 +537,22 @@ impl SettingsWidget for PhoneWidget {
                         .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
                         .with_cross_axis_alignment(CrossAxisAlignment::Center)
                         .with_child(Self::text(appearance, details))
-                        .with_child(self.button(
-                            appearance,
-                            ButtonVariant::Secondary,
-                            &state,
-                            "Remove",
-                            PhonePageAction::Remove(paired.key.clone()),
-                        ))
+                        .with_child(Self::row(vec![
+                            self.button(
+                                appearance,
+                                ButtonVariant::Secondary,
+                                &rename_state,
+                                "Rename",
+                                PhonePageAction::Rename(paired.key.clone()),
+                            ),
+                            self.button(
+                                appearance,
+                                ButtonVariant::Secondary,
+                                &state,
+                                "Remove",
+                                PhonePageAction::Remove(paired.key.clone()),
+                            ),
+                        ]))
                         .finish(),
                 )
                 .with_vertical_margin(4.)
