@@ -54,6 +54,10 @@ pub(super) fn screen(rows: &[String], cols: usize) -> Screen {
     if rewind(&rows).is_some() {
         return screen;
     }
+    if let Some(question) = background_work(&rows) {
+        screen.question = Some(question);
+        return screen;
+    }
     screen.question = step(&rows, cols);
     screen.menu = menu(&rows, cols);
     if screen.question.is_some() || screen.menu.is_some() {
@@ -149,6 +153,74 @@ fn model_switch(rows: &[String]) -> Option<Question> {
             answer(2, "Go back", AnswerKind::No),
         ],
         selected: 1,
+    }))
+}
+
+/// "Background work is running", which the program asks when it is to end while
+/// shells or agents it started still run: it says no question, only what stops.
+fn background_work(rows: &[String]) -> Option<Question> {
+    let top = rows
+        .iter()
+        .rposition(|row| row.trim() == "Background work is running")?;
+    let rest = &rows[top + 1..];
+    if !rest.iter().any(|row| row.contains("enter to confirm")) {
+        return None;
+    }
+    let first = rest
+        .iter()
+        .position(|row| NUMBERED.captures(row).is_some_and(|found| &found[3] == "1"))?;
+    let mut choices: Vec<(String, bool)> = Vec::new();
+    for row in &rest[first..] {
+        match NUMBERED.captures(row) {
+            Some(entry) if entry[3].parse() == Ok(choices.len() + 1) => {
+                choices.push((entry[4].trim().to_owned(), entry.get(2).is_some()));
+            }
+            _ => break,
+        }
+    }
+    if choices.len() < 2 {
+        return None;
+    }
+    let mut details: Vec<String> = Vec::new();
+    for row in &rest[..first] {
+        let text = row.trim();
+        match details.last_mut() {
+            _ if text.is_empty() => {
+                if details.last().is_some_and(|last| !last.is_empty()) {
+                    details.push(String::new());
+                }
+            }
+            // A row that goes on under the one before, indented.
+            Some(last) if !last.is_empty() && indent(row) > 4 => {
+                last.push(' ');
+                last.push_str(text);
+            }
+            _ => details.push(text.to_owned()),
+        }
+    }
+    while details.last().is_some_and(String::is_empty) {
+        details.pop();
+    }
+    let selected = choices
+        .iter()
+        .position(|(_, marked)| *marked)
+        .map_or(1, |index| index as u32 + 1);
+    Some(asked(Question {
+        id: String::new(),
+        about: About::Step,
+        title: "Background work is running".to_owned(),
+        details,
+        text: "End the session anyway?".to_owned(),
+        choices: choices
+            .into_iter()
+            .enumerate()
+            .map(|(index, (text, _))| Answer {
+                id: index as u32 + 1,
+                kind: if text == "Stay" { AnswerKind::No } else { AnswerKind::Other },
+                text,
+            })
+            .collect(),
+        selected,
     }))
 }
 
