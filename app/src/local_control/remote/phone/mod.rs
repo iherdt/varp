@@ -4,7 +4,7 @@
 //!
 //! The server listens on every interface while the bridge runs. A phone that
 //! was paired signs in with its key and gets the bridge, nothing else: no
-//! shell, no files, no forwarding. Pairing is opened from Settings > Phone for
+//! shell, no files, no forwarding. Pairing is opened from Settings > Remote Control for
 //! three minutes; a phone that shows the code's one-time secret is let in only
 //! after the person, at the Mac, clicks the six digits the phone shows among
 //! three that the Mac offers.
@@ -48,7 +48,7 @@ enum Answer {
     Mismatch,
 }
 
-/// A waiting phone as Settings > Phone shows it.
+/// A waiting phone as Settings > Remote Control shows it.
 #[derive(Clone)]
 pub struct Asking {
     pub name: String,
@@ -82,7 +82,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// What Settings > Phone shows.
+/// What Settings > Remote Control shows.
 pub struct Snapshot {
     pub invite: Option<Invite>,
     pub request: Option<Asking>,

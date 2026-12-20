@@ -1,5 +1,5 @@
 //! What the person at the Mac is told about pairing, wherever they are: a
-//! phone that waits for the answer opens Settings > Phone in the front
+//! phone that waits for the answer opens Settings > Remote Control in the front
 //! window, and both that and a phone that was let in are also said in a
 //! notification of the system.
 

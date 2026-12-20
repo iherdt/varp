@@ -172,7 +172,7 @@ pub(super) async fn op(op: &str, args: &Value) -> OpResult {
 pub(super) fn paired(phone: &str) {
     let host = ops::gethostname().unwrap_or_else(|| "this Mac".to_owned());
     let text = format!(
-        "\u{201c}{phone}\u{201d} can now control {host}. Not you? In Varp on the Mac, open Settings \u{203a} Phone and remove it."
+        "\u{201c}{phone}\u{201d} can now control {host}. Not you? In Varp on the Mac, open Settings \u{203a} Remote Control and remove it."
     );
     tokio::spawn(async move {
         let all = tokio::task::spawn_blocking(devices::all).await.unwrap_or_default();
