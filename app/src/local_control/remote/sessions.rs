@@ -239,7 +239,13 @@ pub(super) fn depth(pid: u32, root: u32, processes: &Processes) -> usize {
 pub(super) fn name_in_border(row: &str) -> Option<&str> {
     let row = row.trim().trim_end_matches('\u{2500}').trim_end();
     let (line, name) = row.rsplit_once("\u{2500} ")?;
-    let name = name.trim();
+    // Claude Code puts marks before the name, such as "↯" in fast mode.
+    let mut name = name.trim();
+    while let Some((mark, rest)) = name.split_once(char::is_whitespace)
+        && !mark.chars().any(char::is_alphanumeric)
+    {
+        name = rest.trim_start();
+    }
     let drawn = line.chars().count() >= 3 && line.chars().all(|c| c == '\u{2500}');
     (drawn && !name.is_empty() && !name.contains('\u{2500}')).then_some(name)
 }
@@ -669,6 +675,10 @@ mod tests {
             name_in_border("─────────────────────────────────────"),
             None
         );
+        // Fast mode puts its mark before the name.
+        assert_eq!(name_in_border("──────────────────── ↯  LCCS ─"), Some("LCCS"));
+        assert_eq!(name_in_border("──────── ↯  my session ─"), Some("my session"));
+        assert_eq!(name_in_border("──────── ↯ ─"), Some("↯"));
         assert_eq!(name_in_border("some text ─ more"), None);
         assert_eq!(name_in_border("❯ hello"), None);
     }
