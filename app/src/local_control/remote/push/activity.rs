@@ -33,6 +33,10 @@ const MOST: usize = 16;
 /// goes on with the next step is idle for a moment in between.
 const IDLE_LOOKS: u8 = 2;
 
+/// A session missing from this many looks in a row has gone away: a pane that
+/// is being drawn anew does not show its name for a moment.
+const MISSING_LOOKS: u8 = 3;
+
 /// An activity whose session never started working is ended after this long
 /// (milliseconds): the message did not get through, or the agent did nothing.
 const NEVER_STARTED: u64 = 120_000;
@@ -93,6 +97,8 @@ pub(super) struct Activity {
     told: Phase,
     worked: bool,
     idle: u8,
+    /// Looks in a row that did not find the session.
+    missing: u8,
     /// The phone's key for this Mac, which what is shown is sealed with. Without
     /// one only the phase is told.
     key: Option<Vec<u8>>,
@@ -170,6 +176,7 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
         told: Phase::Working,
         worked: false,
         idle: 0,
+        missing: 0,
         key: sealing,
         name,
         progress: None,
@@ -336,8 +343,10 @@ fn step(all: &mut Vec<Activity>, sessions: &[(String, Option<Doing>)], now: u64)
             });
         };
         let doing = sessions.iter().find(|(key, _)| *key == activity.session).map(|(_, doing)| *doing);
+        activity.missing = if doing.is_none() { activity.missing.saturating_add(1) } else { 0 };
         match doing {
             // The session went away: the tab was closed, the agent ended.
+            None if activity.missing < MISSING_LOOKS => true,
             None if now.saturating_sub(activity.since) > NEVER_STARTED || activity.worked => {
                 tell(true, Phase::Stopped, false);
                 activity.ended = true;
@@ -429,6 +438,7 @@ mod tests {
             told: Phase::Working,
             worked: false,
             idle: 0,
+        missing: 0,
             key: None,
             name: String::new(),
             progress: None,
@@ -469,10 +479,27 @@ mod tests {
     }
 
     #[test]
+    fn a_session_missing_from_a_look_or_two_goes_on() {
+        let mut all = vec![started("s", 0)];
+        let working = vec![("s".to_owned(), Some(Doing::Working))];
+        step(&mut all, &working, 5_000);
+        // The pane was drawn anew twice: the session was not found.
+        assert!(step(&mut all, &[], 10_000).is_empty());
+        assert!(step(&mut all, &[], 15_000).is_empty());
+        assert!(step(&mut all, &working, 20_000).is_empty());
+        assert_eq!(all.len(), 1);
+        // Gone for three looks: it went away.
+        assert!(step(&mut all, &[], 25_000).is_empty());
+        assert!(step(&mut all, &[], 30_000).is_empty());
+        assert_eq!(told(&step(&mut all, &[], 35_000)), vec![(true, Phase::Stopped, false)]);
+    }
+
+    #[test]
     fn an_activity_whose_session_never_starts_or_goes_away_ends() {
         let mut all = vec![started("s", 0), started("t", 0)];
         let idle = vec![("s".to_owned(), Some(Doing::Idle))];
         assert!(step(&mut all, &idle, 60_000).is_empty());
+        assert!(step(&mut all, &idle, 100_000).is_empty());
         let tells = step(&mut all, &idle, 130_000);
         // s never worked: ended without an alert; t is nowhere: stopped.
         assert_eq!(told(&tells), vec![(true, Phase::Done, false), (true, Phase::Stopped, false)]);
