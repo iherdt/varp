@@ -7454,6 +7454,12 @@ impl SettingsWidget for DefaultSessionModeWidget {
         "default session mode agent terminal new pane tab open config"
     }
 
+    // Varp: the agent mode is Warp's AI; with no choice left the row would only
+    // show a greyed-out menu.
+    fn should_render(&self, _app: &AppContext) -> bool {
+        ChannelState::has_warp_server()
+    }
+
     fn render(
         &self,
         view: &Self::View,
