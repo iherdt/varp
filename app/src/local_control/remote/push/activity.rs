@@ -74,6 +74,12 @@ pub(super) enum Phase {
 }
 
 impl Phase {
+    fn of(word: &str) -> Option<Self> {
+        [Self::Working, Self::Asking, Self::Done, Self::Stopped]
+            .into_iter()
+            .find(|phase| phase.word() == word)
+    }
+
     fn word(self) -> &'static str {
         match self {
             Self::Working => "working",
@@ -129,6 +135,111 @@ pub(super) struct Tell {
 
 static ACTIVITIES: Mutex<Vec<Activity>> = Mutex::new(Vec::new());
 
+/// The activities, as kept in ~/.varp/push-activities.json: a restart of the app (an update)
+/// goes on telling the ones the phone still shows.
+fn activities() -> std::sync::MutexGuard<'static, Vec<Activity>> {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    let mut all = ACTIVITIES.lock().unwrap_or_else(PoisonError::into_inner);
+    LOADED.call_once(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_millis() as u64)
+            .unwrap_or_default();
+        all.extend(kept().into_iter().filter(|activity| activity.expires > now));
+        if !all.is_empty() {
+            trace(format!("back with {} kept", all.len()));
+        }
+    });
+    all
+}
+
+fn kept_file() -> Option<std::path::PathBuf> {
+    // Tests keep nothing: the file is the app's.
+    if cfg!(test) {
+        return None;
+    }
+    Some(dirs::home_dir()?.join(".varp").join("push-activities.json"))
+}
+
+fn kept() -> Vec<Activity> {
+    let Some(text) = kept_file().and_then(|file| std::fs::read_to_string(file).ok()) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let text = |name: &str| item[name].as_str().map(str::to_owned);
+            Some(Activity {
+                device: text("device")?,
+                session: text("session")?,
+                relay: text("relay")?,
+                address: text("address")?,
+                expires: item["expires"].as_u64()?,
+                since: item["since"].as_u64()?,
+                told: Phase::of(item["told"].as_str()?)?,
+                worked: item["worked"].as_bool().unwrap_or(false),
+                idle: 0,
+                missing: 0,
+                key: text("key").and_then(|key| base64::engine::general_purpose::STANDARD.decode(key).ok()),
+                name: text("name").unwrap_or_default(),
+                progress: None,
+                shown: None,
+                shown_at: 0,
+                ended: false,
+                feed: None,
+                far_failed: 0,
+            })
+        })
+        .collect()
+}
+
+/// Writes what is kept when it changed: the activities and what each was told.
+fn keep(all: &[Activity]) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let items: Vec<Value> = all
+        .iter()
+        .filter(|activity| !activity.ended)
+        .map(|activity| {
+            json!({
+                "device": activity.device,
+                "session": activity.session,
+                "relay": activity.relay,
+                "address": activity.address,
+                "expires": activity.expires,
+                "since": activity.since,
+                "told": activity.told.word(),
+                "worked": activity.worked,
+                "key": activity.key.as_ref().map(|key| base64::engine::general_purpose::STANDARD.encode(key)),
+                "name": activity.name,
+            })
+        })
+        .collect();
+    let text = Value::Array(items).to_string();
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if *last == text {
+        return;
+    }
+    let Some(file) = kept_file() else { return };
+    let part = file.with_extension("json.part");
+    let written = {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&part)
+            .and_then(|mut out| out.write_all(text.as_bytes()))
+    };
+    if written.is_ok() && std::fs::rename(&part, &file).is_ok() {
+        *last = text;
+    }
+}
+
 /// A line in ~/Library/Logs/varp-push.log: how banners go, while they are tried out.
 pub(super) fn trace(line: String) {
     use std::io::Write as _;
@@ -162,7 +273,7 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
         .ok_or("device: the phone's id")?;
     let text = |name: &str| args[name].as_str().filter(|value| !value.is_empty() && value.len() <= 200);
     let key = text("session").ok_or("session: the session's id")?.to_owned();
-    let mut all = ACTIVITIES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut all = activities();
     // Handed again (a new address, the app back): what is already copied and read is kept.
     let before = all
         .iter()
@@ -170,6 +281,7 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
         .map(|index| all.remove(index));
     all.retain(|activity| !(activity.device == device && activity.session == key));
     if args["address"].is_null() {
+        keep(&all);
         return Ok(json!({}));
     }
     if !here {
@@ -218,6 +330,7 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
         new.far_failed = before.far_failed;
         trace(format!("kept the copy of {}", short(&new.session)));
     }
+    keep(&all);
     trace(format!("take {} {} key={}", short(device), short(&all.last().map(|a| a.session.clone()).unwrap_or_default()), all.last().is_some_and(|a| a.key.is_some())));
     Ok(json!({ "here": true }))
 }
@@ -225,15 +338,13 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
 /// Whether `device` has an activity for `session`: it is told there, and
 /// needs no notification besides.
 pub(super) fn covers(device: &str, session: &str) -> bool {
-    ACTIVITIES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    activities()
         .iter()
         .any(|activity| activity.device == device && activity.session == session)
 }
 
 pub(super) fn any() -> bool {
-    !ACTIVITIES.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    !activities().is_empty()
 }
 
 /// The sessions this Mac knows of, by id, as the last look found them: a
@@ -256,7 +367,7 @@ pub(super) fn here(session: &str, now: u64) -> Option<bool> {
 /// conversations of the sessions that have an activity: run it where that may
 /// take a moment.
 pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
-    let mut all = ACTIVITIES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut all = activities();
     // A far conversation is copied from the start, so that the copy has caught up
     // by the time there is something to tell.
     for activity in all.iter_mut() {
@@ -326,6 +437,7 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
             data: Some(data),
         });
     }
+    keep(&all);
     tells
 }
 
@@ -477,10 +589,9 @@ pub(super) async fn send(tell: Tell, now: u64) {
             log::info!("a Live Activity was not told: the relay answered {status}");
             trace(format!("relay answered {status}"));
             if status == 410 || status == 400 {
-                ACTIVITIES
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .retain(|activity| activity.address != tell.address);
+                let mut all = activities();
+                all.retain(|activity| activity.address != tell.address);
+                keep(&all);
             }
         }
         Err(_) => {
