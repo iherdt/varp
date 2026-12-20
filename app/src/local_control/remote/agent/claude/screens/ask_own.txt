@@ -1,0 +1,15 @@
+● One more test question. Answer it whenever.
+
+──────────────────────────────────────────────
+ Ask · Banner test
+
+  │ Second banner test: pick either one (in the
+  │ app is fine).
+ ❯ 1. Red
+      First choice.
+   2. Yellow
+      Second choice.
+   3. Type something else
+
+ enter to select · esc to cancel
+────────────────────────────────────── VARP ─
