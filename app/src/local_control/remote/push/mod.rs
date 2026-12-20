@@ -23,6 +23,7 @@
 
 mod activity;
 mod devices;
+mod progress;
 mod seal;
 mod there;
 mod watch;
@@ -138,7 +139,20 @@ pub(super) async fn op(op: &str, args: &Value) -> OpResult {
                 .map(|()| json!({}))
                 .map_err(|error| OpError::new("push_failed", error))
         }
-        "push.activity" => activity::op(args, now()).map_err(OpError::bad_request),
+        "push.activity" => {
+            let session = args["session"].as_str().unwrap_or_default().to_owned();
+            let here = match activity::here(&session, now()) {
+                Some(here) => here,
+                // No look lately (no phone registered): one now, of what runs here.
+                None => tokio::task::spawn_blocking(move || {
+                    let (sessions, _) = look(Vec::new());
+                    sessions.iter().any(|seen| seen.id == session)
+                })
+                .await
+                .unwrap_or(false),
+            };
+            activity::op(args, now(), here).map_err(OpError::bad_request)
+        }
         "push.seen" => {
             let device = device_of(args)?;
             let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -183,15 +197,30 @@ async fn run(spawner: BridgeSpawner) {
                 .map(|session| (session.key.clone(), session.doing, session.since))
                 .collect();
             let due = watch.step(now(), &seen, || there::away(&processes));
-            (watch, sessions, due)
+            let ids = sessions.iter().map(|session| session.id.clone()).collect();
+            activity::saw(ids, now());
+            let tells = match activity::any() {
+                true => {
+                    let seen: Vec<_> = sessions
+                        .iter()
+                        .map(|session| activity::Seen {
+                            id: session.id.clone(),
+                            doing: session.doing,
+                            words: session.words.clone(),
+                        })
+                        .collect();
+                    activity::look(&seen, now())
+                }
+                false => Vec::new(),
+            };
+            (watch, sessions, due, tells)
         });
-        let Ok((kept, sessions, due)) = looked.await else {
+        let Ok((kept, sessions, due, tells)) = looked.await else {
             watch = Watch::default();
             continue;
         };
         watch = kept;
-        let doing: Vec<_> = sessions.iter().map(|session| (session.id.clone(), session.doing)).collect();
-        for tell in activity::look(&doing, now()) {
+        for tell in tells {
             activity::send(tell, now()).await;
         }
         for due in due {
