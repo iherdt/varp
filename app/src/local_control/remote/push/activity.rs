@@ -240,9 +240,14 @@ fn keep(all: &[Activity]) {
     }
 }
 
-/// A line in ~/Library/Logs/varp-push.log: how banners go, while they are tried out.
+/// A line in ~/Library/Logs/varp-push.log about how banners go: only with VARP_PUSH_TRACE=1
+/// in the app's environment.
 pub(super) fn trace(line: String) {
     use std::io::Write as _;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VARP_PUSH_TRACE").is_ok_and(|value| value == "1")) {
+        return;
+    }
     let Some(home) = dirs::home_dir() else { return };
     let path = home.join("Library/Logs/varp-push.log");
     if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 2_000_000) {
