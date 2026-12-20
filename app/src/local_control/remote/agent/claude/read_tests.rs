@@ -172,6 +172,27 @@ fn the_question_about_the_model() {
 }
 
 #[test]
+fn the_question_before_ending_with_work_running() {
+    let found = question(&rows!("background_work"), 80);
+    assert_eq!(found.about, About::Step);
+    assert_eq!(found.title, "Background work is running");
+    assert_eq!(
+        found.details,
+        [
+            "The following will stop when you exit:",
+            "",
+            "shell · Archive and upload build 37, then set its test no…"
+        ]
+    );
+    assert_eq!(
+        found.choices.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        ["Exit and stop tasks", "Move to background and exit", "Stay"]
+    );
+    assert_eq!(found.choices[2].kind, AnswerKind::No);
+    assert_eq!(found.selected, 1);
+}
+
+#[test]
 fn the_list_of_servers() {
     let menu = page(&rows!("servers"));
     assert_eq!(menu.root, Some("connectors"));
