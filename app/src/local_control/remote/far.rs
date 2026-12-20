@@ -155,6 +155,12 @@ pub(super) enum Missing {
     File,
 }
 
+impl std::fmt::Debug for Feed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Feed").field("path", &self.path).finish()
+    }
+}
+
 impl Feed {
     pub fn path(&self) -> &Path {
         &self.path
