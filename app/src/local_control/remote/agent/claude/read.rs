@@ -86,7 +86,9 @@ pub(super) fn at_prompt(rows: &[String]) -> bool {
 fn activity(rows: &[String]) -> Option<String> {
     let spinner = rows.iter().rev().find_map(|row| {
         let found = SPINNER.captures(row.trim())?;
-        Some(format!("{} {}", &found[1], &found[2]))
+        // One of Claude Code's own words while it works; in Varp it is Varping.
+        let word = found[1].replacen("Warping", "Varping", 1);
+        Some(format!("{} {}", word, &found[2]))
     });
     spinner.or_else(|| {
         rows.iter()

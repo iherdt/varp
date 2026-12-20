@@ -335,6 +335,9 @@ fn the_prompt_and_what_stands_in_it() {
     let now = screen(&rows, 60);
     assert!(now.ready);
     assert_eq!(now.activity.as_deref(), Some("Pondering… 1m 12s"));
+    // Claude Code's own "Warping" is Varping in Varp.
+    let warping = rows_of(&text.replace("Pondering", "Warping"));
+    assert_eq!(screen(&warping, 60).activity.as_deref(), Some("Varping… 1m 12s"));
     assert_eq!(draft(&rows), "half a thought");
     assert_eq!(draft(&rows!("prompt")), "");
 }
