@@ -158,19 +158,25 @@ impl Client {
             });
             return Ok(());
         }
-        if !self.paired {
-            return session.channel_failure(id);
-        }
         if command.as_deref() == Some("check") {
-            // The phone asks whether it is paired: it is, it got this far.
+            // The phone asks whether it is still paired: so it can say so when
+            // the phone was removed here.
             session.channel_success(id)?;
+            let paired = self.paired;
             tokio::spawn(async move {
                 let mut stream = channel.into_stream();
-                let answer = serde_json::json!({ "ok": true, "mac": super::mac_name() });
+                let answer = if paired {
+                    serde_json::json!({ "ok": true, "mac": super::mac_name() })
+                } else {
+                    serde_json::json!({ "ok": false, "error": "unpaired" })
+                };
                 let _ = stream.write_all(format!("{answer}\n").as_bytes()).await;
                 let _ = stream.shutdown().await;
             });
             return Ok(());
+        }
+        if !self.paired {
+            return session.channel_failure(id);
         }
         if command.as_deref() == Some("unpair") {
             // The phone forgot this Mac: the Mac forgets the phone.
@@ -322,9 +328,23 @@ mod tests {
             .await
             .expect("signs in");
         assert!(auth.success(), "an unpaired phone gets in to ask");
-        // It may not ask whether it is paired, nor reach the bridge.
+        // Asked, the Mac says it is not paired; the bridge stays shut.
         let mut channel = session.channel_open_session().await.expect("session");
-        assert!(channel.exec(true, "check").await.is_ok());
+        channel.exec(true, "check").await.expect("exec");
+        let mut heard = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => heard.push_str(&String::from_utf8_lossy(&data)),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(heard.contains("\"error\":\"unpaired\""), "unpaired check heard {heard:?}");
+        let mut channel = session.channel_open_session().await.expect("session");
+        assert!(channel.exec(true, "bridge").await.is_ok());
         let refused = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(message) = channel.wait().await {
                 match message {
@@ -336,7 +356,7 @@ mod tests {
             true
         })
         .await;
-        assert_eq!(refused, Ok(true), "an unpaired phone was answered");
+        assert_eq!(refused, Ok(true), "an unpaired phone reached the bridge");
         let mut channel = session.channel_open_session().await.expect("session");
         channel.exec(true, "pair-nearby aVBob25l").await.expect("exec");
         tokio::spawn(async {
