@@ -118,7 +118,12 @@ impl SettingsWidget for AboutPageWidget {
                 .with_child(version_row.finish())
                 .with_child(
                     ui_builder
-                        .span("Copyright 2026 Warp")
+                        .span(if ChannelState::has_warp_server() {
+                            "Copyright 2026 Warp"
+                        } else {
+                            // Varp: the one place that names the app it is forked from.
+                            "A fork of Warp (github.com/warpdotdev/warp). Copyright 2020-2026 Denver Technologies, Inc."
+                        })
                         .build()
                         .with_margin_top(16.)
                         .finish(),
