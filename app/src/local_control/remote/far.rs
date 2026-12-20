@@ -355,8 +355,31 @@ fn ssh_with(route: &Route, script: &str, options: &[&str]) -> Command {
     command
 }
 
+/// Takes away the copies an earlier run of the app left behind (it quit or was updated
+/// while a copy was open): the ones whose process is gone.
+fn sweep_left(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let own = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("varp-far-")) else { continue };
+        let Some(pid) = rest.split('-').nth(1).and_then(|pid| pid.parse::<u32>().ok()) else { continue };
+        if pid == own || pid == 0 {
+            continue;
+        }
+        // SAFETY: signal 0 only asks whether the process exists.
+        let gone = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn temporary_file(kind: &str) -> std::io::Result<(File, PathBuf)> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| sweep_left(&std::env::temp_dir()));
     let path = std::env::temp_dir().join(format!(
         "varp-far-{kind}-{}-{}",
         std::process::id(),
