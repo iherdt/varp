@@ -163,6 +163,11 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
     let text = |name: &str| args[name].as_str().filter(|value| !value.is_empty() && value.len() <= 200);
     let key = text("session").ok_or("session: the session's id")?.to_owned();
     let mut all = ACTIVITIES.lock().unwrap_or_else(PoisonError::into_inner);
+    // Handed again (a new address, the app back): what is already copied and read is kept.
+    let before = all
+        .iter()
+        .position(|activity| activity.device == device && activity.session == key)
+        .map(|index| all.remove(index));
     all.retain(|activity| !(activity.device == device && activity.session == key));
     if args["address"].is_null() {
         return Ok(json!({}));
@@ -207,6 +212,12 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
         feed: None,
         far_failed: 0,
     });
+    if let (Some(before), Some(new)) = (before.filter(|before| !before.ended), all.last_mut()) {
+        new.progress = before.progress;
+        new.feed = before.feed;
+        new.far_failed = before.far_failed;
+        trace(format!("kept the copy of {}", short(&new.session)));
+    }
     trace(format!("take {} {} key={}", short(device), short(&all.last().map(|a| a.session.clone()).unwrap_or_default()), all.last().is_some_and(|a| a.key.is_some())));
     Ok(json!({ "here": true }))
 }
