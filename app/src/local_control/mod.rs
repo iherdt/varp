@@ -62,7 +62,7 @@ mod handlers;
 mod permissions;
 // Fork: remote bridge for the phone app. See `remote/mod.rs`.
 #[cfg(unix)]
-mod remote;
+pub(crate) mod remote;
 mod resolver;
 
 use std::collections::HashMap;
