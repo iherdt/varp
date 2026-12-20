@@ -1,0 +1,157 @@
+//! What the phone server keeps in `~/.varp/remote/`: its host key and the
+//! phones that were paired with this Mac. Both files are the owner's only.
+
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use russh::keys::ssh_key::LineEnding;
+use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::keys::{PrivateKey, PublicKey};
+use serde::{Deserialize, Serialize};
+
+/// A paired phone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Phone {
+    /// Its public key, OpenSSH form without a comment.
+    pub key: String,
+    pub name: String,
+    /// Unix seconds.
+    pub paired: u64,
+    pub seen: u64,
+}
+
+pub fn folder() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(".varp").join("remote"))
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn ensure(folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    std::fs::set_permissions(folder, Permissions::from_mode(0o700))
+}
+
+/// Writes next to the file and renames, mode 600.
+fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let staged = path.with_extension("new");
+    std::fs::write(&staged, bytes)?;
+    std::fs::set_permissions(&staged, Permissions::from_mode(0o600))?;
+    std::fs::rename(staged, path)
+}
+
+/// The host key, made on first use.
+pub fn host_key(folder: &Path) -> Result<PrivateKey, String> {
+    let path = folder.join("host_key");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return PrivateKey::from_openssh(text).map_err(|err| format!("read host key: {err}"));
+    }
+    ensure(folder).map_err(|err| format!("create {}: {err}", folder.display()))?;
+    let mut seed = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed)
+        .map_err(|_| "make host key: no randomness".to_owned())?;
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let text = key
+        .to_openssh(LineEnding::LF)
+        .map_err(|err| format!("write host key: {err}"))?;
+    write(&path, text.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))?;
+    Ok(key)
+}
+
+/// The key's public blob, as SSH sends it.
+pub fn blob(key: &PublicKey) -> Vec<u8> {
+    key.to_bytes().unwrap_or_default()
+}
+
+/// The OpenSSH line of a key, without its comment.
+pub fn line(key: &PublicKey) -> String {
+    let mut key = key.clone();
+    key.set_comment("");
+    key.to_openssh().unwrap_or_default().trim().to_owned()
+}
+
+pub fn phones(folder: &Path) -> Vec<Phone> {
+    std::fs::read_to_string(folder.join("phones.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_phones(folder: &Path, phones: &[Phone]) -> Result<(), String> {
+    ensure(folder).map_err(|err| format!("create {}: {err}", folder.display()))?;
+    let text = serde_json::to_string_pretty(phones).map_err(|err| err.to_string())?;
+    let path = folder.join("phones.json");
+    write(&path, text.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+/// Adds the phone, or gives a phone that pairs again its new name and date.
+pub fn add(folder: &Path, key: &str, name: &str) -> Result<(), String> {
+    let mut all = phones(folder);
+    let now = now();
+    match all.iter_mut().find(|phone| phone.key == key) {
+        Some(phone) => {
+            phone.name = name.to_owned();
+            phone.paired = now;
+            phone.seen = now;
+        }
+        None => all.push(Phone {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            paired: now,
+            seen: now,
+        }),
+    }
+    save_phones(folder, &all)
+}
+
+pub fn remove(folder: &Path, key: &str) -> Result<(), String> {
+    let mut all = phones(folder);
+    all.retain(|phone| phone.key != key);
+    save_phones(folder, &all)
+}
+
+/// Notes that a phone connected; written at most once a minute per phone.
+pub fn seen(folder: &Path, key: &str) {
+    let mut all = phones(folder);
+    let now = now();
+    let Some(phone) = all.iter_mut().find(|phone| phone.key == key) else {
+        return;
+    };
+    if now.saturating_sub(phone.seen) < 60 {
+        return;
+    }
+    phone.seen = now;
+    let _ = save_phones(folder, &all);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_host_key_stays_and_phones_come_and_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("remote");
+        let first = host_key(&folder).unwrap();
+        let again = host_key(&folder).unwrap();
+        assert_eq!(first.public_key(), again.public_key());
+        let mode = std::fs::metadata(folder.join("host_key")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(line(first.public_key()).starts_with("ssh-ed25519 AAAA"));
+
+        add(&folder, "ecdsa-sha2-nistp256 AAAA1", "Phone").unwrap();
+        add(&folder, "ecdsa-sha2-nistp256 AAAA2", "Other").unwrap();
+        add(&folder, "ecdsa-sha2-nistp256 AAAA1", "Renamed").unwrap();
+        let all = phones(&folder);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "Renamed");
+        remove(&folder, "ecdsa-sha2-nistp256 AAAA1").unwrap();
+        assert_eq!(phones(&folder).len(), 1);
+    }
+}

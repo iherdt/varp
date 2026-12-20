@@ -44,6 +44,7 @@ mod files;
 mod mirror;
 mod named;
 mod ops;
+pub(crate) mod phone;
 mod push;
 mod sessions;
 pub(crate) mod shown;
@@ -214,6 +215,8 @@ impl RemoteBridgeServer {
         agent::codex::server::live_on(runtime.handle().clone());
         push::start(runtime.handle(), spawner.clone());
         runtime.spawn(accept_loop(listener, spawner));
+        // The phone's own way in, beside the socket (Varp; see `phone`).
+        phone::start(runtime.handle(), socket_path.clone());
 
         log::info!("remote bridge listening on {}", socket_path.display());
         self.runtime = Some(runtime);

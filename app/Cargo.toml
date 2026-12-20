@@ -175,6 +175,7 @@ regex_dfas.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 ring = "0.17.13"
+russh = { version = "0.66", default-features = false, features = ["ring", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa"] }
 rust-embed.workspace = true
 sentry-log = { workspace = true, optional = true }
 inventory = "0.3"
