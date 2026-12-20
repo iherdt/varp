@@ -1,4 +1,4 @@
-//! Settings > Phone: pairing a phone with this Mac by a code, and the phones
+//! Settings > Remote Control: pairing a phone with this Mac by a code, and the phones
 //! that are paired (Varp; see `local_control::remote::phone`).
 
 use std::cell::RefCell;
@@ -45,7 +45,7 @@ pub struct PhonePageView {
 impl PhonePageView {
     pub fn new(ctx: &mut ViewContext<Self>) -> Self {
         let mut view = Self {
-            page: PageType::new_monolith(PhoneWidget::default(), Some("Phone"), false),
+            page: PageType::new_monolith(PhoneWidget::default(), Some("Remote Control"), false),
             ticking: false,
         };
         view.tick(ctx);
@@ -243,7 +243,7 @@ impl SettingsWidget for PhoneWidget {
     type View = PhonePageView;
 
     fn search_terms(&self) -> &str {
-        "phone iphone pair pairing qr code mobile companion remote varp app"
+        "remote control phone iphone pair pairing qr code nearby mobile companion varp app"
     }
 
     fn render(&self, _view: &PhonePageView, appearance: &Appearance, _app: &AppContext) -> Box<dyn Element> {
@@ -251,11 +251,11 @@ impl SettingsWidget for PhoneWidget {
         let mut column = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Start);
         column.add_child(Self::text(
             appearance,
-            "Follow and answer your coding agents from the Varp app on your iPhone. The phone \
-             connects to Varp itself, over your network or VPN; Remote Login is not needed. \
-             On the same network, the phone finds this Mac by itself: pick it there, then click \
-             here the code the phone shows. Or click Pair a phone and scan the code. \
-             Pair only phones you own: a paired phone can type into your terminals."
+            "Use Varp from your iPhone: follow your coding agents and answer them in the Varp \
+             app. The phone connects to Varp itself, over your network or VPN; macOS Remote Login \
+             is not needed. On the same Wi-Fi, pick this Mac in the app, then click here the code \
+             the phone shows. Or click Pair a phone and scan the code. Pair only phones you own: \
+             a paired phone can type into your terminals."
                 .to_owned(),
         ));
         if let Some(Err(error)) = &snapshot.listening {

@@ -154,7 +154,7 @@ const ALL_SECTIONS: &[SettingsSection] = &[
 /// slug it was seeded from, because the slug is a stored contract that the
 /// rename must not follow.
 const SECTIONS_WITH_RENAMED_DISPLAY_LABELS: &[SettingsSection] =
-    &[SettingsSection::WarpCloudAgentAPIKeys];
+    &[SettingsSection::WarpCloudAgentAPIKeys, SettingsSection::Phone];
 
 #[test]
 fn all_sections_list_is_exhaustive() {
