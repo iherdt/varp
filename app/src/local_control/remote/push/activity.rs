@@ -379,7 +379,7 @@ fn show(activity: &mut Activity, seen: &Seen, phase: Phase, host: &str, now: u64
     let progress = activity.progress.as_mut()?;
     progress.read();
     let words = match phase {
-        Phase::Asking => source.question(),
+        Phase::Asking => progress.question().or_else(|| source.question()),
         Phase::Done => source.answer(),
         _ => None,
     };
