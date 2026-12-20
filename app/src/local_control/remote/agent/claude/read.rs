@@ -247,6 +247,16 @@ fn step(rows: &[String], cols: usize) -> Option<Question> {
     let mut selected = None;
     let mut column = 0;
     let mut end = first;
+    // A row under an answer that does not go on with its words describes it
+    // ("Red" and under it "First choice."): put after a dot.
+    let mut described = false;
+    // A question the agent asks of its own accord has a bar in front of its
+    // rows, and need not end with a question mark.
+    let barred = rows[..first]
+        .iter()
+        .rev()
+        .find(|row| !row.trim().is_empty())
+        .is_some_and(|row| row.trim().starts_with('│'));
     while let Some(row) = rows.get(end) {
         let entry = NUMBERED.captures(row);
         let is_next = entry
@@ -258,17 +268,24 @@ fn step(rows: &[String], cols: usize) -> Option<Question> {
                     return None;
                 }
                 column = length(row) - length(&entry[4]);
+                described = false;
                 choices.push(entry[4].to_owned());
             }
             // A long answer goes on in the next row, under its own words.
             (None, Some(last)) if !row.trim().is_empty() && indent(row) >= column => {
-                join(last, &rows[end - 1], row, cols);
+                if barred && !described && !wraps(&rows[end - 1], row, cols) {
+                    described = true;
+                    last.push_str(" · ");
+                    last.push_str(row.trim());
+                } else {
+                    join(last, &rows[end - 1], row, cols);
+                }
             }
             _ => break,
         }
         end += 1;
     }
-    let selected = selected?;
+    let mut selected = selected?;
     // Under the answers there is room for hints at keys and the frame, no more.
     if choices.len() < 2
         || rows[end..].iter().filter(|row| !row.trim().is_empty()).count() > 3
@@ -283,24 +300,36 @@ fn step(rows: &[String], cols: usize) -> Option<Question> {
     if above.last().is_some_and(|row| row.trim().is_empty()) {
         above = &above[..above.len() - 1];
     }
-    let words = above
-        .iter()
-        .rev()
-        .take(3)
-        .take_while(|row| {
-            let text = row.trim();
-            !(text.is_empty() || text.starts_with('│') || is_rule(text) || is_dashes(text))
-        })
-        .count();
+    let words = match barred {
+        true => above.iter().rev().take(8).take_while(|row| row.trim().starts_with('│')).count(),
+        false => above
+            .iter()
+            .rev()
+            .take(3)
+            .take_while(|row| {
+                let text = row.trim();
+                !(text.is_empty() || text.starts_with('│') || is_rule(text) || is_dashes(text))
+            })
+            .count(),
+    };
     let (above, question) = above.split_at(above.len() - words);
     let text = question
         .iter()
-        .map(|row| row.trim())
+        .map(|row| row.trim().trim_start_matches('│').trim())
+        .filter(|row| !row.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    if !text.ends_with('?') {
+    if if barred { text.is_empty() } else { !text.ends_with('?') } {
         return None;
     }
+    // Its last answer is a field to type into: that takes the terminal.
+    if barred && choices.last().is_some_and(|last| last.to_lowercase().starts_with("type something")) {
+        choices.pop();
+        if choices.len() < 2 || selected as usize > choices.len() {
+            return None;
+        }
+    }
+    selected = selected.min(choices.len() as u32);
 
     // What it is about: from the rule the program drew, down to the question.
     let (mut title, mut body) = ("", above);
