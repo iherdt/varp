@@ -16,10 +16,14 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::devices;
+use super::progress::{Progress, Shown};
+use super::seal;
 use super::watch::Doing;
+use super::words::Source;
 
 /// How many activities this Mac keeps at most, for all phones together.
 const MOST: usize = 16;
@@ -33,6 +37,17 @@ const IDLE_LOOKS: u8 = 2;
 const NEVER_STARTED: u64 = 120_000;
 
 const RELAY_ANSWERS: Duration = Duration::from_secs(20);
+
+/// What the activity shows besides its phase is told again at most this
+/// often (milliseconds): iOS takes only so many updates.
+const SHOWN_EVERY: u64 = 12_000;
+
+/// A session as the watch sees it.
+pub(super) struct Seen {
+    pub id: String,
+    pub doing: Option<Doing>,
+    pub words: Source,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -53,7 +68,7 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct Activity {
     pub device: String,
     /// The session's id (the agent's own).
@@ -66,6 +81,16 @@ pub(super) struct Activity {
     told: Phase,
     worked: bool,
     idle: u8,
+    /// The phone's key for this Mac, which what is shown is sealed with. Without
+    /// one only the phase is told.
+    key: Option<Vec<u8>>,
+    /// The phone's name for this Mac.
+    name: String,
+    progress: Option<Progress>,
+    shown: Option<Shown>,
+    shown_at: u64,
+    /// Told that it ended: gone after this look.
+    ended: bool,
 }
 
 /// What is to be told to one activity.
@@ -76,14 +101,18 @@ pub(super) struct Tell {
     pub end: bool,
     pub phase: Phase,
     pub alert: bool,
+    /// What is shown, sealed.
+    pub data: Option<String>,
 }
 
 static ACTIVITIES: Mutex<Vec<Activity>> = Mutex::new(Vec::new());
 
-/// `push.activity`: `{"device", "session", "relay", "address", "expires"}`,
-/// or with `"address": null` to forget the activities of that phone for that
-/// session.
-pub(super) fn op(args: &Value, now: u64) -> Result<Value, String> {
+/// `push.activity`: `{"device", "session", "relay", "address", "expires",
+/// "key", "name"}`, or with `"address": null` to forget the activities of that
+/// phone for that session. Answers `{"here": …}`: whether the session runs on
+/// this Mac. One that does not is not taken: the phone hands it to the Mac it
+/// runs on.
+pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
     let device = args["device"]
         .as_str()
         .filter(|device| devices::is_id(device))
@@ -95,6 +124,9 @@ pub(super) fn op(args: &Value, now: u64) -> Result<Value, String> {
     if args["address"].is_null() {
         return Ok(json!({}));
     }
+    if !here {
+        return Ok(json!({ "here": false }));
+    }
     let relay = text("relay")
         .filter(|relay| devices::is_relay(relay))
         .ok_or("relay: an https address")?;
@@ -103,6 +135,11 @@ pub(super) fn op(args: &Value, now: u64) -> Result<Value, String> {
         .filter(|address| address.starts_with("v1.") && address.len() <= 1300)
         .ok_or("address: what the relay gave the phone for the activity")?;
     let expires = args["expires"].as_u64().ok_or("expires: when the address runs out")?;
+    let sealing = args["key"]
+        .as_str()
+        .and_then(|key| base64::engine::general_purpose::STANDARD.decode(key).ok())
+        .filter(|key| key.len() == 32);
+    let name = args["name"].as_str().unwrap_or_default().chars().take(60).collect();
     all.retain(|activity| activity.expires > now);
     if all.len() >= MOST {
         all.remove(0);
@@ -117,8 +154,14 @@ pub(super) fn op(args: &Value, now: u64) -> Result<Value, String> {
         told: Phase::Working,
         worked: false,
         idle: 0,
+        key: sealing,
+        name,
+        progress: None,
+        shown: None,
+        shown_at: 0,
+        ended: false,
     });
-    Ok(json!({}))
+    Ok(json!({ "here": true }))
 }
 
 /// Whether `device` has an activity for `session`: it is told there, and
@@ -135,10 +178,86 @@ pub(super) fn any() -> bool {
     !ACTIVITIES.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
 }
 
-/// What the sessions do now (`(session id, doing)`), and what is to be told for it.
-pub(super) fn look(sessions: &[(String, Option<Doing>)], now: u64) -> Vec<Tell> {
+/// The sessions this Mac knows of, by id, as the last look found them: a
+/// phone asks whether the session it shows runs here.
+static HERE: Mutex<Option<(u64, Vec<String>)>> = Mutex::new(None);
+
+pub(super) fn saw(ids: Vec<String>, now: u64) {
+    *HERE.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, ids));
+}
+
+/// Whether `session` runs on this Mac, as far as a look in the last minute
+/// knows. `None` when there was no such look.
+pub(super) fn here(session: &str, now: u64) -> Option<bool> {
+    let seen = HERE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (at, ids) = seen.as_ref()?;
+    (now.saturating_sub(*at) < 60_000).then(|| ids.iter().any(|id| id == session))
+}
+
+/// What the sessions do now, and what is to be told for it. Reads the
+/// conversations of the sessions that have an activity: run it where that may
+/// take a moment.
+pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
     let mut all = ACTIVITIES.lock().unwrap_or_else(PoisonError::into_inner);
-    step(&mut all, sessions, now)
+    let doing: Vec<(String, Option<Doing>)> = sessions.iter().map(|seen| (seen.id.clone(), seen.doing)).collect();
+    let mut tells = step(&mut all, &doing, now);
+    // What an ended one says last is worked out before it goes.
+    let host = super::ops::gethostname().unwrap_or_default();
+    for tell in &mut tells {
+        let Some(activity) = all.iter_mut().find(|activity| activity.address == tell.address) else {
+            continue;
+        };
+        let seen = sessions.iter().find(|seen| seen.id == activity.session);
+        if let Some((data, shown)) = seen.and_then(|seen| show(activity, seen, tell.phase, &host)) {
+            tell.data = Some(data);
+            activity.shown = Some(shown);
+            activity.shown_at = now;
+        }
+    }
+    all.retain(|activity| !activity.ended);
+    // What is shown changed while the phase stayed: told now and then.
+    for activity in all.iter_mut() {
+        if tells.iter().any(|tell| tell.address == activity.address) || now.saturating_sub(activity.shown_at) < SHOWN_EVERY {
+            continue;
+        }
+        let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) else { continue };
+        let Some((data, shown)) = show(activity, seen, activity.told, &host) else { continue };
+        if activity.shown.as_ref() == Some(&shown) {
+            continue;
+        }
+        activity.shown = Some(shown);
+        activity.shown_at = now;
+        tells.push(Tell {
+            relay: activity.relay.clone(),
+            address: activity.address.clone(),
+            end: false,
+            phase: activity.told,
+            alert: false,
+            data: Some(data),
+        });
+    }
+    tells
+}
+
+/// What the activity shows now, sealed, and as it is.
+fn show(activity: &mut Activity, seen: &Seen, phase: Phase, host: &str) -> Option<(String, Shown)> {
+    let key = activity.key.clone()?;
+    let Source::Claude(session) = &seen.words else { return None };
+    if activity.progress.is_none() {
+        let file = super::super::transcript::session_file(&dirs::home_dir()?, session)?;
+        activity.progress = Some(Progress::of(file));
+    }
+    let progress = activity.progress.as_mut()?;
+    progress.read();
+    let words = match phase {
+        Phase::Asking => seen.words.question(),
+        Phase::Done => seen.words.answer(),
+        _ => None,
+    };
+    let name = if activity.name.is_empty() { host } else { activity.name.as_str() };
+    let shown = progress.shown(phase.word(), words, name);
+    let data = seal::seal(&key, serde_json::to_string(&shown).ok()?.as_bytes())?;
+    Some((data, shown))
 }
 
 fn step(all: &mut Vec<Activity>, sessions: &[(String, Option<Doing>)], now: u64) -> Vec<Tell> {
@@ -154,6 +273,7 @@ fn step(all: &mut Vec<Activity>, sessions: &[(String, Option<Doing>)], now: u64)
                 end,
                 phase,
                 alert,
+                data: None,
             });
         };
         let doing = sessions.iter().find(|(key, _)| *key == activity.session).map(|(_, doing)| *doing);
@@ -161,7 +281,8 @@ fn step(all: &mut Vec<Activity>, sessions: &[(String, Option<Doing>)], now: u64)
             // The session went away: the tab was closed, the agent ended.
             None if now.saturating_sub(activity.since) > NEVER_STARTED || activity.worked => {
                 tell(true, Phase::Stopped, false);
-                false
+                activity.ended = true;
+                true
             }
             None | Some(None) => true,
             Some(Some(Doing::Working)) => {
@@ -188,7 +309,7 @@ fn step(all: &mut Vec<Activity>, sessions: &[(String, Option<Doing>)], now: u64)
                 let never = !activity.worked && now.saturating_sub(activity.since) > NEVER_STARTED;
                 if finished || never {
                     tell(true, Phase::Done, finished);
-                    return false;
+                    activity.ended = true;
                 }
                 true
             }
@@ -207,6 +328,7 @@ pub(super) async fn send(tell: Tell, now: u64) {
             "phase": tell.phase.word(),
             "at": now / 1000,
             "alert": tell.alert,
+            "data": tell.data,
         },
     });
     static CLIENT: OnceLock<http_client::Client> = OnceLock::new();
@@ -248,7 +370,19 @@ mod tests {
             told: Phase::Working,
             worked: false,
             idle: 0,
+            key: None,
+            name: String::new(),
+            progress: None,
+            shown: None,
+            shown_at: 0,
+            ended: false,
         }
+    }
+
+    fn step(all: &mut Vec<Activity>, sessions: &[(String, Option<Doing>)], now: u64) -> Vec<Tell> {
+        let tells = super::step(all, sessions, now);
+        all.retain(|activity| !activity.ended);
+        tells
     }
 
     fn told(tells: &[Tell]) -> Vec<(bool, Phase, bool)> {
@@ -292,12 +426,14 @@ mod tests {
     fn a_phone_hands_over_an_activity_and_takes_it_back() {
         let args = json!({ "device": "phone-x", "session": "s-9",
             "relay": "https://push.example/", "address": "v1.abc", "expires": 9_000_000u64 });
-        op(&args, 1_000).expect("taken");
+        assert_eq!(op(&args, 1_000, false).expect("answered"), json!({ "here": false }));
+        assert!(!covers("phone-x", "s-9"));
+        op(&args, 1_000, true).expect("taken");
         assert!(covers("phone-x", "s-9"));
         assert!(!covers("phone-y", "s-9"));
         assert!(op(&json!({ "device": "phone-x", "session": "s-9", "relay": "file:///x",
-            "address": "v1.abc", "expires": 1 }), 1_000).is_err());
-        op(&json!({ "device": "phone-x", "session": "s-9", "address": null }), 1_000).expect("forgotten");
+            "address": "v1.abc", "expires": 1 }), 1_000, true).is_err());
+        op(&json!({ "device": "phone-x", "session": "s-9", "address": null }), 1_000, true).expect("forgotten");
         assert!(!covers("phone-x", "s-9"));
     }
 }
