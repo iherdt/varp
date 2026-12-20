@@ -72,6 +72,9 @@ struct State {
     /// one was tried: after `TYPED_TRIES` pairing closes.
     typed: Option<String>,
     typed_misses: u8,
+    /// What to type on a phone on another network: this Mac's VPN addresses, each
+    /// with its name when the VPN's DNS has one. Looked up after pairing opens.
+    away: Vec<String>,
 }
 
 /// Wrong short codes before pairing closes: one in 200,000 to guess it.
@@ -94,6 +97,8 @@ pub struct Snapshot {
     pub invite: Option<Invite>,
     /// The six digits to type on the phone, while pairing is open.
     pub typed: Option<String>,
+    /// This Mac's address on a VPN, to type with the six digits away from its Wi-Fi.
+    pub away: Vec<String>,
     pub request: Option<Asking>,
     pub listening: Option<Result<u16, String>>,
 }
@@ -110,6 +115,7 @@ pub fn snapshot() -> Snapshot {
     }
     Snapshot {
         typed: state.invite.as_ref().and(state.typed.clone()),
+        away: if state.invite.is_some() { state.away.clone() } else { Vec::new() },
         invite: state.invite.clone(),
         request: state
             .request
@@ -143,6 +149,13 @@ pub fn open_pairing() -> Result<Invite, String> {
     state.invite = Some(invite.clone());
     state.typed = invite::new_typed_code();
     state.typed_misses = 0;
+    state.away = Vec::new();
+    drop(state);
+    // A name lookup can take a moment: off the main thread.
+    std::thread::spawn(|| {
+        let away = away_addresses();
+        self::state().away = away;
+    });
     Ok(invite)
 }
 
@@ -224,6 +237,12 @@ pub fn phones() -> Vec<Phone> {
 }
 
 /// Forgets a phone and ends its sessions.
+/// A new name for a paired phone, from Settings > Remote Control.
+pub fn rename_phone(key: &str, name: &str) -> Result<(), String> {
+    let folder = store::folder().ok_or("no home folder")?;
+    store::rename(&folder, key, name)
+}
+
 pub fn remove_phone(key: &str) -> Result<(), String> {
     let folder = store::folder().ok_or("no home folder")?;
     store::remove(&folder, key)?;
@@ -423,6 +442,64 @@ fn scutil(key: &str) -> Option<String> {
 /// interfaces that are up (Wi-Fi and Ethernet first, then VPNs), then its
 /// `.local` name.
 fn addresses() -> Vec<String> {
+    let mut addresses: Vec<String> = interface_addresses().into_iter().map(|(_, ip)| ip).collect();
+    addresses.dedup();
+    addresses.truncate(7);
+    if let Some(name) = scutil("LocalHostName") {
+        addresses.push(format!("{name}.local"));
+    }
+    addresses
+}
+
+/// This Mac's addresses on VPNs (tunnel interfaces), each as "name (ip)" when a
+/// reverse lookup names it, which VPNs with their own DNS answer; else the IP.
+fn away_addresses() -> Vec<String> {
+    interface_addresses()
+        .into_iter()
+        .filter(|(rank, _)| *rank == 1)
+        .map(|(_, ip)| match reverse_name(&ip) {
+            Some(name) => format!("{name} ({ip})"),
+            None => ip,
+        })
+        .take(3)
+        .collect()
+}
+
+fn reverse_name(ip: &str) -> Option<String> {
+    let ip: std::net::Ipv4Addr = ip.parse().ok()?;
+    // SAFETY: a zeroed sockaddr_in is valid; getnameinfo writes at most host.len() bytes.
+    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    #[cfg(target_os = "macos")]
+    {
+        address.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+    }
+    address.sin_family = libc::AF_INET as libc::sa_family_t;
+    address.sin_addr = libc::in_addr { s_addr: u32::from(ip).to_be() };
+    let mut host = [0 as libc::c_char; 256];
+    let result = unsafe {
+        libc::getnameinfo(
+            &address as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            host.as_mut_ptr(),
+            host.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            libc::NI_NAMEREQD,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(host.as_ptr()) }
+        .to_string_lossy()
+        .trim_end_matches('.')
+        .to_owned();
+    (!name.is_empty() && name.parse::<std::net::IpAddr>().is_err()).then_some(name)
+}
+
+/// IPv4 addresses of the interfaces that are up, ranked: 0 Wi-Fi and Ethernet,
+/// 1 tunnels (VPNs), 2 the rest.
+fn interface_addresses() -> Vec<(u8, String)> {
     let mut found: Vec<(u8, String)> = Vec::new();
     unsafe {
         let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -452,13 +529,7 @@ fn addresses() -> Vec<String> {
         }
     }
     found.sort();
-    let mut addresses: Vec<String> = found.into_iter().map(|(_, ip)| ip).collect();
-    addresses.dedup();
-    addresses.truncate(7);
-    if let Some(name) = scutil("LocalHostName") {
-        addresses.push(format!("{name}.local"));
-    }
-    addresses
+    found
 }
 
 #[cfg(test)]
