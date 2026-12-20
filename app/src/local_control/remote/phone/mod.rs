@@ -68,7 +68,14 @@ struct State {
     /// network: others are refused for a while, so nobody nearby can keep
     /// putting the question up.
     nearby_refused: Option<std::time::Instant>,
+    /// The short code to type, while pairing is open, and how often a wrong
+    /// one was tried: after `TYPED_TRIES` pairing closes.
+    typed: Option<String>,
+    typed_misses: u8,
 }
+
+/// Wrong short codes before pairing closes: one in 200,000 to guess it.
+const TYPED_TRIES: u8 = 5;
 
 /// How long phones found on the network are refused after one was turned away.
 const NEARBY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -85,6 +92,8 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// What Settings > Remote Control shows.
 pub struct Snapshot {
     pub invite: Option<Invite>,
+    /// The six digits to type on the phone, while pairing is open.
+    pub typed: Option<String>,
     pub request: Option<Asking>,
     pub listening: Option<Result<u16, String>>,
 }
@@ -100,6 +109,7 @@ pub fn snapshot() -> Snapshot {
         state.invite = None;
     }
     Snapshot {
+        typed: state.invite.as_ref().and(state.typed.clone()),
         invite: state.invite.clone(),
         request: state
             .request
@@ -131,7 +141,18 @@ pub fn open_pairing() -> Result<Invite, String> {
     let mut state = state();
     answer_locked(&mut state, Answer::Deny);
     state.invite = Some(invite.clone());
+    state.typed = invite::new_typed_code();
+    state.typed_misses = 0;
     Ok(invite)
+}
+
+/// Whether pairing is open: a phone where the code was typed asks the Macs
+/// nearby, to find the one that shows it.
+pub fn pairing_open() -> bool {
+    state()
+        .invite
+        .as_ref()
+        .is_some_and(|invite| !invite.is_expired(SystemTime::now()))
 }
 
 pub fn close_pairing() {
@@ -271,10 +292,14 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
     let fail = |error: &str| serde_json::json!({ "ok": false, "error": error }).to_string();
     // A phone with the code the Mac shows, or one that found the Mac on the
     // network: that one needs no code, the six digits alone decide.
-    let (token, name, nearby) = if let Some((token, name)) = invite::parse_pair_command(command) {
-        (token, name, false)
+    // A phone where the short code was typed is checked like one with the
+    // whole code, and both derive the secret from the digits.
+    let (token, name, nearby, typed) = if let Some((token, name)) = invite::parse_pair_command(command) {
+        (token, name, false, None)
     } else if let Some(name) = invite::parse_nearby_command(command) {
-        (invite::NEARBY, name, true)
+        (invite::NEARBY, name, true, None)
+    } else if let Some((digits, name)) = invite::parse_code_command(command) {
+        (invite::typed_token(&digits), name, false, Some(digits))
     } else {
         return fail("request");
     };
@@ -295,10 +320,23 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
             if invite.is_expired(SystemTime::now()) {
                 return fail("expired");
             }
-            if !same(&token, &invite.token) {
+            let expires = invite.expires;
+            if let Some(digits) = &typed {
+                let right = state.typed.as_deref().is_some_and(|code| same(code.as_bytes(), digits.as_bytes()));
+                if !right {
+                    state.typed_misses += 1;
+                    log::info!("pairing: a wrong short code was typed ({} of {TYPED_TRIES})", state.typed_misses);
+                    if state.typed_misses >= TYPED_TRIES {
+                        answer_locked(&mut state, Answer::Deny);
+                        state.invite = None;
+                        return fail("closed");
+                    }
+                    return fail("code");
+                }
+            } else if !same(&token, &invite.token) {
                 return fail("token");
             }
-            invite.expires
+            expires
         };
         if let Some(request) = state.request.as_mut() {
             // Someone else has the code too: the person is warned.
