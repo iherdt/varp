@@ -1032,8 +1032,11 @@ fn all_commands_for_all_surfaces() -> Vec<StaticCommand> {
         commands.push(CREATE_DOCKER_SANDBOX);
     }
 
+    // Warp's remote control runs through Warp's servers. Without them (Varp)
+    // the name belongs to Settings > Remote Control, the phone app.
     if FeatureFlag::CreatingSharedSessions.is_enabled()
         && FeatureFlag::HOARemoteControl.is_enabled()
+        && ChannelState::has_warp_server()
     {
         commands.push(REMOTE_CONTROL);
     }
