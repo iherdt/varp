@@ -19,6 +19,7 @@ use mcp_servers_page::MCPServersSettingsPageView;
 use nav::{SettingsNavItem, SettingsUmbrella};
 use pathfinder_geometry::vector::Vector2F;
 use privacy_page::{PrivacyPageView, PrivacyPageViewEvent};
+use phone_page::PhonePageView;
 use scripting_page::ScriptingSettingsPageView;
 use settings_file_footer::{SettingsFooterKind, SettingsFooterMouseStates, render_footer};
 use settings_page::{
@@ -109,6 +110,7 @@ mod platform_page;
 mod privacy;
 mod privacy_page;
 mod remove_custom_endpoint_confirmation_dialog;
+mod phone_page;
 mod scripting_page;
 mod set_default_model_modal;
 mod settings_file_footer;
@@ -316,6 +318,8 @@ pub enum SettingsSection {
     Keybindings,
     Privacy,
     Scripting,
+    /// Varp: pairing the phone app with this Mac.
+    Phone,
     SharedBlocks,
     Teams,
     WarpDrive,
@@ -384,6 +388,7 @@ impl SettingsSection {
             Self::Keybindings => "Keyboard shortcuts",
             Self::Privacy => "Privacy",
             Self::Scripting => "Scripting",
+            Self::Phone => "Phone",
             Self::SharedBlocks => "Shared blocks",
             Self::Teams => "Teams",
             Self::WarpDrive => "Warp Drive",
@@ -419,6 +424,7 @@ impl SettingsSection {
             "Keyboard shortcuts" => Self::Keybindings,
             "Privacy" => Self::Privacy,
             "Scripting" => Self::Scripting,
+            "Phone" => Self::Phone,
             "Shared blocks" => Self::SharedBlocks,
             "Teams" => Self::Teams,
             "Warp Drive" | "WarpDrive" => Self::WarpDrive,
@@ -1054,7 +1060,8 @@ enum NavStop {
 fn is_local_page(section: SettingsSection) -> bool {
     matches!(
         section,
-        SettingsSection::Appearance
+        SettingsSection::Phone
+            | SettingsSection::Appearance
             | SettingsSection::Features
             | SettingsSection::Keybindings
             | SettingsSection::Privacy
@@ -1186,6 +1193,7 @@ macro_rules! update_page {
             }
             SettingsPageViewHandle::Privacy(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::Scripting(handle) => $ctx.update_view(handle, $update),
+            SettingsPageViewHandle::Phone(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::WarpAgent(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::AgentProfiles(handle) => $ctx.update_view(handle, $update),
             SettingsPageViewHandle::Knowledge(handle) => $ctx.update_view(handle, $update),
@@ -1418,6 +1426,9 @@ impl SettingsView {
             SettingsPage::new(warp_drive_page_handle),
         ];
 
+        if cfg!(target_os = "macos") {
+            settings_pages.push(SettingsPage::new(ctx.add_typed_action_view(PhonePageView::new)));
+        }
         if let Some(scripting_page_handle) = scripting_page_handle {
             settings_pages.push(SettingsPage::new(scripting_page_handle));
         }
@@ -1433,6 +1444,7 @@ impl SettingsView {
         // nowhere else, so this list is the only place membership is declared.
         let mut nav_items = vec![
             SettingsNavItem::Page(SettingsSection::Account),
+            SettingsNavItem::Page(SettingsSection::Phone),
             SettingsNavItem::Umbrella(SettingsUmbrella::new(
                 "Agents",
                 vec![
@@ -2142,6 +2154,7 @@ impl SettingsView {
             SettingsPageViewHandle::Privacy(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::Warpify(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::Scripting(v) => v.as_ref(app).should_render(app),
+            SettingsPageViewHandle::Phone(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::WarpAgent(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::AgentProfiles(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::Knowledge(v) => v.as_ref(app).should_render(app),
