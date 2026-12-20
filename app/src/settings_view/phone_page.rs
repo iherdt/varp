@@ -335,14 +335,39 @@ impl SettingsWidget for PhoneWidget {
             Flex::column()
                 .with_cross_axis_alignment(CrossAxisAlignment::Start)
                 .with_child(qr)
+                .with_children(snapshot.typed.as_ref().map(|digits| {
+                    // The short code, large enough to read across the desk.
+                    Container::new(
+                        appearance
+                            .ui_builder()
+                            .span(format!("{} {}", &digits[..3], &digits[3..]))
+                            .with_style(warpui::ui_components::components::UiComponentStyles {
+                                font_size: Some(30.),
+                                font_weight: Some(warpui::fonts::Weight::Bold),
+                                ..Default::default()
+                            })
+                            .build()
+                            .finish(),
+                    )
+                    .with_margin_top(14.)
+                    .finish()
+                }))
                 .with_child(
                     Container::new(Self::text(
                         appearance,
-                        format!(
-                            "In the Varp app, tap Pair a Mac and scan this code. It works once, for {}:{:02} more.",
-                            left / 60,
-                            left % 60
-                        ),
+                        match &snapshot.typed {
+                            Some(_) => format!(
+                                "In the Varp app, tap Pair a Mac and scan this code, or tap Enter Code and type \
+                                 the six digits. It works once, for {}:{:02} more.",
+                                left / 60,
+                                left % 60
+                            ),
+                            None => format!(
+                                "In the Varp app, tap Pair a Mac and scan this code. It works once, for {}:{:02} more.",
+                                left / 60,
+                                left % 60
+                            ),
+                        },
                     ))
                     .with_margin_top(12.)
                     .finish(),
@@ -362,14 +387,11 @@ impl SettingsWidget for PhoneWidget {
                             self.button(appearance, ButtonVariant::Secondary, &self.stop, "Stop", PhonePageAction::Stop),
                         ]));
                     if copied {
-                        // What was copied, so it can be checked or typed by hand.
                         column.add_child(
                             Container::new(Self::text(
                                 appearance,
-                                format!(
-                                    "Copied to the clipboard. In the Varp app, tap Pair a Mac, then Paste:\n{}",
-                                    invite.text()
-                                ),
+                                "Copied. On an iPhone signed in to the same Apple Account, tap Paste in the Varp app."
+                                    .to_owned(),
                             ))
                             .with_margin_top(10.)
                             .finish(),

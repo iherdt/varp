@@ -96,6 +96,39 @@ pub fn code(host_key_blob: &[u8], phone_key_blob: &[u8], token: &[u8]) -> String
     format!("{} {}", &digits[..3], &digits[3..])
 }
 
+/// A code short enough to type: six random digits, shown next to the QR code
+/// while pairing is open.
+pub fn new_typed_code() -> Option<String> {
+    let mut bytes = [0u8; 4];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
+    Some(format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000))
+}
+
+/// The secret that stands in for a code's in the six matching digits when
+/// the phone typed the short code: both sides derive it from what was typed.
+pub fn typed_token(digits: &str) -> [u8; 16] {
+    let mut input = b"varp-pair-typed-v1".to_vec();
+    input.extend_from_slice(digits.as_bytes());
+    let mut token = [0u8; 16];
+    token.copy_from_slice(&digest(&SHA256, &input).as_ref()[..16]);
+    token
+}
+
+/// `pair-code <six digits> <name as base64url>`: a phone where the person
+/// typed the short code → the digits and the phone's name.
+pub fn parse_code_command(command: &str) -> Option<(String, String)> {
+    let mut parts = command.split(' ');
+    if parts.next()? != "pair-code" {
+        return None;
+    }
+    let digits = parts.next()?;
+    let name = parts.next().unwrap_or("");
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_digit()) || parts.next().is_some() {
+        return None;
+    }
+    Some((digits.to_owned(), phone_name(name)))
+}
+
 /// `pair <token as hex> <name as base64url>` → the token and the phone's name.
 pub fn parse_pair_command(command: &str) -> Option<([u8; 16], String)> {
     let mut parts = command.split(' ');
@@ -146,6 +179,20 @@ fn phone_name(encoded: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_code_is_six_digits_and_a_name() {
+        assert_eq!(
+            parse_code_command("pair-code 482913 aVBob25l"),
+            Some(("482913".to_owned(), "iPhone".to_owned()))
+        );
+        assert_eq!(parse_code_command("pair-code 48291 aVBob25l"), None);
+        assert_eq!(parse_code_command("pair-code 48291x aVBob25l"), None);
+        assert_eq!(parse_code_command("pair 482913 aVBob25l"), None);
+        assert_ne!(typed_token("482913"), typed_token("482914"));
+        let code = new_typed_code().expect("randomness");
+        assert!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()));
+    }
 
     fn invite() -> Invite {
         Invite {
