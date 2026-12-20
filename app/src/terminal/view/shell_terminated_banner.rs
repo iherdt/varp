@@ -213,7 +213,7 @@ impl TerminationType {
                         .build()
                         .on_click(|ctx, _, _| {
                             ctx.dispatch_typed_action(Action::OpenUrl(
-                                "https://github.com/warpdotdev/Warp/issues/new/choose".to_string(),
+                                crate::util::links::new_issue_url().to_string(),
                             ));
                         })
                         .finish(),
@@ -251,7 +251,7 @@ impl TerminationType {
                         .build()
                         .on_click(|ctx, _, _| {
                             ctx.dispatch_typed_action(Action::OpenUrl(
-                                "https://github.com/warpdotdev/Warp/issues/new/choose".to_string(),
+                                crate::util::links::new_issue_url().to_string(),
                             ));
                         })
                         .finish(),
