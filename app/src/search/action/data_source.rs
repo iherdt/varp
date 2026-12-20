@@ -83,6 +83,10 @@ impl CommandBindingDataSource {
             .into_iter()
             .filter_map(|lens| CommandBinding::from_lens(lens, ctx))
             .filter(|binding| binding_filter_fn.as_ref().is_none_or(|f| f(binding)))
+            .filter(|binding| {
+                warp_core::channel::ChannelState::has_warp_server()
+                    || !needs_warp_server(&binding.name)
+            })
             .map(Arc::new)
             .map(|binding| (binding.id, binding))
             .collect();
@@ -107,6 +111,68 @@ impl SyncDataSource for CommandBindingDataSource {
                 Box::new(search_error) as DataSourceRunErrorWrapper
             })
     }
+}
+
+/// Varp: commands for Warp's account, AI, Drive, sharing and links, which a
+/// build without Warp's servers cannot carry out.
+fn needs_warp_server(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ai_assistant_panel:",
+        "terminal:agent_onboarding_flow_",
+        "terminal:ask_ai_assistant",
+        "workspace:create_personal_",
+        "workspace:create_team_",
+        "workspace:import_to_",
+        "workspace:link_to_",
+    ];
+    const NAMES: &[&str] = &[
+        "input:clear_and_reset_ai_context_menu_query",
+        "input:toggle_natural_language_command_search",
+        "pane:share_pane_contents",
+        "terminal:generate_codebase_index",
+        "terminal:jump_to_latest_agent_message",
+        "terminal:load_agent_mode_conversation",
+        "terminal:open_share_block_modal",
+        "terminal:share_current_session",
+        "terminal:stop_sharing_current_session",
+        "terminal:toggle_conversation_details_panel",
+        "terminal:toggle_teams_modal",
+        "workspace:check_for_updates",
+        "workspace:copy_access_token_to_clipboard",
+        "workspace:export_all_warp_drive_objects",
+        "workspace:init_project_rules",
+        "workspace:left_panel_warp_drive",
+        "workspace:log_out",
+        "workspace:open_agent_cli_launch_modal",
+        "workspace:open_ai_fact_collection",
+        "workspace:open_auto_handoff_sleep_modal",
+        "workspace:open_build_plan_migration_modal",
+        "workspace:open_chatgpt_plan_modal",
+        "workspace:open_free_ai_removal_modal",
+        "workspace:open_mcp_servers",
+        "workspace:open_openwarp_launch_modal",
+        "workspace:open_orchestration_launch_modal",
+        "workspace:open_oz_launch_modal",
+        "workspace:search_drive",
+        "workspace:send_feedback",
+        "workspace:show_ai_settings_page",
+        "workspace:show_hoa_onboarding_flow",
+        "workspace:show_mcp_servers_settings_page",
+        "workspace:show_settings_account_page",
+        "workspace:show_settings_billing_and_usage_page",
+        "workspace:show_settings_environments_page",
+        "workspace:show_settings_shared_blocks_page",
+        "workspace:show_settings_teams_page",
+        "workspace:toggle_agent_management_view",
+        "workspace:toggle_ai_assistant",
+        "workspace:toggle_resource_center",
+        "workspace:toggle_warp_drive",
+        "workspace:trigger_auto_handoff_to_cloud",
+        "workspace:update_and_relaunch",
+        "workspace:view_changelog",
+        "workspace:write_codebase_index",
+    ];
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name)
 }
 
 pub enum Event {
