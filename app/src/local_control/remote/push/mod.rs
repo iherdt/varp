@@ -166,6 +166,33 @@ pub(super) async fn op(op: &str, args: &Value) -> OpResult {
     }
 }
 
+/// Tells every phone that gets notifications from this Mac that another
+/// phone was just paired with it, so that a phone nobody meant to add does
+/// not go unnoticed.
+pub(super) fn paired(phone: &str) {
+    let host = ops::gethostname().unwrap_or_else(|| "this Mac".to_owned());
+    let text = format!(
+        "\u{201c}{phone}\u{201d} can now control {host}. Not you? In Varp on the Mac, open Settings \u{203a} Phone and remove it."
+    );
+    tokio::spawn(async move {
+        let all = tokio::task::spawn_blocking(devices::all).await.unwrap_or_default();
+        for device in all {
+            let message = json!({
+                "v": 1,
+                "id": uuid::Uuid::new_v4().to_string(),
+                "kind": "paired",
+                "at": now(),
+                "machine": device.machine,
+                "host": host,
+                "text": text,
+            });
+            if let Err(error) = tell(&device, "paired", &message, None, DONE_KEPT).await {
+                log::info!("a phone was not told of the new one: {error}");
+            }
+        }
+    });
+}
+
 /// Starts the watch. It ends with the runtime, and does nothing while no
 /// phone is registered.
 pub(super) fn start(runtime: &Handle, spawner: BridgeSpawner) {

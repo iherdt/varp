@@ -214,9 +214,9 @@ impl RemoteBridgeServer {
         let spawner = LocalControlBridge::handle(ctx).update(ctx, |_, ctx| ctx.spawner());
         agent::codex::server::live_on(runtime.handle().clone());
         push::start(runtime.handle(), spawner.clone());
-        runtime.spawn(accept_loop(listener, spawner));
+        runtime.spawn(accept_loop(listener, spawner.clone()));
         // The phone's own way in, beside the socket (Varp; see `phone`).
-        phone::start(runtime.handle(), socket_path.clone());
+        phone::start(runtime.handle(), socket_path.clone(), spawner);
 
         log::info!("remote bridge listening on {}", socket_path.display());
         self.runtime = Some(runtime);
