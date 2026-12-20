@@ -108,14 +108,30 @@ pub fn add(folder: &Path, key: &str, name: &str) -> Result<(), String> {
             phone.paired = now;
             phone.seen = now;
         }
-        None => all.push(Phone {
-            key: key.to_owned(),
-            name: name.to_owned(),
-            paired: now,
-            seen: now,
-        }),
+        None => {
+            let name = distinct_name(&all, name);
+            all.push(Phone {
+                key: key.to_owned(),
+                name,
+                paired: now,
+                seen: now,
+            })
+        }
     }
     save_phones(folder, &all)
+}
+
+/// The name, or with a number when another paired phone has it ("iPhone 16 Pro 2"): each
+/// pairing is a phone of its own, and the list tells them apart.
+fn distinct_name(all: &[Phone], name: &str) -> String {
+    let taken = |candidate: &str| all.iter().any(|phone| phone.name == candidate);
+    if !taken(name) {
+        return name.to_owned();
+    }
+    (2..)
+        .map(|number| format!("{name} {number}"))
+        .find(|candidate| !taken(candidate))
+        .expect("a free number")
 }
 
 pub fn remove(folder: &Path, key: &str) -> Result<(), String> {
@@ -154,6 +170,13 @@ mod tests {
         assert!(line(first.public_key()).starts_with("ssh-ed25519 AAAA"));
 
         add(&folder, "ecdsa-sha2-nistp256 AAAA1", "Phone").unwrap();
+        // The same name again, from another pairing: numbered.
+        add(&folder, "ecdsa-sha2-nistp256 AAAA2", "Phone").unwrap();
+        add(&folder, "ecdsa-sha2-nistp256 AAAA3", "Phone").unwrap();
+        let names: Vec<_> = phones(&folder).iter().map(|phone| phone.name.clone()).collect();
+        assert!(names.contains(&"Phone 2".to_owned()) && names.contains(&"Phone 3".to_owned()), "{names:?}");
+        remove(&folder, "ecdsa-sha2-nistp256 AAAA2").unwrap();
+        remove(&folder, "ecdsa-sha2-nistp256 AAAA3").unwrap();
         add(&folder, "ecdsa-sha2-nistp256 AAAA2", "Other").unwrap();
         add(&folder, "ecdsa-sha2-nistp256 AAAA1", "Renamed").unwrap();
         let all = phones(&folder);
