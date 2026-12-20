@@ -115,6 +115,8 @@ pub(crate) struct Place {
     /// When that last changed, in milliseconds since 1970. 0 when not known.
     pub(crate) updated: u64,
     pub(super) far: bool,
+    /// For a session of another machine: the road the pane took there.
+    pub(super) route: Option<Route>,
 }
 
 impl Place {
@@ -233,11 +235,13 @@ pub(crate) fn look(shown: Vec<Shown>, wanted: Wanted) -> Found {
             |pid, command| tmux.location(pid, command),
         );
         let far = here.is_none();
-        let there = || match wanted.far {
-            true => far_record(&pane, &processes, &mut machines),
-            false => None,
+        let looked = match here {
+            Some(record) => Some((record, None)),
+            None if wanted.far => far_record(&pane, &processes, &mut machines)
+                .map(|(record, route)| (record, Some(route))),
+            None => None,
         };
-        let Some(record) = here.or_else(there) else {
+        let Some((record, route)) = looked else {
             continue;
         };
         found.push(Place {
@@ -251,6 +255,7 @@ pub(crate) fn look(shown: Vec<Shown>, wanted: Wanted) -> Found {
             status: record.status,
             updated: record.updated,
             far,
+            route,
         });
     }
     found.extend(codex_places(codex));
@@ -317,6 +322,7 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
         status: listed.status.to_owned(),
         updated: listed.updated,
         far: false,
+        route: None,
     }
 }
 
@@ -326,14 +332,14 @@ fn far_record(
     pane: &Shown,
     processes: &Processes,
     machines: &mut Vec<(Route, Option<Vec<Record>>)>,
-) -> Option<Record> {
+) -> Option<(Record, Route)> {
     let name = sessions::name_on_screen(&pane.rows)?;
     let route = far::route(pane.shell?, processes, far::args_of)?;
     let at = match machines.iter().position(|(known, _)| *known == route) {
         Some(at) => at,
         None => {
             let records = far::sessions(&route);
-            machines.push((route, records));
+            machines.push((route.clone(), records));
             machines.len() - 1
         }
     };
@@ -343,7 +349,7 @@ fn far_record(
         .iter()
         .filter(|record| record.name == name);
     match (named.next(), named.next()) {
-        (Some(record), None) => Some(record.clone()),
+        (Some(record), None) => Some((record.clone(), route)),
         _ => None,
     }
 }
