@@ -129,6 +129,27 @@ pub(super) struct Tell {
 
 static ACTIVITIES: Mutex<Vec<Activity>> = Mutex::new(Vec::new());
 
+/// A line in ~/Library/Logs/varp-push.log: how banners go, while they are tried out.
+pub(super) fn trace(line: String) {
+    use std::io::Write as _;
+    let Some(home) = dirs::home_dir() else { return };
+    let path = home.join("Library/Logs/varp-push.log");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 2_000_000) {
+        let _ = std::fs::rename(&path, path.with_extension("log.old"));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis())
+        .unwrap_or_default();
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{stamp} {line}");
+    }
+}
+
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
 /// `push.activity`: `{"device", "session", "relay", "address", "expires",
 /// "key", "name"}`, or with `"address": null` to forget the activities of that
 /// phone for that session. Answers `{"here": …}`: whether the session runs on
@@ -186,6 +207,7 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
         feed: None,
         far_failed: 0,
     });
+    trace(format!("take {} {} key={}", short(device), short(&all.last().map(|a| a.session.clone()).unwrap_or_default()), all.last().is_some_and(|a| a.key.is_some())));
     Ok(json!({ "here": true }))
 }
 
@@ -229,6 +251,8 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
     for activity in all.iter_mut() {
         if let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) {
             follow_far(activity, seen, now);
+        } else {
+            trace(format!("unseen {} (missing {})", short(&activity.session), activity.missing));
         }
     }
     let doing: Vec<(String, Option<Doing>)> = sessions.iter().map(|seen| (seen.id.clone(), seen.doing)).collect();
@@ -245,6 +269,18 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
             activity.shown = Some(shown);
             activity.shown_at = now;
         }
+        trace(format!(
+            "tell {} {} end={} seen={} far={} feed={} data={} question={} choices={}",
+            short(&activity.session),
+            tell.phase.word(),
+            tell.end,
+            seen.is_some(),
+            seen.is_some_and(|seen| seen.far.is_some()),
+            activity.feed.is_some(),
+            tell.data.as_ref().map_or(0, String::len),
+            activity.shown.as_ref().is_some_and(|shown| shown.question.is_some()),
+            activity.shown.as_ref().map_or(0, |shown| shown.choices.len()),
+        ));
     }
     all.retain(|activity| !activity.ended);
     // What is shown changed while the phase stayed: told now and then.
@@ -260,6 +296,14 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
         if activity.shown.as_ref() == Some(&shown) {
             continue;
         }
+        trace(format!(
+            "again {} {} data={} question={} choices={}",
+            short(&activity.session),
+            activity.told.word(),
+            data.len(),
+            shown.question.is_some(),
+            shown.choices.len()
+        ));
         activity.shown = Some(shown);
         activity.shown_at = now;
         tells.push(Tell {
@@ -291,8 +335,16 @@ fn follow_far(activity: &mut Activity, seen: &Seen, now: u64) {
             progress.read();
             activity.progress = Some(progress);
             activity.feed = Some(feed);
+            trace(format!("far open {} ok", short(&activity.session)));
         }
-        _ => activity.far_failed = now.max(1),
+        Ok((id, _)) => {
+            trace(format!("far open {} other session {}", short(&activity.session), short(&id)));
+            activity.far_failed = now.max(1);
+        }
+        Err(error) => {
+            trace(format!("far open {} failed: {error:?}", short(&activity.session)));
+            activity.far_failed = now.max(1);
+        }
     }
 }
 
@@ -412,6 +464,7 @@ pub(super) async fn send(tell: Tell, now: u64) {
         Ok(response) => {
             let status = response.status().as_u16();
             log::info!("a Live Activity was not told: the relay answered {status}");
+            trace(format!("relay answered {status}"));
             if status == 410 || status == 400 {
                 ACTIVITIES
                     .lock()
@@ -419,7 +472,10 @@ pub(super) async fn send(tell: Tell, now: u64) {
                     .retain(|activity| activity.address != tell.address);
             }
         }
-        Err(_) => log::info!("a Live Activity was not told: the relay could not be reached"),
+        Err(_) => {
+            log::info!("a Live Activity was not told: the relay could not be reached");
+            trace("relay not reached".to_owned());
+        }
     }
 }
 
