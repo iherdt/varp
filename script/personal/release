@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Makes the public download of Varp for Mac from a built Varp.app
+# (./script/personal/build): a copy signed with the Developer ID, notarized
+# by Apple and stapled, inside a disk image that is signed, notarized and
+# stapled too. The app that was built is not changed.
+#
+#   script/personal/release VERSION APP OUTDIR
+#
+# Needs a "Developer ID Application" identity in the keychain and the App
+# Store Connect API key in the environment: ASC_KEY_ID, ASC_ISSUER_ID and
+# ASC_PRIVATE_KEY_PATH (the .p8 file). Nothing of it is kept here.
+set -euo pipefail
+VERSION="${1:?version, e.g. 0.1.0}"
+APP="${2:?path to the built Varp.app}"
+OUT="${3:?folder for the disk image}"
+: "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}" "${ASC_PRIVATE_KEY_PATH:?}"
+KEY="${ASC_PRIVATE_KEY_PATH/#\~/$HOME}"
+cd "$(dirname "$0")/../.."
+ENTITLEMENTS="$PWD/script/personal/Entitlements.plist"
+
+IDENTITY="${VARP_RELEASE_IDENTITY:-$(security find-identity -p codesigning -v | awk -F'"' '/Developer ID Application/ {print $2; exit}')}"
+[[ -n "$IDENTITY" ]] || { echo "No Developer ID Application identity in the keychain." >&2; exit 1; }
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/varp-release.XXXXXX")"
+trap '/bin/rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/image" "$OUT"
+STAGED="$WORK/image/Varp.app"
+ditto "$APP" "$STAGED"
+
+# The version people see; the build number stays the build's release tag.
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGED/Contents/Info.plist"
+
+# Inside out: every nested piece of code first, then the app, each with the
+# hardened runtime and a secure timestamp, as notarization requires.
+while IFS= read -r -d '' item; do
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
+done < <(find "$STAGED/Contents" \( -name '*.dylib' -o -name '*.framework' -o -name '*.bundle' -o -name '*.xpc' \) -prune -print0)
+while IFS= read -r -d '' item; do
+  [[ "$item" == "$STAGED/Contents/MacOS/"* ]] && continue
+  file -b "$item" | grep -q 'Mach-O' || continue
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
+done < <(find "$STAGED/Contents" -type f -perm -u+x -print0)
+for item in "$STAGED/Contents/MacOS/"*; do
+  [[ "$(basename "$item")" == "$(defaults read "$STAGED/Contents/Info" CFBundleExecutable)" ]] && continue
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
+done
+codesign --force --options runtime --timestamp --sign "$IDENTITY" \
+  --entitlements "$ENTITLEMENTS" "$STAGED"
+codesign --verify --deep --strict "$STAGED"
+
+notarize() {
+  xcrun notarytool submit "$1" --key "$KEY" --key-id "$ASC_KEY_ID" \
+    --issuer "$ASC_ISSUER_ID" --wait --timeout 60m --output-format json > "$WORK/notary.json"
+  python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print("notarization:", r.get("status")); sys.exit(r.get("status")!="Accepted")' "$WORK/notary.json"
+}
+
+ditto -c -k --keepParent "$STAGED" "$WORK/Varp.zip"
+notarize "$WORK/Varp.zip"
+xcrun stapler staple "$STAGED"
+
+ln -s /Applications "$WORK/image/Applications"
+DMG="$OUT/Varp-$VERSION.dmg"
+/bin/rm -f "$DMG"
+hdiutil create -quiet -volname "Varp" -srcfolder "$WORK/image" -fs HFS+ -format UDZO -ov "$DMG"
+codesign --force --timestamp --sign "$IDENTITY" "$DMG"
+notarize "$DMG"
+xcrun stapler staple "$DMG"
+spctl --assess --type open --context context:primary-signature -v "$DMG"
+shasum -a 256 "$DMG"

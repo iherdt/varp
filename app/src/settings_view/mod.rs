@@ -1049,6 +1049,46 @@ enum NavStop {
 /// callers pass a predicate that ignores the search filter when no search
 /// is active and applies it otherwise. Umbrellas with no visible subpages
 /// are skipped entirely.
+/// The settings pages that need no Warp account or server: what a build
+/// without Warp's servers shows (Varp; see `ChannelState::has_warp_server`).
+fn is_local_page(section: SettingsSection) -> bool {
+    matches!(
+        section,
+        SettingsSection::Appearance
+            | SettingsSection::Features
+            | SettingsSection::Keybindings
+            | SettingsSection::Privacy
+            | SettingsSection::Scripting
+            | SettingsSection::Warpify
+            | SettingsSection::ThirdPartyCLIAgents
+            | SettingsSection::EditorAndCodeReview
+            | SettingsSection::About
+    )
+}
+
+/// The sidebar without the pages that need a Warp account; an umbrella left
+/// with nothing in it goes too.
+fn local_pages_only(nav_items: Vec<SettingsNavItem>) -> Vec<SettingsNavItem> {
+    nav_items
+        .into_iter()
+        .filter_map(|item| match item {
+            SettingsNavItem::Page(section) => {
+                is_local_page(section).then_some(SettingsNavItem::Page(section))
+            }
+            SettingsNavItem::Umbrella(umbrella) => {
+                let subpages: Vec<_> = umbrella
+                    .subpages
+                    .iter()
+                    .copied()
+                    .filter(|section| is_local_page(*section))
+                    .collect();
+                (!subpages.is_empty())
+                    .then(|| SettingsNavItem::Umbrella(SettingsUmbrella::new(umbrella.label, subpages)))
+            }
+        })
+        .collect()
+}
+
 fn build_nav_stops<F>(nav_items: &[SettingsNavItem], is_visible: F) -> Vec<NavStop>
 where
     F: Fn(SettingsSection) -> bool,
@@ -1442,11 +1482,22 @@ impl SettingsView {
             );
         }
 
+        if !ChannelState::has_warp_server() {
+            nav_items = local_pages_only(nav_items);
+        }
+
         let initial_page = match page {
             Some(SettingsSection::Scripting) if !FeatureFlag::WarpControlCli.is_enabled() => {
                 SettingsSection::Account
             }
             other => other.unwrap_or_default(),
+        };
+        // Without Warp's servers the account and cloud pages are not in the
+        // sidebar; a request for one of them opens Appearance.
+        let initial_page = if ChannelState::has_warp_server() || is_local_page(initial_page) {
+            initial_page
+        } else {
+            SettingsSection::Appearance
         };
 
         // Auto-expand the umbrella if the initial page is one of its subpages.

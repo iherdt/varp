@@ -1,3 +1,4 @@
+use warp_core::channel::ChannelState;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
@@ -206,7 +207,7 @@ fn request_carries_trace_link_header_on_warp_header_path() {
     let value = with_active_span(|| {
         let client = Client::new();
         let request = client
-            .get("http://example.com/")
+            .get(format!("{}/", ChannelState::server_root_url()))
             .build()
             .expect("request should build");
         request
@@ -218,4 +219,23 @@ fn request_carries_trace_link_header_on_warp_header_path() {
 
     let value = value.expect("trace-link header should be added on the warp-header path");
     assert!(value.starts_with("00-"), "unexpected header value: {value}");
+}
+
+#[test]
+fn other_hosts_get_no_warp_headers() {
+    // Varp: the client ID, version and OS headers are for Warp's own servers.
+    let request = Client::new()
+        .get("https://registry.npmjs.org/")
+        .build()
+        .expect("request should build");
+    let names: Vec<_> = request
+        .wrapped
+        .headers()
+        .keys()
+        .map(|name| name.as_str().to_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name.starts_with("x-warp")),
+        "headers sent: {names:?}"
+    );
 }

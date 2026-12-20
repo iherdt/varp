@@ -10085,10 +10085,17 @@ impl Workspace {
             }
         }
 
+        // Varp: without Warp's servers there is no changelog to fetch, no
+        // Warp community or issue tracker to send people to, and no account.
+        let has_warp_server = ChannelState::has_warp_server();
+        if has_warp_server {
+            items.push(
+                MenuItemFields::new("What's new")
+                    .with_on_select_action(WorkspaceAction::ViewLatestChangelog)
+                    .into_item(),
+            );
+        }
         items.extend([
-            MenuItemFields::new("What's new")
-                .with_on_select_action(WorkspaceAction::ViewLatestChangelog)
-                .into_item(),
             MenuItemFields::new("Settings")
                 .with_on_select_action(WorkspaceAction::ShowSettings)
                 .into_item(),
@@ -10099,10 +10106,14 @@ impl Workspace {
             MenuItemFields::new("Documentation")
                 .with_on_select_action(WorkspaceAction::ViewUserDocs)
                 .into_item(),
-            MenuItemFields::new("Feedback")
-                .with_on_select_action(WorkspaceAction::SendFeedback)
-                .into_item(),
         ]);
+        if has_warp_server {
+            items.push(
+                MenuItemFields::new("Feedback")
+                    .with_on_select_action(WorkspaceAction::SendFeedback)
+                    .into_item(),
+            );
+        }
 
         #[cfg(not(target_family = "wasm"))]
         items.push(
@@ -10110,6 +10121,10 @@ impl Workspace {
                 .with_on_select_action(WorkspaceAction::ViewLogs)
                 .into_item(),
         );
+
+        if !has_warp_server {
+            return items;
+        }
 
         items.extend([
             MenuItemFields::new("Join our Slack community")
@@ -22516,7 +22531,10 @@ impl Workspace {
     }
 
     fn render_reauth_banner_element(&self) -> Option<WorkspaceBannerFields> {
-        if self.reauth_banner_dismissed || !self.auth_state.needs_reauth() {
+        if self.reauth_banner_dismissed
+            || !self.auth_state.needs_reauth()
+            || !ChannelState::has_warp_server()
+        {
             return None;
         }
 
