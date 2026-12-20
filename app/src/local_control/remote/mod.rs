@@ -159,8 +159,12 @@ impl RemoteBridgeServer {
     }
 
     fn refresh_for_settings(&mut self, ctx: &mut ModelContext<Self>) {
+        // In Varp (no Warp servers) the phone's bridge is Remote Control's, and stays
+        // up when Settings > Scripting turns the varpctrl command off: phones still
+        // get in only when paired, and are removed in Settings > Remote Control.
         let enabled = super::permissions::warp_control_cli_enabled()
-            && crate::settings::LocalControlSettings::as_ref(ctx).is_enabled();
+            && (crate::settings::LocalControlSettings::as_ref(ctx).is_enabled()
+                || !ChannelState::has_warp_server());
         match (enabled, self.runtime.is_some()) {
             (true, false) => {
                 if let Err(error) = self.start(ctx) {
