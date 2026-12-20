@@ -101,11 +101,9 @@ impl russh::server::Handler for Client {
         let paired = store::phones(&self.server.folder)
             .iter()
             .any(|phone| phone.key == line);
-        // A phone that is not paired gets in only while pairing is open, and
-        // then may only pair.
-        if !paired && super::snapshot().invite.is_none() {
-            return Ok(Auth::reject());
-        }
+        // A phone that is not paired gets in, but may only ask to pair
+        // (`start`): with the code while pairing is open, or as a phone that
+        // found the Mac nearby, which the person must still let in.
         self.paired = paired;
         self.phone = Some((line, store::blob(key.public_key)));
         Ok(Auth::Accept)
@@ -311,6 +309,59 @@ mod tests {
         })
         .await;
         assert!(heard.contains("\"ok\":true"), "check heard {heard:?}");
+
+        // With pairing closed, another phone that found the Mac nearby gets in
+        // and asks; it is let in when the person clicks its code.
+        assert!(super::super::snapshot().invite.is_none(), "pairing is closed");
+        let other = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])));
+        let mut session = russh::client::connect(Arc::new(russh::client::Config::default()), ("127.0.0.1", port), TrustAny)
+            .await
+            .expect("connects");
+        let auth = session
+            .authenticate_publickey("varp", PrivateKeyWithHashAlg::new(other, None))
+            .await
+            .expect("signs in");
+        assert!(auth.success(), "an unpaired phone gets in to ask");
+        // It may not ask whether it is paired, nor reach the bridge.
+        let mut channel = session.channel_open_session().await.expect("session");
+        assert!(channel.exec(true, "check").await.is_ok());
+        let refused = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Failure => return true,
+                    ChannelMsg::Data { .. } => return false,
+                    _ => {}
+                }
+            }
+            true
+        })
+        .await;
+        assert_eq!(refused, Ok(true), "an unpaired phone was answered");
+        let mut channel = session.channel_open_session().await.expect("session");
+        channel.exec(true, "pair-nearby aVBob25l").await.expect("exec");
+        tokio::spawn(async {
+            loop {
+                let code = super::super::state().request.as_ref().map(|request| request.code.clone());
+                if let Some(code) = code {
+                    super::super::pick(&code);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let mut heard = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => heard.push_str(&String::from_utf8_lossy(&data)),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(heard.contains("\"ok\":true"), "nearby heard {heard:?}");
+        assert_eq!(store::phones(&folder).len(), 2);
     }
 
     /// For the phone's own test (VarpTests `PairingServerTests`): a server on port 18278 with a
