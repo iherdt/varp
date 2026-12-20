@@ -114,13 +114,46 @@ def source_files():
                     yield rel
 
 
+# "Warpify" is Warp's name for its shell integration in subshells and SSH
+# sessions. Varp calls it that: the settings page is "Shell integration", the
+# verb "integrate". Applied before the name itself is replaced.
+SHELL_INTEGRATION = (
+    (re.compile(r"^Warpify$"), "Shell integration"),
+    (re.compile(r"Settings: Warpify\b"), "Settings: Shell integration"),
+    (re.compile(r"Configure Warpify\b"), "Configure Shell Integration"),
+    (re.compile(r"\bWarpify settings\b"), "shell integration settings"),
+    (re.compile(r"\bWarpify Settings\b"), "Shell Integration Settings"),
+    (re.compile(r"\b(Show|Hide) Warpified\b"), r"\1 Integrated"),
+    (re.compile(r"\ba Warpified\b"), "an integrated"),
+    (re.compile(r"\bWarpification\b"), "integration"),
+    (re.compile(r"\bwarpification\b"), "integration"),
+)
+WARPIFY_VERB = re.compile(r"(?<![\w/.\-@:#$&=])Warpif(y|ied|ying)\b")
+VERB_ENDINGS = {"y": "integrate", "ied": "integrated", "ying": "integrating"}
+
+
+def integrate(text):
+    for pattern, replacement in SHELL_INTEGRATION:
+        text = pattern.sub(replacement, text)
+
+    def verb(match):
+        word = VERB_ENDINGS[match.group(1)]
+        before = text[: match.start()].rstrip(" \u201c\"'")
+        # Capitalized at the start of the text or of a sentence.
+        if not before or before.endswith((".", "!", "?", ":")):
+            word = word.capitalize()
+        return word
+
+    return WARPIFY_VERB.sub(verb, text)
+
+
 def rename_in_body(body, raw):
     """Returns the body with the name replaced, leaving escapes untouched."""
     if raw:
-        return NAME.sub("Varp", body)
+        return NAME.sub("Varp", integrate(body))
     parts = ESCAPE.split(body)
     for index in range(0, len(parts), 2):
-        parts[index] = NAME.sub("Varp", parts[index])
+        parts[index] = NAME.sub("Varp", integrate(parts[index]))
     return "".join(parts)
 
 
