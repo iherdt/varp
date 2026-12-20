@@ -54,6 +54,16 @@ ONE_WORD_LABELS = {
     ("app/src/settings_view/features/external_editor.rs", "Warp"),
     ("app/src/terminal/view/ambient_agent/host_selector.rs", "Warp"),
     ("app/src/ai/blocklist/block/view_impl/common.rs", "Warping..."),
+    # The author shown on the built-in workflows.
+    ("app/src/workflows/local_workflows.rs", "Warp"),
+    # Where an MCP server was set up: in this app's own settings.
+    ("app/src/ai/mcp/mod.rs", "Warp"),
+}
+
+# Interface text whose name the rule above does not reach. (file, literal body) -> new body
+EXACT = {
+    ("app/src/settings_view/appearance_page.rs", "Toggle Input Mode (Warp/Classic)"):
+        "Toggle Input Mode (Varp/Classic)",
 }
 
 # Literals that stay as they are even though they are prose.
@@ -177,6 +187,12 @@ def rewrite(rel, text, changes):
             return match.group(0)
         if "Warp" not in body:
             return match.group(0)
+        if (rel, body) in EXACT:
+            renamed = EXACT[(rel, body)]
+            changes.append((rel, body, renamed))
+            whole = match.group(0)
+            start = match.start("raw_body" if raw else "body") - match.start(0)
+            return whole[:start] + renamed + whole[start + len(body):]
         if body in KEEP_EXACT or any(mark in body for mark in KEEP_WHEN_CONTAINS):
             return match.group(0)
         if not is_prose(body) and (rel, body) not in ONE_WORD_LABELS:
