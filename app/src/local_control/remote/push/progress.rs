@@ -49,6 +49,8 @@ pub(super) struct Progress {
     choices: Vec<String>,
     /// The id of the question's tool call: its result is the answer.
     asked: Option<String>,
+    /// The question asked, while its answers are offered.
+    question: Option<String>,
 }
 
 /// What the activity shows, sealed for the phone.
@@ -88,6 +90,7 @@ impl Progress {
             model: None,
             choices: Vec::new(),
             asked: None,
+            question: None,
         }
     }
 
@@ -158,6 +161,7 @@ impl Progress {
                 // other calls made alongside the question do not.
                 self.choices.clear();
                 self.asked = None;
+                self.question = None;
             }
             return;
         }
@@ -223,6 +227,7 @@ impl Progress {
                 "AskUserQuestion" => {
                     self.asked = part["id"].as_str().map(str::to_owned);
                     let first = &input["questions"][0];
+                    self.question = first["question"].as_str().map(|text| short(text, LONGEST));
                     self.choices = first["options"]
                         .as_array()
                         .map(|options| {
@@ -245,6 +250,11 @@ impl Progress {
                 }
             }
         }
+    }
+
+    /// The question still waiting for one of its answers.
+    pub(super) fn question(&self) -> Option<String> {
+        self.question.clone().filter(|_| !self.choices.is_empty())
     }
 
     /// What is shown now, for a session that does `phase`.
@@ -430,6 +440,7 @@ mod tests {
         let mut progress = Progress::of(path.clone());
         progress.read();
         assert_eq!(progress.shown("asking", None, "mini").choices, vec!["Maple", "Birch"]);
+        assert_eq!(progress.question().as_deref(), Some("Which tree?"));
     }
 
     #[test]
