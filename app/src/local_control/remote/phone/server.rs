@@ -27,6 +27,7 @@ pub async fn run(key: PrivateKey, folder: PathBuf, bridge_socket: PathBuf) {
         }
     };
     super::set_listening(Ok(super::PORT));
+    super::bonjour::announce(super::PORT, &super::mac_name(), &super::addresses());
     log::info!("phone server listening on port {}", super::PORT);
     serve(config, host_blob, folder, bridge_socket, listener).await;
 }
@@ -142,7 +143,9 @@ impl Client {
         let (Some(channel), Some((key, blob))) = (self.channels.remove(&id), self.phone.clone()) else {
             return session.channel_failure(id);
         };
-        let pairing = command.as_deref().is_some_and(|command| command.starts_with("pair "));
+        let pairing = command
+            .as_deref()
+            .is_some_and(|command| command.starts_with("pair ") || command.starts_with("pair-nearby"));
         if pairing {
             session.channel_success(id)?;
             let host_blob = self.server.host_blob.clone();
