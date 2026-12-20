@@ -111,15 +111,36 @@ pub fn parse_pair_command(command: &str) -> Option<([u8; 16], String)> {
     for (index, byte) in token.iter_mut().enumerate() {
         *byte = u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok()?;
     }
+    Some((token, phone_name(name)))
+}
+
+/// The secret that stands in for a code's in the six digits when a phone
+/// found the Mac on the network instead of scanning its code.
+pub const NEARBY: [u8; 16] = [0; 16];
+
+/// `pair-nearby <name as base64url>`: a phone that found this Mac on the
+/// network asks to pair → the phone's name.
+pub fn parse_nearby_command(command: &str) -> Option<String> {
+    let mut parts = command.split(' ');
+    if parts.next()? != "pair-nearby" {
+        return None;
+    }
+    let name = parts.next().unwrap_or("");
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(phone_name(name))
+}
+
+fn phone_name(encoded: &str) -> String {
     use base64::Engine as _;
-    let name = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(name)
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|name| name.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "Phone".to_owned());
-    Some((token, name))
+        .unwrap_or_else(|| "Phone".to_owned())
 }
 
 #[cfg(test)]
@@ -159,6 +180,10 @@ mod tests {
         assert_eq!(name, "Ilja\u{2019}s iPhone?");
         assert_eq!(parse_pair_command("pair c8c9 x"), None);
         assert_eq!(parse_pair_command("ls -la"), None);
+        assert_eq!(parse_nearby_command("pair-nearby aVBob25l").as_deref(), Some("iPhone"));
+        assert_eq!(parse_nearby_command("pair-nearby").as_deref(), Some("Phone"));
+        assert_eq!(parse_nearby_command("pair-nearby a b"), None);
+        assert_eq!(parse_nearby_command("pair aVBob25l"), None);
         assert_eq!(parse_pair_command("pair c8c9cacbcccdcecfd0d1d2d3d4d5d6d7").unwrap().1, "Phone");
     }
 
