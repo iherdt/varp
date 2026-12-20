@@ -79,7 +79,7 @@ for key, value in info.items():
         info[key] = value.replace("in Warp ", "in Varp ")
 # Phones on the same network find Varp's phone server over Bonjour.
 info["NSBonjourServices"] = ["_varp._tcp"]
-info["NSLocalNetworkUsageDescription"] = "Varp lets your phone find this Mac on your network.
+info["NSLocalNetworkUsageDescription"] = "Varp lets your phone find this Mac on your network."
 with open(path, "wb") as handle:
     plistlib.dump(info, handle)
 PY
