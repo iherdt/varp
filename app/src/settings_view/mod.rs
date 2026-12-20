@@ -361,6 +361,8 @@ impl Display for SettingsSection {
             SettingsSection::WarpCloudAgentAPIKeys => write!(f, "API keys"),
             // Named as Claude Code names using it from a phone.
             SettingsSection::Phone => write!(f, "Remote Control"),
+            // A literal, so the Varp build can name it after itself.
+            SettingsSection::Warpify => write!(f, "Warpify"),
             _ => write!(f, "{self:?}"),
         }
     }
@@ -1075,6 +1077,18 @@ fn is_local_page(section: SettingsSection) -> bool {
     )
 }
 
+/// `section`, unless it needs Warp's servers and there are none: then the
+/// first page of the sidebar (Remote Control on macOS, else Appearance).
+fn local_page_or_first(section: SettingsSection) -> SettingsSection {
+    if ChannelState::has_warp_server() || is_local_page(section) {
+        section
+    } else if cfg!(target_os = "macos") {
+        SettingsSection::Phone
+    } else {
+        SettingsSection::Appearance
+    }
+}
+
 /// The sidebar without the pages that need a Warp account; an umbrella left
 /// with nothing in it goes too.
 fn local_pages_only(nav_items: Vec<SettingsNavItem>) -> Vec<SettingsNavItem> {
@@ -1507,12 +1521,8 @@ impl SettingsView {
             other => other.unwrap_or_default(),
         };
         // Without Warp's servers the account and cloud pages are not in the
-        // sidebar; a request for one of them opens Appearance.
-        let initial_page = if ChannelState::has_warp_server() || is_local_page(initial_page) {
-            initial_page
-        } else {
-            SettingsSection::Appearance
-        };
+        // sidebar; a request for one of them opens the first page there.
+        let initial_page = local_page_or_first(initial_page);
 
         // Auto-expand the umbrella if the initial page is one of its subpages.
         for item in &mut nav_items {
@@ -2074,6 +2084,10 @@ impl SettingsView {
         allow_steal_focus: bool,
         ctx: &mut ViewContext<Self>,
     ) {
+        // Without Warp's servers the account and cloud pages cannot be used:
+        // whatever asks for one (the gear, a link, a first start) gets the
+        // first page of the sidebar instead.
+        let section = local_page_or_first(section);
         // Every nav target owns its backing page. Check it exists.
         if self.settings_page(section).is_none() {
             return;

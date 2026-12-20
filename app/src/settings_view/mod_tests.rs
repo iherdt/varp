@@ -1164,3 +1164,15 @@ fn category_header_with_trailing_element_and_no_subtitle_does_not_panic_flex_lay
         });
     });
 }
+
+#[test]
+fn without_warp_servers_the_account_page_is_never_opened() {
+    let opened = local_page_or_first(SettingsSection::Account);
+    if ChannelState::has_warp_server() {
+        assert_eq!(opened, SettingsSection::Account);
+    } else {
+        assert!(is_local_page(opened), "{opened:?} needs Warp's servers");
+        assert_ne!(opened, SettingsSection::Account);
+    }
+    assert_eq!(local_page_or_first(SettingsSection::Appearance), SettingsSection::Appearance);
+}
