@@ -15,6 +15,8 @@ pub(super) enum Source {
     Claude(String),
     /// A file of items, as an agent that reports itself writes it.
     Items(PathBuf),
+    /// A Claude Code conversation in a file: the copy of a session of another machine.
+    ClaudeFile(PathBuf),
     Unknown,
 }
 
@@ -27,6 +29,7 @@ impl Source {
                 Some(transcript::latest(&file, Lines::Claude))
             }
             Self::Items(file) => Some(transcript::latest(file, Lines::Items)),
+            Self::ClaudeFile(file) => Some(transcript::latest(file, Lines::Claude)),
             Self::Unknown => None,
         }
     }
