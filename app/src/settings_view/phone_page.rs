@@ -30,7 +30,8 @@ pub enum PhonePageAction {
     Pair,
     Stop,
     Copy,
-    Allow,
+    /// One of the offered codes was clicked.
+    Pick(String),
     Deny,
     Remove(String),
 }
@@ -89,8 +90,8 @@ impl TypedActionView for PhonePageView {
                         .write(warpui::clipboard::ClipboardContent::plain_text(invite.text()));
                 }
             }
-            PhonePageAction::Allow => phone::answer(true),
-            PhonePageAction::Deny => phone::answer(false),
+            PhonePageAction::Pick(choice) => phone::pick(choice),
+            PhonePageAction::Deny => phone::deny(),
             PhonePageAction::Remove(key) => {
                 if let Err(error) = phone::remove_phone(key) {
                     log::warn!("could not remove the phone: {error}");
@@ -145,7 +146,7 @@ struct PhoneWidget {
     pair: MouseStateHandle,
     stop: MouseStateHandle,
     copy: MouseStateHandle,
-    allow: MouseStateHandle,
+    choices: [MouseStateHandle; 3],
     deny: MouseStateHandle,
     remove: RefCell<HashMap<String, MouseStateHandle>>,
 }
@@ -251,7 +252,8 @@ impl SettingsWidget for PhoneWidget {
         column.add_child(Self::text(
             appearance,
             "Follow and answer your coding agents from the Varp app on your iPhone. The phone \
-             connects to Varp itself, over your network or VPN; Remote Login is not needed."
+             connects to Varp itself, over your network or VPN; Remote Login is not needed. \
+             Pair only phones you own: a paired phone can type into your terminals."
                 .to_owned(),
         ));
         if let Some(Err(error)) = &snapshot.listening {
@@ -262,38 +264,58 @@ impl SettingsWidget for PhoneWidget {
             );
         }
 
-        let pairing: Box<dyn Element> = if let Some((name, code)) = &snapshot.request {
-            Flex::column()
+        let pairing: Box<dyn Element> = if let Some(asking) = &snapshot.request {
+            let mut block = Flex::column()
                 .with_cross_axis_alignment(CrossAxisAlignment::Start)
-                .with_child(Self::text(appearance, format!("\u{201c}{name}\u{201d} wants to control this Mac.")))
-                .with_child(
-                    Container::new(
-                        appearance
-                            .ui_builder()
-                            .span(code.clone())
-                            .with_style(warpui::ui_components::components::UiComponentStyles {
-                                font_size: Some(32.),
-                                ..Default::default()
-                            })
-                            .build()
-                            .finish(),
-                    )
-                    .with_vertical_margin(8.)
-                    .finish(),
-                )
                 .with_child(Self::text(
                     appearance,
-                    "Allow it only if the phone shows the same code.".to_owned(),
-                ))
-                .with_child(
-                    Container::new(Self::row(vec![
-                        self.button(appearance, ButtonVariant::Accent, &self.allow, "Allow", PhonePageAction::Allow),
-                        self.button(appearance, ButtonVariant::Secondary, &self.deny, "Deny", PhonePageAction::Deny),
-                    ]))
-                    .with_margin_top(12.)
+                    format!("\u{201c}{}\u{201d} wants to control this Mac.", asking.name),
+                ));
+            if asking.contested {
+                block.add_child(
+                    Container::new(Self::text(
+                        appearance,
+                        "Another phone tried to pair with the same code. Unless you are sure this \
+                         is your phone, click Deny and pair again."
+                            .to_owned(),
+                    ))
+                    .with_margin_top(8.)
                     .finish(),
-                )
-                .finish()
+                );
+            }
+            block.add_child(
+                Container::new(Self::text(
+                    appearance,
+                    "Click the code your phone shows. If your phone shows none of them, click Deny."
+                        .to_owned(),
+                ))
+                .with_margin_top(8.)
+                .finish(),
+            );
+            let mut buttons: Vec<Box<dyn Element>> = asking
+                .choices
+                .iter()
+                .zip(self.choices.iter())
+                .map(|(choice, state)| {
+                    appearance
+                        .ui_builder()
+                        .button(ButtonVariant::Secondary, state.clone())
+                        .with_text_label(choice.clone())
+                        .with_style(warpui::ui_components::components::UiComponentStyles {
+                            font_size: Some(22.),
+                            ..Default::default()
+                        })
+                        .build()
+                        .on_click({
+                            let choice = choice.clone();
+                            move |ctx, _, _| ctx.dispatch_typed_action(PhonePageAction::Pick(choice.clone()))
+                        })
+                        .finish()
+                })
+                .collect();
+            buttons.push(self.button(appearance, ButtonVariant::Secondary, &self.deny, "Deny", PhonePageAction::Deny));
+            block.add_child(Container::new(Self::row(buttons)).with_margin_top(12.).finish());
+            block.finish()
         } else if let Some(invite) = &snapshot.invite {
             let left = invite
                 .expires
