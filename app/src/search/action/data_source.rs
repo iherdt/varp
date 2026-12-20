@@ -115,7 +115,10 @@ impl SyncDataSource for CommandBindingDataSource {
 
 /// Varp: commands for Warp's account, AI, Drive, sharing and links, which a
 /// build without Warp's servers cannot carry out.
-fn needs_warp_server(name: &str) -> bool {
+/// Actions that only work with Warp's servers (cloud agents, Drive, sharing,
+/// the account, Oz): left out of the palette and the keyboard shortcuts
+/// without them.
+pub(crate) fn needs_warp_server(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "ai_assistant_panel:",
         "terminal:agent_onboarding_flow_",
@@ -141,6 +144,9 @@ fn needs_warp_server(name: &str) -> bool {
         "workspace:copy_access_token_to_clipboard",
         "workspace:export_all_warp_drive_objects",
         "workspace:init_project_rules",
+        // The Oz command (Warp's cloud agents from the shell).
+        "workspace:install_cli",
+        "workspace:uninstall_cli",
         "workspace:left_panel_warp_drive",
         "workspace:log_out",
         "workspace:open_agent_cli_launch_modal",
