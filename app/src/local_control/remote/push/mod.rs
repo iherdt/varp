@@ -141,15 +141,11 @@ pub(super) async fn op(op: &str, args: &Value) -> OpResult {
         }
         "push.activity" => {
             let session = args["session"].as_str().unwrap_or_default().to_owned();
+            // A session a tab here shows is followed from here, also one that
+            // runs on the machine the tab is connected to.
             let here = match activity::here(&session, now()) {
-                Some(here) => here,
-                // No look lately (no phone registered): one now, of what runs here.
-                None => tokio::task::spawn_blocking(move || {
-                    let (sessions, _) = look(Vec::new());
-                    sessions.iter().any(|seen| seen.id == session)
-                })
-                .await
-                .unwrap_or(false),
+                Some(true) => true,
+                _ => shows(session).await,
             };
             activity::op(args, now(), here).map_err(OpError::bad_request)
         }
@@ -173,7 +169,26 @@ pub(super) async fn op(op: &str, args: &Value) -> OpResult {
 /// Starts the watch. It ends with the runtime, and does nothing while no
 /// phone is registered.
 pub(super) fn start(runtime: &Handle, spawner: BridgeSpawner) {
+    let _ = SPAWNER.set(spawner.clone());
     runtime.spawn(run(spawner));
+}
+
+/// The way to the app's panes, for an operation that needs to see them.
+static SPAWNER: std::sync::OnceLock<BridgeSpawner> = std::sync::OnceLock::new();
+
+/// Whether a pane of this Mac shows `session`, running here or on the machine
+/// the pane is connected to, or tmux runs it here.
+async fn shows(session: String) -> bool {
+    let panes = match SPAWNER.get() {
+        Some(spawner) => spawner.spawn(|_, ctx| shown::panes(ctx)).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    tokio::task::spawn_blocking(move || {
+        let (sessions, _, far) = look(panes, true);
+        sessions.iter().any(|seen| seen.id == session) || far.iter().any(|seen| seen.id == session)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn run(spawner: BridgeSpawner) {
@@ -191,24 +206,27 @@ async fn run(spawner: BridgeSpawner) {
         };
         // The watch goes along and comes back: asking who is there asks tmux.
         let looked = tokio::task::spawn_blocking(move || {
-            let (sessions, processes) = look(panes);
+            // Sessions of other machines matter only to an activity.
+            let (sessions, processes, far) = look(panes, activity::any());
             let seen: Vec<_> = sessions
                 .iter()
                 .map(|session| (session.key.clone(), session.doing, session.since))
                 .collect();
             let due = watch.step(now(), &seen, || there::away(&processes));
-            let ids = sessions.iter().map(|session| session.id.clone()).collect();
+            let ids = sessions.iter().map(|session| session.id.clone()).chain(far.iter().map(|seen| seen.id.clone())).collect();
             activity::saw(ids, now());
             let tells = match activity::any() {
                 true => {
-                    let seen: Vec<_> = sessions
+                    let mut seen: Vec<_> = sessions
                         .iter()
                         .map(|session| activity::Seen {
                             id: session.id.clone(),
                             doing: session.doing,
                             words: session.words.clone(),
+                            far: None,
                         })
                         .collect();
+                    seen.extend(far.into_iter().filter(|far| !seen.iter().any(|near| near.id == far.id)).collect::<Vec<_>>());
                     activity::look(&seen, now())
                 }
                 false => Vec::new(),
@@ -237,12 +255,24 @@ async fn run(spawner: BridgeSpawner) {
 }
 
 /// The sessions of this Mac that are watched, and the processes that run.
-fn look(panes: Vec<shown::Shown>) -> (Vec<Session>, sessions::Processes) {
-    let wanted = shown::Wanted {
-        far: false,
-        named: false,
-    };
+/// With `far`, also the sessions panes show from other machines: those are
+/// for activities only, notifications about them come from their own machine.
+fn look(panes: Vec<shown::Shown>, far: bool) -> (Vec<Session>, sessions::Processes, Vec<activity::Seen>) {
+    let wanted = shown::Wanted { far, named: false };
     let found = shown::look(panes, wanted);
+    let far_seen: Vec<activity::Seen> = found
+        .places
+        .iter()
+        .filter(|place| place.far)
+        .filter_map(|place| {
+            Some(activity::Seen {
+                id: place.session.clone(),
+                doing: Doing::of(&place.status),
+                words: Source::Unknown,
+                far: Some((place.route.clone()?, place.name.clone())),
+            })
+        })
+        .collect();
     let mut sessions: Vec<Session> = found
         .places
         .iter()
@@ -300,7 +330,7 @@ fn look(panes: Vec<shown::Shown>) -> (Vec<Session>, sessions::Processes) {
             words: report.chat().map_or(Source::Unknown, Source::Items),
         });
     }
-    (sessions, found.processes)
+    (sessions, found.processes, far_seen)
 }
 
 /// Whether `device` wants to hear this about `session`.
