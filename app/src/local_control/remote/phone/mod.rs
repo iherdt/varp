@@ -6,10 +6,11 @@
 //! was paired signs in with its key and gets the bridge, nothing else: no
 //! shell, no files, no forwarding. Pairing is opened from Settings > Phone for
 //! three minutes; a phone that shows the code's one-time secret is let in only
-//! after the person allows it on the Mac, with the same six digits on both
-//! screens.
+//! after the person, at the Mac, clicks the six digits the phone shows among
+//! three that the Mac offers.
 
 mod invite;
+mod notice;
 mod server;
 mod store;
 
@@ -29,7 +30,29 @@ pub const PORT: u16 = 8278;
 pub struct Request {
     pub name: String,
     pub code: String,
-    answer: Option<oneshot::Sender<bool>>,
+    /// The code and two others, in random order: the person clicks the one
+    /// the phone shows, so a click without looking lets nobody in.
+    pub choices: Vec<String>,
+    /// Another phone asked with the same code while this one waited.
+    pub contested: bool,
+    answer: Option<oneshot::Sender<Answer>>,
+}
+
+/// What the person did with a waiting phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Allow,
+    Deny,
+    /// Clicked a code the phone does not show.
+    Mismatch,
+}
+
+/// A waiting phone as Settings > Phone shows it.
+#[derive(Clone)]
+pub struct Asking {
+    pub name: String,
+    pub choices: Vec<String>,
+    pub contested: bool,
 }
 
 #[derive(Default)]
@@ -51,8 +74,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 /// What Settings > Phone shows.
 pub struct Snapshot {
     pub invite: Option<Invite>,
-    /// The phone's name and the code.
-    pub request: Option<(String, String)>,
+    pub request: Option<Asking>,
     pub listening: Option<Result<u16, String>>,
 }
 
@@ -71,7 +93,11 @@ pub fn snapshot() -> Snapshot {
         request: state
             .request
             .as_ref()
-            .map(|request| (request.name.clone(), request.code.clone())),
+            .map(|request| Asking {
+                name: request.name.clone(),
+                choices: request.choices.clone(),
+                contested: request.contested,
+            }),
         listening: state.listening.clone(),
     }
 }
@@ -92,28 +118,71 @@ pub fn open_pairing() -> Result<Invite, String> {
         addresses: addresses(),
     };
     let mut state = state();
-    answer_locked(&mut state, false);
+    answer_locked(&mut state, Answer::Deny);
     state.invite = Some(invite.clone());
     Ok(invite)
 }
 
 pub fn close_pairing() {
     let mut state = state();
-    answer_locked(&mut state, false);
+    answer_locked(&mut state, Answer::Deny);
     state.invite = None;
 }
 
-/// The person's answer to the waiting phone.
-pub fn answer(allow: bool) {
-    answer_locked(&mut state(), allow);
+/// The person turned the waiting phone away.
+pub fn deny() {
+    answer_locked(&mut state(), Answer::Deny);
 }
 
-fn answer_locked(state: &mut State, allow: bool) {
+/// The person clicked one of the offered codes: the phone is let in only if
+/// it is the one the phone shows.
+pub fn pick(choice: &str) {
+    let mut state = state();
+    let Some(request) = state.request.as_ref() else {
+        return;
+    };
+    let answer = if same(choice.as_bytes(), request.code.as_bytes()) {
+        Answer::Allow
+    } else {
+        Answer::Mismatch
+    };
+    answer_locked(&mut state, answer);
+}
+
+fn answer_locked(state: &mut State, answer: Answer) {
     if let Some(mut request) = state.request.take()
-        && let Some(answer) = request.answer.take()
+        && let Some(sender) = request.answer.take()
     {
-        let _ = answer.send(allow);
+        let _ = sender.send(answer);
     }
+}
+
+/// The code and two other six-digit codes, all different, in random order.
+fn choices(code: &str, mut random: impl FnMut() -> u32) -> Vec<String> {
+    let mut choices = vec![code.to_owned()];
+    while choices.len() < 3 {
+        let digits = format!("{:06}", random() % 1_000_000);
+        let other = format!("{} {}", &digits[..3], &digits[3..]);
+        if !choices.contains(&other) {
+            choices.push(other);
+        }
+    }
+    let at = random() as usize % 3;
+    choices.swap(0, at);
+    choices
+}
+
+fn random_u32() -> u32 {
+    let mut bytes = [0u8; 4];
+    // Without randomness the decoys are all the same and the loop above
+    // would not end; the clock is good enough for decoys.
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
+        return SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(7);
+    }
+    u32::from_be_bytes(bytes)
 }
 
 pub fn phones() -> Vec<Phone> {
@@ -145,7 +214,12 @@ pub fn remove_phone(key: &str) -> Result<(), String> {
 }
 
 /// Starts the server on the bridge's runtime; it ends with the runtime.
-pub fn start(runtime: &tokio::runtime::Handle, bridge_socket: PathBuf) {
+pub(super) fn start(
+    runtime: &tokio::runtime::Handle,
+    bridge_socket: PathBuf,
+    spawner: super::BridgeSpawner,
+) {
+    notice::set(spawner);
     let Some(folder) = store::folder() else {
         state().listening = Some(Err("no home folder".into()));
         return;
@@ -192,38 +266,53 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
         if !same(&token, &invite.token) {
             return fail("token");
         }
-        if state.request.is_some() {
+        let expires = invite.expires;
+        if let Some(request) = state.request.as_mut() {
+            // Someone else has the code too: the person is warned.
+            request.contested = true;
             return fail("busy");
         }
-        let expires = invite.expires;
         let (sender, receiver) = oneshot::channel();
+        let code = invite::code(&host_blob, &phone_blob, &token);
         state.request = Some(Request {
             name: name.clone(),
-            code: invite::code(&host_blob, &phone_blob, &token),
+            choices: choices(&code, random_u32),
+            code,
+            contested: false,
             answer: Some(sender),
         });
         (receiver, expires)
     };
+    notice::tell(notice::Notice::Asking(name.clone()));
     // The person gets the rest of the code's three minutes and one more.
     let wait = expires
         .duration_since(SystemTime::now())
         .unwrap_or_default()
         + std::time::Duration::from_secs(60);
-    let allowed = matches!(tokio::time::timeout(wait, receiver).await, Ok(Ok(true)));
+    let answer = match tokio::time::timeout(wait, receiver).await {
+        Ok(Ok(answer)) => answer,
+        _ => Answer::Deny,
+    };
     {
         // Any answer ends pairing: the code is used up.
         let mut state = state();
         state.request = None;
         state.invite = None;
     }
-    if !allowed {
-        return fail("denied");
+    match answer {
+        Answer::Allow => {}
+        Answer::Deny => return fail("denied"),
+        Answer::Mismatch => return fail("mismatch"),
     }
     let saved = store::folder()
         .ok_or_else(|| "no home folder".to_owned())
         .and_then(|folder| store::add(&folder, &phone_key, &name));
     match saved {
-        Ok(()) => serde_json::json!({ "ok": true, "mac": mac_name() }).to_string(),
+        Ok(()) => {
+            notice::tell(notice::Notice::Paired(name.clone()));
+            super::push::paired(&name);
+            serde_json::json!({ "ok": true, "mac": mac_name() }).to_string()
+        }
         Err(error) => {
             log::warn!("could not keep the paired phone: {error}");
             fail("save")
@@ -290,4 +379,29 @@ fn addresses() -> Vec<String> {
         addresses.push(format!("{name}.local"));
     }
     addresses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_code_is_among_three_different_choices() {
+        let mut next = [5u32, 5, 123_456, 999_999_999, 2].into_iter();
+        let choices = choices("042 917", || next.next().unwrap_or(1));
+        assert_eq!(choices.len(), 3);
+        assert!(choices.contains(&"042 917".to_owned()));
+        assert!(choices.contains(&"000 005".to_owned()));
+        assert!(choices.contains(&"123 456".to_owned()));
+        // 999_999_999 % 3 == 0: the code stays first; the repeated 5 was skipped.
+        assert_eq!(choices[0], "042 917");
+    }
+
+    #[test]
+    fn a_decoy_never_repeats_the_code() {
+        let mut next = [42_917u32, 42_917, 1, 2, 1].into_iter();
+        let choices = choices("042 917", || next.next().unwrap_or(3));
+        assert_eq!(choices.iter().filter(|c| *c == "042 917").count(), 1);
+        assert_eq!(choices[1], "042 917");
+    }
 }
