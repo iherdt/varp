@@ -129,7 +129,7 @@ pub(super) fn is_id(text: &str) -> bool {
 }
 
 /// `https`, or this Mac itself for a relay that is tried out.
-fn is_relay(relay: &str) -> bool {
+pub(super) fn is_relay(relay: &str) -> bool {
     let plain = |rest: &str| !rest.is_empty() && !rest.contains(['@', ' ', '?', '#']);
     if let Some(rest) = relay.strip_prefix("https://") {
         return plain(rest);
