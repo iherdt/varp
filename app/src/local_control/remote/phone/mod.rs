@@ -9,6 +9,7 @@
 //! after the person, at the Mac, clicks the six digits the phone shows among
 //! three that the Mac offers.
 
+mod bonjour;
 mod invite;
 mod notice;
 mod server;
@@ -63,7 +64,14 @@ struct State {
     live: Vec<(String, russh::server::Handle)>,
     /// Whether the server listens, or why not.
     listening: Option<Result<u16, String>>,
+    /// When the person last turned away a phone that found the Mac on the
+    /// network: others are refused for a while, so nobody nearby can keep
+    /// putting the question up.
+    nearby_refused: Option<std::time::Instant>,
 }
+
+/// How long phones found on the network are refused after one was turned away.
+const NEARBY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
@@ -261,21 +269,37 @@ fn add_live(key: String, handle: russh::server::Handle) {
 /// for the phone.
 async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: Vec<u8>) -> String {
     let fail = |error: &str| serde_json::json!({ "ok": false, "error": error }).to_string();
-    let Some((token, name)) = invite::parse_pair_command(command) else {
+    // A phone with the code the Mac shows, or one that found the Mac on the
+    // network: that one needs no code, the six digits alone decide.
+    let (token, name, nearby) = if let Some((token, name)) = invite::parse_pair_command(command) {
+        (token, name, false)
+    } else if let Some(name) = invite::parse_nearby_command(command) {
+        (invite::NEARBY, name, true)
+    } else {
         return fail("request");
     };
     let (receiver, expires) = {
         let mut state = state();
-        let Some(invite) = state.invite.as_ref() else {
-            return fail("closed");
+        let expires = if nearby {
+            if state
+                .nearby_refused
+                .is_some_and(|at| at.elapsed() < NEARBY_PAUSE)
+            {
+                return fail("denied");
+            }
+            SystemTime::now() + invite::LIFETIME
+        } else {
+            let Some(invite) = state.invite.as_ref() else {
+                return fail("closed");
+            };
+            if invite.is_expired(SystemTime::now()) {
+                return fail("expired");
+            }
+            if !same(&token, &invite.token) {
+                return fail("token");
+            }
+            invite.expires
         };
-        if invite.is_expired(SystemTime::now()) {
-            return fail("expired");
-        }
-        if !same(&token, &invite.token) {
-            return fail("token");
-        }
-        let expires = invite.expires;
         if let Some(request) = state.request.as_mut() {
             // Someone else has the code too: the person is warned.
             request.contested = true;
@@ -307,7 +331,11 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
         // Any answer ends pairing: the code is used up.
         let mut state = state();
         state.request = None;
-        state.invite = None;
+        if !nearby {
+            state.invite = None;
+        } else if answer != Answer::Allow {
+            state.nearby_refused = Some(std::time::Instant::now());
+        }
     }
     log::info!("pairing: the person answered {answer:?}");
     match answer {
