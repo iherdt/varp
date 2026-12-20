@@ -144,6 +144,19 @@ impl Client {
         if !self.paired {
             return session.channel_failure(id);
         }
+        if command.as_deref() == Some("unpair") {
+            // The phone forgot this Mac: the Mac forgets the phone.
+            session.channel_success(id)?;
+            tokio::spawn(async move {
+                let mut stream = channel.into_stream();
+                let _ = stream.write_all(b"{\"ok\":true}\n").await;
+                let _ = stream.shutdown().await;
+                if let Err(error) = super::remove_phone(&key) {
+                    log::warn!("a phone that unpaired itself was not removed: {error}");
+                }
+            });
+            return Ok(());
+        }
         // Whatever the command, a paired phone gets the bridge: what
         // `nc -U <socket>` gave it behind Remote Login.
         session.channel_success(id)?;
