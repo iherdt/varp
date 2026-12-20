@@ -359,6 +359,8 @@ impl Display for SettingsSection {
             SettingsSection::EditorAndCodeReview => write!(f, "Editor and Code Review"),
             SettingsSection::CloudEnvironments => write!(f, "Environments"),
             SettingsSection::WarpCloudAgentAPIKeys => write!(f, "API keys"),
+            // Named as Claude Code names using it from a phone.
+            SettingsSection::Phone => write!(f, "Remote Control"),
             _ => write!(f, "{self:?}"),
         }
     }
