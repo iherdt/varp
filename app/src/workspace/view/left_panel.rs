@@ -95,6 +95,23 @@ pub(crate) enum ToolPanelAvailability {
     RequiresAi,
 }
 
+/// Without Warp's servers (Varp), the views that need a Warp account are not
+/// offered at all, rather than shown with a sign-in button.
+fn without_account_views(views: Vec<ToolPanelView>) -> Vec<ToolPanelView> {
+    if warp_core::channel::ChannelState::has_warp_server() {
+        return views;
+    }
+    views
+        .into_iter()
+        .filter(|view| {
+            !matches!(
+                view,
+                ToolPanelView::WarpDrive | ToolPanelView::ConversationListView
+            )
+        })
+        .collect()
+}
+
 impl ToolPanelView {
     fn availability(self, app: &AppContext) -> ToolPanelAvailability {
         match self {
@@ -339,6 +356,7 @@ impl LeftPanelView {
         views: Vec<ToolPanelView>,
         ctx: &mut ViewContext<Self>,
     ) -> Self {
+        let views = without_account_views(views);
         let resizable_data_handle = ResizableData::handle(ctx);
         let resizable_state_handle = match resizable_data_handle
             .as_ref(ctx)
@@ -500,6 +518,7 @@ impl LeftPanelView {
         views: Vec<ToolPanelView>,
         ctx: &mut ViewContext<Self>,
     ) {
+        let views = without_account_views(views);
         // Check if the current active view is still available
         let current_view = self.active_view.get();
         let is_current_view_available = views.iter().any(|v| {
