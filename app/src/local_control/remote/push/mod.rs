@@ -21,6 +21,7 @@
 //! - a phone on which the session is open right now (`push.seen`) is not told
 //!   about that session.
 
+mod activity;
 mod devices;
 mod seal;
 mod there;
@@ -137,6 +138,7 @@ pub(super) async fn op(op: &str, args: &Value) -> OpResult {
                 .map(|()| json!({}))
                 .map_err(|error| OpError::new("push_failed", error))
         }
+        "push.activity" => activity::op(args, now()).map_err(OpError::bad_request),
         "push.seen" => {
             let device = device_of(args)?;
             let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -165,7 +167,7 @@ async fn run(spawner: BridgeSpawner) {
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
         let wanted = tokio::task::spawn_blocking(devices::any).await;
-        if !wanted.unwrap_or(false) {
+        if !wanted.unwrap_or(false) && !activity::any() {
             // A phone that registers later starts with what is so then.
             watch = Watch::default();
             continue;
@@ -188,6 +190,10 @@ async fn run(spawner: BridgeSpawner) {
             continue;
         };
         watch = kept;
+        let doing: Vec<_> = sessions.iter().map(|session| (session.id.clone(), session.doing)).collect();
+        for tell in activity::look(&doing, now()) {
+            activity::send(tell, now()).await;
+        }
         for due in due {
             let (key, kind, worked) = match &due {
                 Due::Ask { session } => (session, "ask", None),
@@ -289,6 +295,8 @@ async fn about(session: Session, kind: &'static str, worked: Option<u64>) {
     let phones: Vec<Device> = all
         .into_iter()
         .filter(|device| wants(device, &session, kind, worked))
+        // A Live Activity of that phone tells about this session already.
+        .filter(|device| !activity::covers(&device.device, &session.id))
         .filter(|device| {
             let open = session
                 .shown
