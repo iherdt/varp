@@ -57,6 +57,10 @@ pub(super) struct Seen {
 /// (milliseconds): every try logs in there.
 const FAR_AGAIN: u64 = 60_000;
 
+/// While the agent asks and the question is not shown yet, what is shown is told
+/// again this soon (milliseconds): the question is what the answer buttons need.
+const QUESTION_SOON: u64 = 2_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
     Working,
@@ -213,6 +217,13 @@ pub(super) fn here(session: &str, now: u64) -> Option<bool> {
 /// take a moment.
 pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
     let mut all = ACTIVITIES.lock().unwrap_or_else(PoisonError::into_inner);
+    // A far conversation is copied from the start, so that the copy has caught up
+    // by the time there is something to tell.
+    for activity in all.iter_mut() {
+        if let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) {
+            follow_far(activity, seen, now);
+        }
+    }
     let doing: Vec<(String, Option<Doing>)> = sessions.iter().map(|seen| (seen.id.clone(), seen.doing)).collect();
     let mut tells = step(&mut all, &doing, now);
     // What an ended one says last is worked out before it goes.
@@ -231,7 +242,10 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
     all.retain(|activity| !activity.ended);
     // What is shown changed while the phase stayed: told now and then.
     for activity in all.iter_mut() {
-        if tells.iter().any(|tell| tell.address == activity.address) || now.saturating_sub(activity.shown_at) < SHOWN_EVERY {
+        let asked = activity.told == Phase::Asking
+            && activity.shown.as_ref().is_none_or(|shown| shown.question.is_none() && shown.choices.is_empty());
+        let every = if asked { QUESTION_SOON } else { SHOWN_EVERY };
+        if tells.iter().any(|tell| tell.address == activity.address) || now.saturating_sub(activity.shown_at) < every {
             continue;
         }
         let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) else { continue };
@@ -253,28 +267,34 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
     tells
 }
 
+/// Another machine's session: its conversation is copied here over the road the
+/// pane took, for as long as the activity lasts. Opened once; a failure is tried
+/// again after [`FAR_AGAIN`].
+fn follow_far(activity: &mut Activity, seen: &Seen, now: u64) {
+    let Some((route, name)) = &seen.far else { return };
+    if activity.feed.is_some() || activity.key.is_none() {
+        return;
+    }
+    if activity.far_failed != 0 && now.saturating_sub(activity.far_failed) < FAR_AGAIN {
+        return;
+    }
+    match far::open(route, name) {
+        Ok((id, feed)) if id == activity.session => {
+            let mut progress = Progress::of(feed.path().to_owned());
+            progress.read();
+            activity.progress = Some(progress);
+            activity.feed = Some(feed);
+        }
+        _ => activity.far_failed = now.max(1),
+    }
+}
+
 /// What the activity shows now, sealed, and as it is.
 fn show(activity: &mut Activity, seen: &Seen, phase: Phase, host: &str, now: u64) -> Option<(String, Shown)> {
     let key = activity.key.clone()?;
     let source = match (&seen.far, &seen.words) {
-        // Another machine's session: its conversation is copied here over the
-        // road the pane took, for as long as the activity lasts.
-        (Some((route, name)), _) => {
-            if activity.feed.is_none() {
-                if activity.far_failed != 0 && now.saturating_sub(activity.far_failed) < FAR_AGAIN {
-                    return None;
-                }
-                match far::open(route, name) {
-                    Ok((id, feed)) if id == activity.session => {
-                        activity.progress = Some(Progress::of(feed.path().to_owned()));
-                        activity.feed = Some(feed);
-                    }
-                    _ => {
-                        activity.far_failed = now.max(1);
-                        return None;
-                    }
-                }
-            }
+        (Some(_), _) => {
+            follow_far(activity, seen, now);
             Source::ClaudeFile(activity.feed.as_ref()?.path().to_owned())
         }
         (None, Source::Claude(session)) => {
