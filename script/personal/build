@@ -56,6 +56,16 @@ echo "Building Varp from upstream ${BASE_COMMIT:0:10} as $RELEASE_TAG"
 HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 APP_PATH="target/$HOST_TARGET/release-lto/bundle/osx/Varp.app"
 
+# Varp's control command is varpctrl (the app names it so, see
+# script/personal/brand). Warp's `oz` command drives Warp's cloud agents,
+# which Varp does not have: it is not shipped.
+BIN_DIR="$APP_PATH/Contents/Resources/bin"
+if [[ -f "$BIN_DIR/warpctrl" ]]; then
+  mv "$BIN_DIR/warpctrl" "$BIN_DIR/varpctrl"
+fi
+/bin/rm -f "$BIN_DIR/oz"
+[[ -x "$BIN_DIR/varpctrl" ]] || { echo "The varpctrl command is missing." >&2; exit 1; }
+
 # The bundler compiled the stable channel's icon. Put Varp's in its place
 # (the same actool call as script/compile_icon, with this fork's artwork).
 xcrun actool \

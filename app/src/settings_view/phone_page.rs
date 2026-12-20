@@ -36,6 +36,10 @@ pub enum PhonePageAction {
     Remove(String),
 }
 
+/// The code last put on the clipboard with Copy code, shown under the buttons
+/// while it is still the open code.
+static COPIED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 pub struct PhonePageView {
     page: PageType<Self>,
     /// Pairing is open or a phone waits: the page looks again twice a second.
@@ -88,6 +92,7 @@ impl TypedActionView for PhonePageView {
                 if let Some(invite) = phone::snapshot().invite {
                     ctx.clipboard()
                         .write(warpui::clipboard::ClipboardContent::plain_text(invite.text()));
+                    *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(invite.text());
                 }
             }
             PhonePageAction::Pick(choice) => phone::pick(choice),
@@ -342,14 +347,36 @@ impl SettingsWidget for PhoneWidget {
                     .with_margin_top(12.)
                     .finish(),
                 )
-                .with_child(
-                    Container::new(Self::row(vec![
-                        self.button(appearance, ButtonVariant::Secondary, &self.copy, "Copy code", PhonePageAction::Copy),
-                        self.button(appearance, ButtonVariant::Secondary, &self.stop, "Stop", PhonePageAction::Stop),
-                    ]))
-                    .with_margin_top(12.)
-                    .finish(),
-                )
+                .with_child({
+                    let copied = COPIED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(invite.text().as_str());
+                    let mut column = Flex::column()
+                        .with_cross_axis_alignment(CrossAxisAlignment::Start)
+                        .with_child(Self::row(vec![
+                            self.button(
+                                appearance,
+                                ButtonVariant::Secondary,
+                                &self.copy,
+                                if copied { "Copied \u{2713}" } else { "Copy code" },
+                                PhonePageAction::Copy,
+                            ),
+                            self.button(appearance, ButtonVariant::Secondary, &self.stop, "Stop", PhonePageAction::Stop),
+                        ]));
+                    if copied {
+                        // What was copied, so it can be checked or typed by hand.
+                        column.add_child(
+                            Container::new(Self::text(
+                                appearance,
+                                format!(
+                                    "Copied to the clipboard. In the Varp app, tap Pair a Mac, then Paste:\n{}",
+                                    invite.text()
+                                ),
+                            ))
+                            .with_margin_top(10.)
+                            .finish(),
+                        );
+                    }
+                    Container::new(column.finish()).with_margin_top(12.).finish()
+                })
                 .finish()
         } else {
             self.button(appearance, ButtonVariant::Accent, &self.pair, "Pair a phone", PhonePageAction::Pair)
