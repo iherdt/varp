@@ -64,6 +64,10 @@ ONE_WORD_LABELS = {
 EXACT = {
     ("app/src/settings_view/appearance_page.rs", "Toggle Input Mode (Warp/Classic)"):
         "Toggle Input Mode (Varp/Classic)",
+    # Oz is Warp's cloud agent, which Varp does not have.
+    ("app/src/settings_view/appearance_page.rs",
+     "Show the latest user prompt instead of the generated conversation title for Oz and third-party agent sessions in vertical tabs."):
+        "Show the latest user prompt instead of the generated conversation title for agent sessions in vertical tabs.",
 }
 
 # Literals that stay as they are even though they are prose.
@@ -125,36 +129,32 @@ def source_files():
 
 
 # "Warpify" is Warp's name for its shell integration in subshells and SSH
-# sessions. Varp calls it that: the settings page is "Shell integration", the
-# verb "integrate". Applied before the name itself is replaced.
+# sessions. Varp calls it "Varpify" (Ilja, 2026-12-20); the name rule turns
+# Warpify, Warpified and Warpifying into Varp's words. Only "Warpification",
+# which that rule does not reach, is named here.
 SHELL_INTEGRATION = (
-    (re.compile(r"^Warpify$"), "Shell integration"),
-    (re.compile(r"Settings: Warpify\b"), "Settings: Shell integration"),
-    (re.compile(r"Configure Warpify\b"), "Configure Shell Integration"),
-    (re.compile(r"\bWarpify settings\b"), "shell integration settings"),
-    (re.compile(r"\bWarpify Settings\b"), "Shell Integration Settings"),
-    (re.compile(r"\b(Show|Hide) Warpified\b"), r"\1 Integrated"),
-    (re.compile(r"\ba Warpified\b"), "an integrated"),
-    (re.compile(r"\bWarpification\b"), "integration"),
-    (re.compile(r"\bwarpification\b"), "integration"),
+    (re.compile(r"\bWarpification\b"), "Varpification"),
+    (re.compile(r"\bwarpification\b"), "varpification"),
 )
-WARPIFY_VERB = re.compile(r"(?<![\w/.\-@:#$&=])Warpif(y|ied|ying)\b")
-VERB_ENDINGS = {"y": "integrate", "ied": "integrated", "ying": "integrating"}
 
 
 def integrate(text):
     for pattern, replacement in SHELL_INTEGRATION:
         text = pattern.sub(replacement, text)
+    return text
 
-    def verb(match):
-        word = VERB_ENDINGS[match.group(1)]
-        before = text[: match.start()].rstrip(" \u201c\"'")
-        # Capitalized at the start of the text or of a sentence.
-        if not before or before.endswith((".", "!", "?", ":")):
-            word = word.capitalize()
-        return word
 
-    return WARPIFY_VERB.sub(verb, text)
+# Warp Control's command is `warpctrl`; Varp's is `varpctrl`. Renamed in these
+# files only, where the literal is the command's name or text about it. The
+# hidden `--warpctrl` flag and action names (`install_warpctrl`) stay.
+CONTROL_FILES = {
+    "crates/warp_core/src/channel/mod.rs",
+    "crates/warp_cli/src/local_control/mod.rs",
+    "crates/warp_cli/src/local_control/completions.rs",
+    "app/src/settings_view/scripting_page.rs",
+    "app/src/workspace/mod.rs",
+}
+CONTROL = re.compile(r"(?<![\w\-:/.])warpctrl(?![\w])")
 
 
 def rename_in_body(body, raw):
@@ -185,7 +185,16 @@ def rewrite(rel, text, changes):
             body, raw = match.group("raw_body"), True
         else:
             return match.group(0)
-        if "Warp" not in body:
+        if rel in CONTROL_FILES and CONTROL.search(body):
+            renamed = CONTROL.sub("varpctrl", body)
+            changes.append((rel, body, renamed))
+            whole = match.group(0)
+            start = match.start("raw_body" if raw else "body") - match.start(0)
+            whole = whole[:start] + renamed + whole[start + len(body):]
+            if "Warp" not in renamed:
+                return whole
+            return TOKEN.sub(replace, whole)
+        if "Warp" not in body and (rel, body) not in EXACT:
             return match.group(0)
         if (rel, body) in EXACT:
             renamed = EXACT[(rel, body)]
@@ -217,7 +226,7 @@ def planned_text_changes():
                 text = handle.read()
         except (UnicodeDecodeError, OSError):
             continue
-        if "Warp" not in text:
+        if "Warp" not in text and rel not in CONTROL_FILES:
             continue
         changes = []
         new_text = rewrite(rel, text, changes)

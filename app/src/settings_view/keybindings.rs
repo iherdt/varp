@@ -758,6 +758,10 @@ impl SettingsPageMeta for KeybindingsView {
             lenses
                 .into_iter()
                 .map(|lens| CommandBinding::from_editable_lens(lens, ctx))
+                .filter(|binding| {
+                    warp_core::channel::ChannelState::has_warp_server()
+                        || !crate::search::action::data_source::needs_warp_server(&binding.name)
+                })
                 .sorted_by(|a, b| {
                     // Sort by description then name so that we can deduplicate bindings by name.
                     a.description
