@@ -273,6 +273,14 @@ impl ChannelState {
         CHANNEL_STATE.lock().config.oz_config.oz_root_url.clone()
     }
 
+    /// Whether this build talks to Warp's servers at all. Varp's build gives
+    /// every server address a name under `.invalid` (see `app/src/bin/stable.rs`):
+    /// then nothing that needs a Warp account (sign-in, Warp Drive, AI, teams,
+    /// billing, sharing) is offered.
+    pub fn has_warp_server() -> bool {
+        !Self::server_root_url().contains(".invalid")
+    }
+
     pub fn server_root_url() -> Cow<'static, str> {
         cfg_if::cfg_if! {
             if #[cfg(feature = "test-util")] {
