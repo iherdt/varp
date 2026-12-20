@@ -143,7 +143,7 @@ impl Client {
         };
         let pairing = command
             .as_deref()
-            .is_some_and(|command| command.starts_with("pair ") || command.starts_with("pair-nearby"));
+            .is_some_and(|command| command.starts_with("pair ") || command.starts_with("pair-nearby") || command.starts_with("pair-code "));
         if pairing {
             session.channel_success(id)?;
             let host_blob = self.server.host_blob.clone();
@@ -166,9 +166,9 @@ impl Client {
             tokio::spawn(async move {
                 let mut stream = channel.into_stream();
                 let answer = if paired {
-                    serde_json::json!({ "ok": true, "mac": super::mac_name() })
+                    serde_json::json!({ "ok": true, "mac": super::mac_name(), "pairing": super::pairing_open() })
                 } else {
-                    serde_json::json!({ "ok": false, "error": "unpaired" })
+                    serde_json::json!({ "ok": false, "error": "unpaired", "pairing": super::pairing_open() })
                 };
                 let _ = stream.write_all(format!("{answer}\n").as_bytes()).await;
                 let _ = stream.shutdown().await;
@@ -382,6 +382,43 @@ mod tests {
         .await;
         assert!(heard.contains("\"ok\":true"), "nearby heard {heard:?}");
         assert_eq!(store::phones(&folder).len(), 2);
+
+        // The short code: wrong digits are counted and the fifth closes
+        // pairing; the right ones pair, with the click on the Mac as always.
+        let host_blob = store::blob(store::host_key(&folder).expect("host key").public_key());
+        super::super::open_pairing().expect("pairing opens");
+        let digits = super::super::snapshot().typed.expect("a short code while pairing is open");
+        assert_eq!(digits.len(), 6);
+        let wrong = if digits == "000000" { "111111" } else { "000000" };
+        for _ in 0..4 {
+            let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone()).await;
+            assert!(answer.contains("\"code\""), "wrong code answered {answer}");
+        }
+        let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone()).await;
+        assert!(answer.contains("\"closed\""), "fifth wrong code answered {answer}");
+        assert!(super::super::snapshot().invite.is_none(), "five wrong codes close pairing");
+        super::super::open_pairing().expect("pairing opens again");
+        let digits = super::super::snapshot().typed.expect("a new short code");
+        tokio::spawn(async {
+            loop {
+                let code = super::super::state().request.as_ref().map(|request| request.code.clone());
+                if let Some(code) = code {
+                    super::super::pick(&code);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let answer = super::super::pair(
+            &format!("pair-code {digits} VGVzdA"),
+            "ssh-ed25519 AAAATYPED".into(),
+            vec![2],
+            host_blob.clone(),
+        )
+        .await;
+        assert!(answer.contains("\"ok\":true"), "typed code answered {answer}");
+        assert_eq!(store::phones(&folder).len(), 3);
+        assert!(super::super::snapshot().invite.is_none(), "the code is used up");
     }
 
     /// For the phone's own test (VarpTests `PairingServerTests`): a server on port 18278 with a
@@ -401,6 +438,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:18278").await.expect("bind");
         tokio::spawn(serve(config(key), host_blob, folder.clone(), folder.join("none.sock"), listener));
         let invite = super::super::open_pairing().expect("pairing opens");
+        // The short code next to it, for the phone's typed-code test.
+        let typed = super::super::snapshot().typed.expect("a short code");
+        std::fs::write(format!("{file}.typed"), &typed).expect("short code written");
         std::fs::write(&file, invite.text()).expect("invite written");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let mut picked = false;
