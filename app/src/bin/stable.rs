@@ -20,7 +20,14 @@ use warp_features::{FeatureFlag, RELEASE_FLAGS};
 /// The parts of the app's identity. Keep in step with `BUNDLE_ID` for the
 /// stable channel in `script/macos/bundle` and the bundle metadata in
 /// `app/Cargo.toml`.
+#[cfg(target_os = "macos")]
 const APP_ID: (&str, &str, &str) = ("app", "getvarp", "mac");
+#[cfg(target_os = "linux")]
+const APP_ID: (&str, &str, &str) = ("app", "getvarp", "linux");
+#[cfg(target_os = "windows")]
+const APP_ID: (&str, &str, &str) = ("app", "getvarp", "windows");
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+const APP_ID: (&str, &str, &str) = ("app", "getvarp", "other");
 
 /// Varp has no account and talks to no server of Warp's. Every address the
 /// code would reach Warp at points to a name that never resolves (the

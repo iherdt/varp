@@ -43,6 +43,8 @@ jobs:
     timeout-minutes: 300
     env:
       APPIMAGE_EXTRACT_AND_RUN: "1"
+      # Builds the stable channel as Varp: script/personal/linux/README.md.
+      VARP: "1"
     steps:
       - name: Make room on the runner
         run: |
@@ -67,19 +69,32 @@ jobs:
         run: ./script/personal/brand apply
       - name: Check
         if: ${{ (inputs.mode || 'bundle') == 'check' }}
-        run: script/linux/bundle --check-only --channel oss
+        run: script/linux/bundle --check-only --channel stable
       - name: Bundle
         if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
-        run: script/linux/bundle --channel oss --packages appimage,deb,rpm --release-tag "v$(cat script/personal/VERSION)"
+        run: script/linux/bundle --channel stable --packages appimage,deb,rpm --release-tag "v$(cat script/personal/VERSION)"
+      - name: Varp's file names
+        if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
+        run: |
+          V="$(cat script/personal/VERSION)"
+          case "${{ matrix.arch }}" in
+            x86_64) DEB=amd64; RPM=x86_64 ;;
+            arm64) DEB=arm64; RPM=aarch64 ;;
+          esac
+          one() { local f; f="$(find target -name "$1" -newer script/personal/VERSION | head -1)"; [ -n "$f" ] || { echo "::error ::no $1"; exit 1; }; echo "$f"; }
+          mkdir -p dist
+          cp "$(one 'Varp-*.AppImage')" "dist/Varp-$V-$RPM.AppImage"
+          cp "$(one "varp_${V}_$DEB.deb")" "dist/varp_${V}_$DEB.deb"
+          cp "$(one "varp-$V-1.$RPM.rpm")" "dist/varp-$V.$RPM.rpm"
+          (cd dist && sha256sum * | tee SHA256SUMS)
+          dpkg-deb --info "dist/varp_${V}_$DEB.deb" | sed -n '1,12p'
+          dpkg-deb --contents "dist/varp_${V}_$DEB.deb" | grep -vE "resources/" | head -20
       - name: Keep the packages
         if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         uses: actions/upload-artifact@v4
         with:
           name: varp-linux-${{ matrix.arch }}
-          path: |
-            target/**/bundle/linux/**/*.AppImage
-            target/**/bundle/linux/**/*.deb
-            target/**/bundle/linux/**/*.rpm
+          path: dist/*
           if-no-files-found: error
 
   windows:

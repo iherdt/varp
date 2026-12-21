@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Varp's .deb (see README.md): package and command `varp`, installed under /opt/varp. Called by
+# script/linux/bundle_deb with the same environment.
+set -e
+BUILD_ARCH="${BUILD_ARCH:-$(uname -m)}"
+if [ "$BUILD_ARCH" = "aarch64" ]; then ARCH="arm64"; else ARCH="amd64"; fi
+VERSION="${GIT_RELEASE_TAG#v}"
+PKGDIR="$DIST_DIR/debpkg/varp-$ARCH"
+trap 'rm -rf "$PKGDIR"' EXIT
+rm -rf "$PKGDIR"
+mkdir -p "$PKGDIR"
+OPT_DIR="/opt/varp"
+source "$WORKSPACE_ROOT_DIR/script/linux/bundle_install" "$PKGDIR"
+mkdir "$PKGDIR/DEBIAN"
+cat > "$PKGDIR/DEBIAN/control" <<CONTROL
+Package: varp
+Version: $VERSION
+Section: devel
+Depends: fontconfig, libegl1, libwayland-client0, libwayland-egl1, libx11-6, libxcb1, libxcursor1, libxi6, libxkbcommon-x11-0, zlib1g
+Recommends: libgl1-mesa-dri, yaru-icon-theme | adwaita-icon-theme-full
+Priority: optional
+Architecture: $ARCH
+Maintainer: Varp <support@getvarp.app>
+Homepage: https://getvarp.app/
+Description: Varp, a terminal with an app for your phone
+ Varp is a terminal for coding agents and everything else, with a companion
+ app for the phone. Open source, based on Warp, with no account and no
+ cloud service.
+CONTROL
+cat > "$PKGDIR/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+ln -sf /opt/varp/varp /usr/bin/varp
+if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q || true; fi
+POSTINST
+cat > "$PKGDIR/DEBIAN/postrm" <<'POSTRM'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if [ -L /usr/bin/varp ]; then rm -f /usr/bin/varp; fi
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q || true; fi
+POSTRM
+chmod 755 "$PKGDIR/DEBIAN/postinst" "$PKGDIR/DEBIAN/postrm"
+cd "$DIST_DIR/debpkg"
+fakeroot dpkg-deb -b "varp-$ARCH" "$OUT_DIR"
+echo "Built $OUT_DIR/varp_${VERSION}_${ARCH}.deb"

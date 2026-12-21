@@ -231,6 +231,14 @@ elif [[ $RELEASE_CHANNEL = "oss" ]]; then
   # (which would otherwise pull in the Sentry SDK as a dependency).
   FEATURES="release_bundle"
 fi
+# Fork: with VARP set, the stable channel is built as Varp, with its own names and
+# without crash reporting (script/personal/linux/README.md, PATCHES.md).
+if [[ -n "${VARP:-}" && $RELEASE_CHANNEL = "stable" ]]; then
+  WARP_BIN="stable"
+  BINARY_NAME="varp"
+  APP_NAME="Varp"
+  FEATURES="release_bundle"
+fi
 
 # Artifact-specific binary naming
 if [[ "$ARTIFACT" == "cli" ]]; then
@@ -281,6 +289,9 @@ if [[ -n "$EXTRA_FEATURES" ]]; then
 fi
 
 BUNDLE_ID="dev.warp.$APP_NAME"
+if [[ -n "${VARP:-}" ]]; then
+  BUNDLE_ID="app.getvarp.linux"
+fi
 EXECUTABLE_PATH="$CARGO_TARGET_OUTPUT_DIR/$WARP_BIN"
 DEBUG_EXECUTABLE_PATH="$EXECUTABLE_PATH.debug"
 

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Varp
+GenericName=Terminal
+Comment=A terminal for your Mac, Linux and Windows, and an app for your phone, that work as one
+Exec=varp %U
+StartupWMClass=app.getvarp.linux
+Keywords=shell;prompt;command;commandline;cmd;terminal;agent;
+Icon=app.getvarp.linux
+Categories=System;TerminalEmulator;
+Terminal=false
+MimeType=x-scheme-handler/varp;

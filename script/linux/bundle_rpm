@@ -15,6 +15,11 @@
 
 set -e
 
+# Fork: Varp's own package, without Warp's repository (script/personal/linux/README.md).
+if [[ -n "${VARP:-}" && "${ARTIFACT:-app}" == "app" ]]; then
+  exec "$WORKSPACE_ROOT_DIR/script/personal/linux/bundle_rpm"
+fi
+
 # Extract channel suffix from BINARY_NAME
 if [ "$ARTIFACT" = "cli" ]; then
   CHANNEL_SUFFIX="${BINARY_NAME#oz}"

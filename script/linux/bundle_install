@@ -34,9 +34,17 @@ fi
 install -D "$EXECUTABLE_PATH" "${TARGET_DIR}${OPT_DIR}/$BINARY_NAME"
 # Only install desktop file and icons if the artifact is "app"
 if [[ "$ARTIFACT" == "app" ]]; then
-  install -Dm644 "$WORKSPACE_ROOT_DIR/app/channels/$RELEASE_CHANNEL/$BUNDLE_ID.desktop" "${TARGET_DIR}/usr/share/applications/$BUNDLE_ID.desktop"
+  # Fork: Varp's desktop entry and icons (script/personal/linux).
+  CHANNEL_DIR="$WORKSPACE_ROOT_DIR/app/channels/$RELEASE_CHANNEL"
+  if [[ -n "${VARP:-}" ]]; then
+    CHANNEL_DIR="$WORKSPACE_ROOT_DIR/script/personal/linux"
+  fi
+  install -Dm644 "$CHANNEL_DIR/$BUNDLE_ID.desktop" "${TARGET_DIR}/usr/share/applications/$BUNDLE_ID.desktop"
   for size in 16x16 32x32 64x64 128x128 256x256 512x512; do
-    src_path="$WORKSPACE_ROOT_DIR/app/channels/$RELEASE_CHANNEL/icon/no-padding/$size.png"
+    src_path="$CHANNEL_DIR/icon/no-padding/$size.png"
+    if [[ -n "${VARP:-}" ]]; then
+      src_path="$CHANNEL_DIR/icon/$size.png"
+    fi
     if [[ -f "$src_path" ]]; then
       install -Dm644 "$src_path" "${TARGET_DIR}/usr/share/icons/hicolor/$size/apps/$BUNDLE_ID.png"
     fi
