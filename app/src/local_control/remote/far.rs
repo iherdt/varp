@@ -42,8 +42,8 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -519,9 +519,10 @@ const SESSIONS_FRESH: Duration = Duration::from_secs(4);
 const SESSIONS_AWAY: Duration = Duration::from_secs(30);
 
 /// How long a list that is no longer fresh still answers, while a newer one
-/// is asked for meanwhile: a look (and the phone waiting on it) never waits
-/// for the far machine once it answered.
-const SESSIONS_STALE: Duration = Duration::from_secs(60);
+/// is asked for meanwhile: looks that come every few seconds (the phone's list
+/// of tabs, the push watcher) never wait for the far machine. A look after a
+/// longer pause waits for a new list, as before.
+const SESSIONS_STALE: Duration = Duration::from_secs(15);
 
 /// What is known of a far machine's sessions: when asked, the answer, and
 /// whether a newer list is being asked for now.
@@ -544,18 +545,29 @@ pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
                     }
         });
         if let Some(entry) = known.iter_mut().find(|(at, _, _, _)| at == route) {
-            if entry.1.elapsed() >= fresh_for(entry.2.is_some()) && !entry.3 {
+            let stale = entry.1.elapsed() >= fresh_for(entry.2.is_some());
+            if stale && !entry.3 && entry.2.is_some() {
                 entry.3 = true;
                 let route = route.clone();
-                std::thread::spawn(move || {
-                    let records = list_sessions(&route);
-                    if let Ok(mut known) = KNOWN_SESSIONS.lock() {
-                        known.retain(|(at, _, _, _)| *at != route);
-                        known.push((route, Instant::now(), records, false));
-                    }
-                });
+                let refresh = std::thread::Builder::new()
+                    .name("far-sessions".into())
+                    .spawn(move || {
+                        // Whatever happens in here, the route is not left marked as
+                        // being asked for: the next look asks again.
+                        let _done = Asked(route.clone());
+                        let records = list_sessions(&route);
+                        if let Ok(mut known) = KNOWN_SESSIONS.lock() {
+                            known.retain(|(at, _, _, _)| *at != route);
+                            known.push((route, Instant::now(), records, false));
+                        }
+                    });
+                if refresh.is_err() {
+                    entry.3 = false;
+                }
             }
-            return entry.2.clone();
+            if !stale || entry.2.is_some() {
+                return entry.2.clone();
+            }
         }
     }
     let records = list_sessions(route);
@@ -564,6 +576,20 @@ pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
         known.push((route.clone(), Instant::now(), records.clone(), false));
     }
     records
+}
+
+/// Clears the mark that a far machine's list is being asked for, when the
+/// thread that asks ends in any way.
+struct Asked(Route);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Ok(mut known) = KNOWN_SESSIONS.lock() {
+            if let Some(entry) = known.iter_mut().find(|(at, _, _, _)| *at == self.0) {
+                entry.3 = false;
+            }
+        }
+    }
 }
 
 fn list_sessions(route: &Route) -> Option<Vec<Record>> {
@@ -1089,9 +1115,7 @@ mod tests {
         );
         // Options that would run a program here, or a config from elsewhere, are not kept.
         assert_eq!(
-            ssh_route(
-                "ssh -o ProxyCommand=nc%20evil -oLocalCommand=x -F /tmp/cfg -o Port=22 me@mini"
-            ),
+            ssh_route("ssh -o ProxyCommand=nc%20evil -oLocalCommand=x -F /tmp/cfg -o Port=22 me@mini"),
             route_of(&["-o", "Port=22", "me@mini"])
         );
         assert_eq!(
@@ -1485,9 +1509,11 @@ mod tests {
             assert!(Instant::now() < deadline, "the first line did not arrive");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(std::fs::read(&path)
-            .unwrap()
-            .ends_with(b"}\n{\"n\":\"first\"}\n"));
+        assert!(
+            std::fs::read(&path)
+                .unwrap()
+                .ends_with(b"}\n{\"n\":\"first\"}\n")
+        );
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);
