@@ -1021,7 +1021,8 @@ impl ShareBlockModal {
                 .finish()
             }
             None => {
-                log::warn!("Tried to render share modal without a model");
+                // Fork (Varp): debug, not warn (once for every tab while tabs are restored).
+                log::debug!("Tried to render share modal without a model");
                 Empty::new().finish()
             }
         };
