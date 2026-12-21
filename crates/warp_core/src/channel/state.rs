@@ -278,7 +278,11 @@ impl ChannelState {
     /// then nothing that needs a Warp account (sign-in, Warp Drive, AI, teams,
     /// billing, sharing) is offered.
     pub fn has_warp_server() -> bool {
-        !Self::server_root_url().contains(".invalid")
+        // By the host name, not anywhere in the address.
+        let url = Self::server_root_url();
+        let rest = url.split_once("://").map_or(url.as_ref(), |(_, rest)| rest);
+        let host = rest.split(['/', ':', '?', '#']).next().unwrap_or_default();
+        !(host == "invalid" || host.ends_with(".invalid"))
     }
 
     pub fn server_root_url() -> Cow<'static, str> {
