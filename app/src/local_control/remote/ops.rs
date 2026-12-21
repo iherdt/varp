@@ -2,7 +2,6 @@
 
 use std::str::FromStr as _;
 
-use ::local_control::auth::CredentialGrant;
 use ::local_control::{ActionKind, PROTOCOL_VERSION, RequestEnvelope};
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -174,8 +173,8 @@ pub(super) fn gethostname() -> Option<String> {
 /// Runs one action of Warp's own control catalog, for example `tab.rename`,
 /// `tab.create`, `pane.split`, `theme.set` or `setting.set`.
 ///
-/// The request is built in process and bound to a fresh single-action grant,
-/// so it passes the same checks as a request from `warpctrl`.
+/// The request is built in process for a client the bridge already let in (a paired
+/// phone, or a program on the socket while Scripting is on), so it needs no grant.
 fn control(bridge: &mut LocalControlBridge, args: &Value, ctx: &mut Ctx) -> OpResult {
     let action = required_str(args, "action")?;
     let envelope = json!({
@@ -189,18 +188,7 @@ fn control(bridge: &mut LocalControlBridge, args: &Value, ctx: &mut Ctx) -> OpRe
     });
     let request: RequestEnvelope = serde_json::from_value(envelope)
         .map_err(|err| OpError::bad_request(format!("not a control request: {err}")))?;
-    let Some(instance_id) = bridge.instance_id().cloned() else {
-        return Err(OpError::new(
-            "control_unavailable",
-            "Warp Control is not running in this app",
-        ));
-    };
-    let grant = CredentialGrant::new(
-        instance_id,
-        request.action.kind,
-        chrono::Duration::seconds(30),
-    );
-    let response = bridge.handle_request(request, grant, ctx);
+    let response = bridge.handle_in_process(request, ctx);
     let value =
         serde_json::to_value(&response).map_err(|err| OpError::new("internal", err.to_string()))?;
     let outcome = value.get("response").cloned().unwrap_or(value);
