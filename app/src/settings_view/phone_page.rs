@@ -522,13 +522,13 @@ impl SettingsWidget for PhoneWidget {
                         appearance,
                         match &snapshot.typed {
                             Some(_) => format!(
-                                "In the Varp app, tap Pair a Mac and scan this code, or tap Enter Code and type \
+                                "In the Varp app, tap Pair a Computer and scan this code, or tap Enter Code and type \
                                  the six digits. It works once, for {}:{:02} more.",
                                 left / 60,
                                 left % 60
                             ),
                             None => format!(
-                                "In the Varp app, tap Pair a Mac and scan this code. It works once, for {}:{:02} more.",
+                                "In the Varp app, tap Pair a Computer and scan this code. It works once, for {}:{:02} more.",
                                 left / 60,
                                 left % 60
                             ),
