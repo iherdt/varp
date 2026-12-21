@@ -340,6 +340,16 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
     Ok(json!({ "here": true }))
 }
 
+/// Forgets every activity of these phones: they were removed.
+pub(super) fn forget(devices: &[String]) {
+    let mut all = activities();
+    let before = all.len();
+    all.retain(|activity| !devices.contains(&activity.device));
+    if all.len() != before {
+        keep(&all);
+    }
+}
+
 /// Whether `device` has an activity for `session`: it is told there, and
 /// needs no notification besides.
 pub(super) fn covers(device: &str, session: &str) -> bool {

@@ -28,6 +28,8 @@ const QR_SIZE: f32 = 220.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhonePageAction {
+    /// Remote Control on or off.
+    Enable(bool),
     Pair,
     Stop,
     Copy,
@@ -123,6 +125,11 @@ impl TypedActionView for PhonePageView {
 
     fn handle_action(&mut self, action: &Self::Action, ctx: &mut ViewContext<Self>) {
         match action {
+            PhonePageAction::Enable(on) => {
+                if let Err(error) = phone::set_enabled(*on) {
+                    log::warn!("Remote Control was not turned {}: {error}", if *on { "on" } else { "off" });
+                }
+            }
             PhonePageAction::Pair => {
                 if let Err(error) = phone::open_pairing() {
                     log::warn!("pairing did not open: {error}");
@@ -207,6 +214,7 @@ impl From<ViewHandle<PhonePageView>> for SettingsPageViewHandle {
 
 #[derive(Default)]
 struct PhoneWidget {
+    enable: MouseStateHandle,
     pair: MouseStateHandle,
     stop: MouseStateHandle,
     copy: MouseStateHandle,
@@ -325,6 +333,45 @@ impl SettingsWidget for PhoneWidget {
              a paired phone can type into your terminals."
                 .to_owned(),
         ));
+        let (status, button, turn) = if snapshot.enabled {
+            (
+                format!(
+                    "Remote Control is on: paired phones can connect to this Mac on port {}.",
+                    phone::PORT
+                ),
+                "Turn Off",
+                false,
+            )
+        } else {
+            (
+                "Remote Control is off: no phone can connect, and this Mac is not shown to \
+                 phones nearby. Pairing a phone turns it on."
+                    .to_owned(),
+                "Turn On",
+                true,
+            )
+        };
+        column.add_child(
+            Container::new(
+                Flex::column()
+                    .with_cross_axis_alignment(CrossAxisAlignment::Start)
+                    .with_child(Self::text(appearance, status))
+                    .with_child(
+                        Container::new(self.button(
+                            appearance,
+                            ButtonVariant::Secondary,
+                            &self.enable,
+                            button,
+                            PhonePageAction::Enable(turn),
+                        ))
+                        .with_margin_top(8.)
+                        .finish(),
+                    )
+                    .finish(),
+            )
+            .with_margin_top(12.)
+            .finish(),
+        );
         if let Some(Err(error)) = &snapshot.listening {
             column.add_child(
                 Container::new(Self::text(appearance, format!("Phones cannot connect right now: {error}.")))
