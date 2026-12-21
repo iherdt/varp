@@ -6943,6 +6943,13 @@ pub(super) fn render_layouts_popup(
         WorkspaceAction::SaveVerticalTabsLayout,
         appearance,
     ));
+    menu.add_child(render_layouts_option(
+        WarpIcon::ReverseLeft,
+        "Reattach detached tabs".to_owned(),
+        mouse_state("reattach"),
+        WorkspaceAction::ReattachVerticalTabs,
+        appearance,
+    ));
     let mut names: Vec<String> = crate::user_config::WarpConfig::as_ref(app)
         .launch_configs()
         .iter()
