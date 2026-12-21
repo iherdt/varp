@@ -194,7 +194,8 @@ def rewrite(rel, text, changes):
             if "Warp" not in renamed:
                 return whole
             return TOKEN.sub(replace, whole)
-        if "Warp" not in body and (rel, body) not in EXACT:
+        # Text with only the lowercase "warpification" is rewritten too (the rule above).
+        if "Warp" not in body and "warpification" not in body and (rel, body) not in EXACT:
             return match.group(0)
         if (rel, body) in EXACT:
             renamed = EXACT[(rel, body)]

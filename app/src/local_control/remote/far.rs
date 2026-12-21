@@ -258,12 +258,15 @@ fn kept_value(flag: char, value: &str) -> bool {
             SSH_KEPT_OPTIONS.contains(&name.as_str())
         }
         'F' => {
+            let path = std::path::Path::new(value);
+            if path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return false;
+            }
             let home = dirs::home_dir().map(|home| home.join(".ssh"));
-            value.starts_with("~/.ssh/")
-                || home.is_some_and(|ssh| {
-                    let path = std::path::Path::new(value);
-                    path.starts_with(&ssh) && !value.contains("/../")
-                })
+            value.starts_with("~/.ssh/") || home.is_some_and(|ssh| path.starts_with(&ssh))
         }
         _ => true,
     }
@@ -1025,6 +1028,10 @@ mod tests {
         assert_eq!(
             ssh_route("ssh -F ~/.ssh/work me@mini"),
             route_of(&["-F", "~/.ssh/work", "me@mini"])
+        );
+        assert_eq!(
+            ssh_route("ssh -F ~/.ssh/../../tmp/cfg me@mini"),
+            route_of(&["me@mini"])
         );
         // As the app itself starts ssh in a pane.
         assert_eq!(
