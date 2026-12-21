@@ -31,7 +31,7 @@ pub(super) fn app_state(ctx: &mut ModelContext<LocalControlBridge>) -> Value {
     json!({ "windows": windows })
 }
 
-fn workspace_state(workspace: &Workspace, ctx: &AppContext) -> Value {
+pub(super) fn workspace_state(workspace: &Workspace, ctx: &AppContext) -> Value {
     let active_tab_index = workspace.active_tab_index();
     let tabs = workspace
         .tabs

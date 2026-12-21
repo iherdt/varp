@@ -1,0 +1,390 @@
+//! Layouts: a window's tabs as they can be opened again, on this Mac or another one, with
+//! their tab groups, names, colors, folders and the commands they run. The phone sends one
+//! with `layout.open`; the tab panel's Layouts menu saves the window's own as a launch
+//! configuration.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
+
+use serde_json::{Value, json};
+use warp_core::ui::theme::AnsiColorIdentifier;
+use warpui::AppContext;
+
+use crate::launch_configs::launch_config::{
+    CommandTemplate, LaunchConfig, PaneMode, PaneTemplateType, TabGroupTemplate, TabTemplate,
+    WindowTemplate,
+};
+use crate::workspace::Workspace;
+
+/// Most tabs one layout opens.
+const MAX_LAYOUT_TABS: usize = 300;
+const MAX_LAYOUT_COMMAND: usize = 4096;
+
+/// A layout as `layout.open` takes it: `tabs` [{title?, group? (index into groups), color?,
+/// cwd?, command?}], `groups` [{name?, color?, collapsed?, pinned?}], `name`?. A folder that is
+/// not on this Mac is looked for under this Mac's home (`/Users/other/code` → `~/code`), else
+/// the tab opens in the home folder.
+pub(crate) fn launch_config_from_args(args: &Value) -> Result<LaunchConfig, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    launch_config_from_args_in(args, &home)
+}
+
+fn launch_config_from_args_in(args: &Value, home: &Path) -> Result<LaunchConfig, String> {
+    let tabs = args
+        .get("tabs")
+        .and_then(Value::as_array)
+        .ok_or("tabs is required")?;
+    if tabs.is_empty() || tabs.len() > MAX_LAYOUT_TABS {
+        return Err(format!("between 1 and {MAX_LAYOUT_TABS} tabs"));
+    }
+    let groups = match args.get("groups") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(groups)) if groups.len() <= MAX_LAYOUT_TABS => groups.clone(),
+        Some(_) => return Err("groups must be a list".to_owned()),
+    };
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let color = |value: &Value| {
+        value
+            .get("color")
+            .and_then(Value::as_str)
+            .and_then(|name| AnsiColorIdentifier::from_str(name).ok())
+    };
+    let flag = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let tab_groups: Vec<TabGroupTemplate> = groups
+        .iter()
+        .map(|group| TabGroupTemplate {
+            name: text(group, "name"),
+            color: color(group),
+            collapsed: flag(group, "collapsed"),
+            pinned: flag(group, "pinned"),
+        })
+        .collect();
+    let mut templates = Vec::with_capacity(tabs.len());
+    for tab in tabs {
+        let command = text(tab, "command");
+        if let Some(command) = &command {
+            if command.len() > MAX_LAYOUT_COMMAND || command.chars().any(char::is_control) {
+                return Err("a command is too long or has control characters".to_owned());
+            }
+        }
+        let group = tab
+            .get("group")
+            .and_then(Value::as_u64)
+            .map(|index| index as usize)
+            .filter(|index| *index < tab_groups.len());
+        templates.push(TabTemplate {
+            title: text(tab, "title"),
+            layout: PaneTemplateType::PaneTemplate {
+                cwd: layout_folder(text(tab, "cwd").as_deref(), home),
+                commands: command
+                    .map(|exec| vec![CommandTemplate { exec }])
+                    .unwrap_or_default(),
+                is_focused: None,
+                pane_mode: PaneMode::Terminal,
+                shell: None,
+            },
+            commands: Vec::new(),
+            color: color(tab),
+            group,
+        });
+    }
+    Ok(LaunchConfig {
+        name: text(args, "name").unwrap_or_else(|| "From another Mac".to_owned()),
+        active_window_index: Some(0),
+        windows: vec![WindowTemplate {
+            active_tab_index: Some(0),
+            tabs: templates,
+            tab_groups,
+        }],
+    })
+}
+
+/// Where a tab from another Mac opens here: its folder when this Mac has it, else the same
+/// folder under this Mac's home, else the home folder.
+fn layout_folder(cwd: Option<&str>, home: &Path) -> PathBuf {
+    let Some(cwd) = cwd else {
+        return home.to_path_buf();
+    };
+    let expanded = PathBuf::from(shellexpand::tilde(cwd).into_owned());
+    if expanded.is_dir() {
+        return expanded;
+    }
+    // /Users/<someone>/rest → <home>/rest
+    let parts: Vec<_> = expanded.components().collect();
+    if parts.len() > 3 && parts[1].as_os_str() == "Users" {
+        let rest: PathBuf = parts[3..].iter().collect();
+        let here = home.join(rest);
+        if here.is_dir() {
+            return here;
+        }
+    }
+    home.to_path_buf()
+}
+
+/// What `root_view:open_launch_config` takes to open a layout in a new window.
+pub(crate) fn open_arg(launch_config: LaunchConfig) -> crate::root_view::OpenLaunchConfigArg {
+    crate::root_view::OpenLaunchConfigArg {
+        launch_config,
+        ui_location: crate::server::telemetry::LaunchConfigUiLocation::Uri,
+        open_in_active_window: false,
+    }
+}
+
+pub(crate) fn open_in_new_window(
+    launch_config: LaunchConfig,
+    ctx: &mut warpui::ModelContext<super::super::LocalControlBridge>,
+) {
+    ctx.dispatch_global_action("root_view:open_launch_config", open_arg(launch_config));
+}
+
+/// A window's tabs as `layout.open` arguments, from the window's state as the phone sees it
+/// (`state::workspace_state`): per tab its given name, color, group, the folder of its
+/// focused terminal pane and the command running there. A tab at its prompt opens at its
+/// prompt; a command with a hidden secret is left out. Also how many tabs there are, and in
+/// how many a program runs.
+pub(crate) fn args_from_window_state(window: &Value, name: &str) -> (Value, usize, usize) {
+    let empty = Vec::new();
+    let all_groups = window["groups"].as_array().unwrap_or(&empty);
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut groups = Vec::new();
+    let mut tabs = Vec::new();
+    let mut running = 0;
+    for tab in window["tabs"].as_array().unwrap_or(&empty) {
+        let panes: Vec<&Value> = tab["panes"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .filter(|pane| pane["terminal"].as_bool() == Some(true))
+            .collect();
+        let Some(pane) = panes
+            .iter()
+            .find(|pane| pane["focused"].as_bool() == Some(true))
+            .or_else(|| panes.first())
+        else {
+            continue;
+        };
+        let mut value = json!({});
+        if let Some(title) = tab["custom_title"]
+            .as_str()
+            .filter(|title| !title.is_empty())
+        {
+            value["title"] = json!(title);
+        }
+        if let Some(color) = tab["color"].as_str() {
+            value["color"] = json!(color);
+        }
+        if let Some(cwd) = pane["cwd"].as_str() {
+            value["cwd"] = json!(cwd);
+        }
+        if pane["busy"].as_bool() == Some(true) {
+            running += 1;
+        }
+        if pane["running_command_secret"].as_bool() != Some(true) {
+            if let Some(command) = pane["running_command"].as_str() {
+                value["command"] = json!(command);
+            }
+        }
+        if let Some(group_id) = tab["group"].as_str() {
+            let at = match index.get(group_id) {
+                Some(at) => Some(*at),
+                None => all_groups
+                    .iter()
+                    .find(|group| group["id"].as_str() == Some(group_id))
+                    .map(|group| {
+                        let mut kept = json!({
+                            "collapsed": group["collapsed"],
+                            "pinned": group["pinned"],
+                        });
+                        if let Some(name) = group["name"].as_str() {
+                            kept["name"] = json!(name);
+                        }
+                        if let Some(color) = group["color"].as_str() {
+                            kept["color"] = json!(color);
+                        }
+                        groups.push(kept);
+                        index.insert(group_id.to_owned(), groups.len() - 1);
+                        groups.len() - 1
+                    }),
+            };
+            if let Some(at) = at {
+                value["group"] = json!(at);
+            }
+        }
+        tabs.push(value);
+    }
+    let total = tabs.len();
+    (
+        json!({ "name": name, "groups": groups, "tabs": tabs }),
+        total,
+        running,
+    )
+}
+
+/// The name a layout gets unless it is given one: the Mac, how many tabs and how many of them
+/// run a program, and when. The phone names its layouts the same way.
+pub(crate) fn default_name(
+    mac: &str,
+    total: usize,
+    running: usize,
+    when: chrono::DateTime<chrono::Local>,
+) -> String {
+    let tabs = if total == 1 { "tab" } else { "tabs" };
+    format!(
+        "{mac} · {total} {tabs}, {running} running · {}",
+        when.format("%b %-d, %H:%M")
+    )
+}
+
+/// A file name for a layout's name: letters, digits, spaces, dots, commas and hyphens.
+fn file_name_for(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | '-' | '_') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        "Layout".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Saves the tabs of `workspace`'s window as a launch configuration named after the Mac, the
+/// tab counts and the time. Answers the name it got.
+#[cfg(feature = "local_fs")]
+pub(crate) fn save_window_layout(
+    workspace: &Workspace,
+    ctx: &AppContext,
+) -> Result<String, String> {
+    let window = super::state::workspace_state(workspace, ctx);
+    let (_, total, running) = args_from_window_state(&window, "");
+    if total == 0 {
+        return Err("This window has no terminal tabs to save.".to_owned());
+    }
+    let mac = super::phone::mac_name();
+    let name = default_name(&mac, total, running, chrono::Local::now());
+    let (args, _, _) = args_from_window_state(&window, &name);
+    let launch_config = launch_config_from_args(&args)?;
+    let base = file_name_for(&name);
+    let mut attempt = 1;
+    loop {
+        let file_name = if attempt == 1 {
+            base.clone()
+        } else {
+            format!("{base} {attempt}")
+        };
+        match crate::user_config::WarpConfig::save_new_launch_config(
+            file_name,
+            launch_config.clone(),
+        ) {
+            Ok(_) => return Ok(name),
+            Err(error) if error.to_string().contains("File already exists") && attempt < 20 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_from_another_mac_is_found_under_this_home() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("Base/code")).unwrap();
+        let here = home.path().join("Base");
+        assert_eq!(layout_folder(here.to_str(), home.path()), here);
+        assert_eq!(
+            layout_folder(Some("/Users/someone-else/Base/code"), home.path()),
+            home.path().join("Base/code")
+        );
+        assert_eq!(
+            layout_folder(Some("/Users/someone-else/nothing"), home.path()),
+            home.path()
+        );
+        assert_eq!(
+            layout_folder(Some("/opt/not-here"), home.path()),
+            home.path()
+        );
+        assert_eq!(layout_folder(None, home.path()), home.path());
+    }
+
+    #[test]
+    fn a_window_becomes_a_layout_with_only_running_commands() {
+        let window = json!({
+            "groups": [{"id": "g1", "name": "Agents", "color": "green", "collapsed": false, "pinned": true}],
+            "tabs": [
+                {"custom_title": "VARP", "group": "g1", "color": "blue",
+                 "panes": [{"terminal": true, "focused": true, "busy": true, "cwd": "/Users/a/Base", "running_command": "cr VARP"}]},
+                {"title": "zsh",
+                 "panes": [{"terminal": true, "focused": true, "busy": false, "cwd": "/Users/a/code", "last_command": "rm -rf build"}]},
+                {"custom_title": "DB",
+                 "panes": [{"terminal": true, "focused": true, "busy": true, "cwd": "/", "running_command": "psql ****", "running_command_secret": true}]},
+                {"panes": [{"terminal": false, "focused": true}]}
+            ]
+        });
+        let (args, total, running) = args_from_window_state(&window, "Trip");
+        assert_eq!((total, running), (3, 2));
+        assert_eq!(args["groups"][0]["name"], "Agents");
+        assert_eq!(args["tabs"][0]["command"], "cr VARP");
+        assert_eq!(args["tabs"][0]["group"], 0);
+        assert_eq!(args["tabs"][0]["title"], "VARP");
+        assert!(args["tabs"][1].get("command").is_none());
+        assert!(args["tabs"][1].get("title").is_none());
+        assert!(args["tabs"][2].get("command").is_none());
+
+        let home = tempfile::tempdir().unwrap();
+        let config = launch_config_from_args_in(&args, home.path()).unwrap();
+        assert_eq!(config.name, "Trip");
+        assert_eq!(config.windows[0].tabs.len(), 3);
+        assert_eq!(config.windows[0].tab_groups.len(), 1);
+        assert_eq!(config.windows[0].tabs[0].group, Some(0));
+    }
+
+    #[test]
+    fn bad_layouts_are_refused() {
+        let home = Path::new("/");
+        assert!(launch_config_from_args_in(&json!({}), home).is_err());
+        assert!(launch_config_from_args_in(&json!({"tabs": []}), home).is_err());
+        assert!(launch_config_from_args_in(&json!({"tabs": [{"command": "a\nb"}]}), home).is_err());
+    }
+
+    #[test]
+    fn names_and_file_names() {
+        use chrono::TimeZone as _;
+        let when = chrono::Local
+            .with_ymd_and_hms(2026, 12, 21, 1, 41, 0)
+            .unwrap();
+        assert_eq!(
+            default_name("ilMini", 34, 12, when),
+            "ilMini · 34 tabs, 12 running · Dec 21, 01:41"
+        );
+        assert_eq!(
+            default_name("Mac", 1, 0, when),
+            "Mac · 1 tab, 0 running · Dec 21, 01:41"
+        );
+        assert_eq!(
+            file_name_for("ilMini · 34 tabs, 12 running · Dec 21, 01:41"),
+            "ilMini 34 tabs, 12 running Dec 21, 01 41"
+        );
+        assert_eq!(file_name_for("/:/"), "Layout");
+    }
+}

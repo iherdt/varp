@@ -62,6 +62,7 @@ const OPERATIONS: &[&str] = &[
     "tab.rename",
     "tab.move",
     "layout.open",
+    "window.close",
     "watch",
     "unwatch",
 ];
@@ -133,6 +134,7 @@ pub(super) fn handle(
         "tab.rename" => tab_rename(args, ctx),
         "tab.move" => tab_move(args, ctx),
         "layout.open" => layout_open(args, ctx),
+        "window.close" => window_close(args, ctx),
         other => Err(OpError::new(
             "unknown_op",
             format!("unknown operation {other:?}"),
@@ -413,137 +415,30 @@ fn tab_rename(args: &Value, ctx: &mut Ctx) -> OpResult {
         .map_err(|message| OpError::new("tab_error", message))
 }
 
-/// Most tabs one `layout.open` opens.
-const MAX_LAYOUT_TABS: usize = 300;
-const MAX_LAYOUT_COMMAND: usize = 4096;
-
-/// Opens tabs a phone sends, taken from another Mac's tab list, in a new window, the way a
-/// saved layout opens: tab groups, each tab's name, color, folder and command. Arguments:
-/// `tabs` [{title?, group? (index into groups), color?, cwd?, command?}], `groups`
-/// [{name?, color?, collapsed?, pinned?}], `name`? for the layout. A folder that is not on this
-/// Mac is looked for under this Mac's home (`/Users/other/code` → `~/code`), else the tab
-/// opens in the home folder.
-fn layout_open(args: &Value, ctx: &mut Ctx) -> OpResult {
-    use crate::launch_configs::launch_config::{
-        CommandTemplate, LaunchConfig, PaneMode, PaneTemplateType, TabGroupTemplate, TabTemplate,
-        WindowTemplate,
-    };
-    use warp_core::ui::theme::AnsiColorIdentifier;
-
-    let tabs = args
-        .get("tabs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| OpError::bad_request("tabs is required"))?;
-    if tabs.is_empty() || tabs.len() > MAX_LAYOUT_TABS {
-        return Err(OpError::bad_request(format!(
-            "between 1 and {MAX_LAYOUT_TABS} tabs"
-        )));
-    }
-    let groups = match args.get("groups") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(groups)) if groups.len() <= MAX_LAYOUT_TABS => groups.clone(),
-        Some(_) => return Err(OpError::bad_request("groups must be a list")),
-    };
-    let text = |value: &Value, key: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    let color = |value: &Value| {
-        value
-            .get("color")
-            .and_then(Value::as_str)
-            .and_then(|name| AnsiColorIdentifier::from_str(name).ok())
-    };
-    let flag = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
-    let tab_groups: Vec<TabGroupTemplate> = groups
-        .iter()
-        .map(|group| TabGroupTemplate {
-            name: text(group, "name"),
-            color: color(group),
-            collapsed: flag(group, "collapsed"),
-            pinned: flag(group, "pinned"),
-        })
-        .collect();
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
-    let mut templates = Vec::with_capacity(tabs.len());
-    for tab in tabs {
-        let command = text(tab, "command");
-        if let Some(command) = &command {
-            if command.len() > MAX_LAYOUT_COMMAND || command.chars().any(char::is_control) {
-                return Err(OpError::bad_request(
-                    "a command is too long or has control characters",
-                ));
-            }
-        }
-        let cwd = layout_folder(text(tab, "cwd").as_deref(), &home);
-        let group = tab
-            .get("group")
-            .and_then(Value::as_u64)
-            .map(|index| index as usize)
-            .filter(|index| *index < tab_groups.len());
-        templates.push(TabTemplate {
-            title: text(tab, "title"),
-            layout: PaneTemplateType::PaneTemplate {
-                cwd,
-                commands: command
-                    .map(|exec| vec![CommandTemplate { exec }])
-                    .unwrap_or_default(),
-                is_focused: None,
-                pane_mode: PaneMode::Terminal,
-                shell: None,
-            },
-            commands: Vec::new(),
-            color: color(tab),
-            group,
-        });
-    }
-    let count = templates.len();
-    let launch_config = LaunchConfig {
-        name: text(args, "name").unwrap_or_else(|| "From another Mac".to_owned()),
-        active_window_index: Some(0),
-        windows: vec![WindowTemplate {
-            active_tab_index: Some(0),
-            tabs: templates,
-            tab_groups,
-        }],
-    };
-    ctx.dispatch_global_action(
-        "root_view:open_launch_config",
-        crate::root_view::OpenLaunchConfigArg {
-            launch_config,
-            ui_location: crate::server::telemetry::LaunchConfigUiLocation::Uri,
-            open_in_active_window: false,
-        },
-    );
-    Ok(json!({ "opened": count }))
+/// Closes the window `window` (an id from `state`) with all its tabs, without asking on the
+/// Mac: the phone asked its owner first, and nobody may be at the Mac to answer.
+fn window_close(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let wanted = required_str(args, "window")?;
+    let window_id = ctx
+        .window_ids()
+        .find(|id| id.to_string() == wanted)
+        .ok_or_else(|| OpError::new("not_found", "no such window"))?;
+    ctx.windows()
+        .close_window(window_id, warpui::platform::TerminationMode::ForceTerminate);
+    Ok(json!({}))
 }
 
-/// Where a tab from another Mac opens here: its folder when this Mac has it, else the same
-/// folder under this Mac's home, else the home folder.
-fn layout_folder(cwd: Option<&str>, home: &std::path::Path) -> std::path::PathBuf {
-    let Some(cwd) = cwd else {
-        return home.to_path_buf();
-    };
-    let expanded = std::path::PathBuf::from(shellexpand::tilde(cwd).into_owned());
-    if expanded.is_dir() {
-        return expanded;
-    }
-    // /Users/<someone>/rest → <home>/rest
-    let parts: Vec<_> = expanded.components().collect();
-    if parts.len() > 3 && parts[1].as_os_str() == "Users" {
-        let rest: std::path::PathBuf = parts[3..].iter().collect();
-        let here = home.join(rest);
-        if here.is_dir() {
-            return here;
-        }
-    }
-    home.to_path_buf()
+/// Opens tabs a phone sends, taken from another Mac's tab list, in a new window, the way a
+/// saved layout opens (see `layouts::launch_config_from_args`).
+fn layout_open(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let launch_config =
+        super::layouts::launch_config_from_args(args).map_err(OpError::bad_request)?;
+    let count = launch_config
+        .windows
+        .first()
+        .map_or(0, |window| window.tabs.len());
+    super::layouts::open_in_new_window(launch_config, ctx);
+    Ok(json!({ "opened": count }))
 }
 
 /// Puts the tab `tab` right `before` or right `after` another tab of its
@@ -643,34 +538,5 @@ fn optional_str(args: &Value, key: &str) -> Result<Option<String>, OpError> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(_) => Err(OpError::bad_request(format!("{key} must be text"))),
-    }
-}
-
-#[cfg(test)]
-mod layout_tests {
-    use super::layout_folder;
-
-    #[test]
-    fn a_folder_from_another_mac_is_found_under_this_home() {
-        let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join("Base/code")).unwrap();
-        // Here as it is.
-        let here = home.path().join("Base");
-        assert_eq!(layout_folder(here.to_str(), home.path()), here);
-        // Another user's home on the other Mac: the same folder under this home.
-        assert_eq!(
-            layout_folder(Some("/Users/someone-else/Base/code"), home.path()),
-            home.path().join("Base/code")
-        );
-        // Nowhere here: the home folder.
-        assert_eq!(
-            layout_folder(Some("/Users/someone-else/nothing"), home.path()),
-            home.path()
-        );
-        assert_eq!(
-            layout_folder(Some("/opt/not-here"), home.path()),
-            home.path()
-        );
-        assert_eq!(layout_folder(None, home.path()), home.path());
     }
 }
