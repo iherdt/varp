@@ -333,9 +333,9 @@ mod tests {
         // The person at the Mac clicks the code the phone shows.
         tokio::spawn(async {
             loop {
-                let code = super::super::state().request.as_ref().map(|request| request.code.clone());
-                if let Some(code) = code {
-                    super::super::pick(&code);
+                let request = super::super::state().request.as_ref().map(|request| (request.round, request.code.clone()));
+                if let Some((round, code)) = request {
+                    super::super::pick(round, &code);
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -449,9 +449,9 @@ mod tests {
         channel.exec(true, "pair-nearby aVBob25l").await.expect("exec");
         tokio::spawn(async {
             loop {
-                let code = super::super::state().request.as_ref().map(|request| request.code.clone());
-                if let Some(code) = code {
-                    super::super::pick(&code);
+                let request = super::super::state().request.as_ref().map(|request| (request.round, request.code.clone()));
+                if let Some((round, code)) = request {
+                    super::super::pick(round, &code);
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -478,20 +478,30 @@ mod tests {
         let digits = super::super::snapshot().typed.expect("a short code while pairing is open");
         assert_eq!(digits.len(), 6);
         let wrong = if digits == "000000" { "111111" } else { "000000" };
-        for _ in 0..4 {
-            let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone(), None).await;
+        let from = |last: u8| Some(std::net::IpAddr::from([10, 0, 0, last]));
+        // One address: three wrong codes, then it is no longer heard; pairing stays open.
+        for _ in 0..3 {
+            let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone(), from(1)).await;
             assert!(answer.contains("\"code\""), "wrong code answered {answer}");
         }
-        let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone(), None).await;
-        assert!(answer.contains("\"closed\""), "fifth wrong code answered {answer}");
-        assert!(super::super::snapshot().invite.is_none(), "five wrong codes close pairing");
+        let answer = super::super::pair(&format!("pair-code {digits} VGVzdA"), "k".into(), vec![1], host_blob.clone(), from(1)).await;
+        assert!(answer.contains("\"closed\""), "a fourth try from one address answered {answer}");
+        assert!(super::super::snapshot().invite.is_some(), "one address does not close pairing");
+        // Ten wrong codes in all close it.
+        for last in 2..=4 {
+            for _ in 0..3 {
+                let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone(), from(last)).await;
+                assert!(answer.contains("\"code\"") || answer.contains("\"closed\""), "wrong code answered {answer}");
+            }
+        }
+        assert!(super::super::snapshot().invite.is_none(), "ten wrong codes close pairing");
         super::super::open_pairing().expect("pairing opens again");
         let digits = super::super::snapshot().typed.expect("a new short code");
         tokio::spawn(async {
             loop {
-                let code = super::super::state().request.as_ref().map(|request| request.code.clone());
-                if let Some(code) = code {
-                    super::super::pick(&code);
+                let request = super::super::state().request.as_ref().map(|request| (request.round, request.code.clone()));
+                if let Some((round, code)) = request {
+                    super::super::pick(round, &code);
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -547,11 +557,11 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let mut picked = false;
         while tokio::time::Instant::now() < deadline {
-            let code = super::super::state().request.as_ref().map(|request| request.code.clone());
-            if let Some(code) = code.filter(|_| !picked) {
+            let request = super::super::state().request.as_ref().map(|request| (request.round, request.code.clone()));
+            if let Some((round, code)) = request.filter(|_| !picked) {
                 // As a person would: a moment later.
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                super::super::pick(&code);
+                super::super::pick(round, &code);
                 picked = true;
                 eprintln!("picked {code}");
             }

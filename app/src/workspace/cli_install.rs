@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use command::blocking::Command;
 use warp_core::channel::ChannelState;
-use warp_util::path::ShellFamily;
 
 /// Compute the target path where the Oz CLI symlink should be installed, based on channel
 fn oz_install_target_path() -> PathBuf {
@@ -67,19 +66,22 @@ fn create_symlink_with_admin(source: &Path, target: &Path) -> Result<()> {
         .to_str()
         .ok_or_else(|| anyhow!("Target path contains invalid UTF-8: {target:?}"))?;
 
-    let escaped_source = ShellFamily::Posix.shell_escape(source_str);
-    let escaped_target = ShellFamily::Posix.shell_escape(target_str);
-
-    // Use osascript to run the ln command with admin privileges, with a custom prompt
-    let script = format!(
-        "do shell script \"ln -sf {escaped_source} {escaped_target}\" with prompt \"Warp needs administrator privileges to install the command in /usr/local/bin.\" with administrator privileges"
-    );
+    // Use osascript to run the ln command with admin privileges, with a custom prompt.
+    // The paths are passed as arguments and quoted by AppleScript itself: a folder name
+    // with quotes or backslashes cannot change the command.
+    let script = "on run argv\n\
+        do shell script \"ln -sf \" & quoted form of item 1 of argv & \" \" & quoted form of item 2 of argv \
+        with prompt \"Warp needs administrator privileges to install the command in /usr/local/bin.\" \
+        with administrator privileges\n\
+        end run";
 
     log::debug!("Creating symlink with admin privileges");
 
     let output = Command::new("osascript")
         .arg("-e")
-        .arg(&script)
+        .arg(script)
+        .arg(source_str)
+        .arg(target_str)
         .output()
         .context("Failed to execute osascript for admin privileges")?;
 
@@ -105,17 +107,19 @@ fn remove_file_with_admin(target: &Path) -> Result<()> {
         .to_str()
         .ok_or_else(|| anyhow!("Target path contains invalid UTF-8: {target:?}"))?;
 
-    let escaped_target = ShellFamily::Posix.shell_escape(target_str);
-
-    let script = format!(
-        "do shell script \"rm {escaped_target}\" with prompt \"Warp needs administrator privileges to uninstall the command from /usr/local/bin.\" with administrator privileges"
-    );
+    // The path is passed as an argument and quoted by AppleScript itself.
+    let script = "on run argv\n\
+        do shell script \"rm \" & quoted form of item 1 of argv \
+        with prompt \"Warp needs administrator privileges to uninstall the command from /usr/local/bin.\" \
+        with administrator privileges\n\
+        end run";
 
     log::debug!("Removing file with admin privileges");
 
     let output = Command::new("osascript")
         .arg("-e")
-        .arg(&script)
+        .arg(script)
+        .arg(target_str)
         .output()
         .context("Failed to execute osascript for admin privileges")?;
 
