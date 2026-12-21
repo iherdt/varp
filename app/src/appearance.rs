@@ -181,7 +181,12 @@ impl AppearanceManager {
     /// changes to the dock tile plugin.
     #[cfg(target_os = "macos")]
     pub fn set_app_icon(&self, app: &AppContext) {
-        let icon = *AppIconSettings::as_ref(app).app_icon.value();
+        // Varp shows only its own icon, also when an icon of Warp's was chosen before.
+        let icon = if ChannelState::has_warp_server() {
+            *AppIconSettings::as_ref(app).app_icon.value()
+        } else {
+            AppIcon::Default
+        };
 
         // This function is invoked from multiple call sites, including app
         // startup (before the AppKit event loop drains its ambient pool) and

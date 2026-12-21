@@ -57,8 +57,9 @@ export RUSTFLAGS="-C symbol-mangling-version=v0 -C link-args=-Wl,-headerpad_max_
 # The tree keeps Warp's wording so that it rebases cleanly. For the build, put
 # Varp's name into the interface text and its artwork in place of Warp's, and
 # put everything back afterwards, whether the build works or not.
-./script/personal/brand apply
+# The trap first: a build stopped while the names are put in still puts them back.
 trap './script/personal/brand restore' EXIT
+./script/personal/brand apply
 
 echo "Building Varp from upstream ${BASE_COMMIT:0:10} as $RELEASE_TAG"
 ./script/macos/bundle --channel stable --selfsign --nouniversal --release-tag "$RELEASE_TAG" "$@"
