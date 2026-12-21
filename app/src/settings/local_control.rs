@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use settings::macros::define_settings_group;
 use settings::{SecureSetting, Setting, SupportedPlatforms, SyncToCloud};
 use warp_core::channel::{Channel, ChannelState};
-use warpui::{AppContext, ModelContext};
+use warpui::{AppContext, ModelContext, SingletonEntity as _};
 use warpui_extras::secure_storage;
 
 const LOCAL_CONTROL_MODE_STORAGE_KEY: &str = "LocalControlMode";
@@ -39,10 +39,34 @@ pub enum LocalControlMode {
 /// Channel-based default: local control is on for internal dogfood builds and
 /// off for public channels, where users must opt in through Settings > Scripting.
 fn default_mode_for_channel(_channel: Channel) -> LocalControlMode {
-    // Varp: on by default on every channel, as it always was in this fork. The
-    // phone's bridge no longer depends on it (see remote::RemoteBridgeServer); this
-    // only turns the varpctrl command on or off.
-    LocalControlMode::Enabled
+    // Varp 1.0: off until the person turns it on in Settings > Scripting. It lets
+    // programs on this Mac (varpctrl, the bridge's socket) drive Varp; phones do not
+    // need it. Macs that ran Varp before 1.0 keep it on (`keep_scripting_on_from_before`).
+    LocalControlMode::Disabled
+}
+
+/// On a Mac that ran Varp before 1.0, when Scripting was on by default, it stays on: the
+/// person's own scripts use it. Looked at once; a file in ~/.varp/remote says it was.
+pub fn keep_scripting_on_from_before(ctx: &mut AppContext) {
+    let Some(folder) = dirs::home_dir().map(|home| home.join(".varp").join("remote")) else {
+        return;
+    };
+    let marker = folder.join("scripting-checked");
+    if marker.exists() {
+        return;
+    }
+    let ran_before = folder.join("host_key").exists();
+    let handle = LocalControlSettings::handle(ctx);
+    handle.update(ctx, |settings, ctx| {
+        if ran_before && !settings.local_control_mode.is_value_explicitly_set() {
+            log::info!("Scripting stays on: this Mac ran Varp before 1.0");
+            if let Err(error) = settings.local_control_mode.set_value(LocalControlMode::Enabled, ctx) {
+                log::warn!("Scripting was not kept on: {error}");
+            }
+        }
+    });
+    let _ = std::fs::create_dir_all(&folder);
+    let _ = std::fs::write(&marker, b"1.0\n");
 }
 
 impl LocalControlMode {
