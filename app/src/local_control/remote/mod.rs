@@ -195,6 +195,7 @@ impl RemoteBridgeServer {
 
     fn stop(&mut self) {
         self.close_socket();
+        phone::shutdown();
         // Not waited for: a call to another machine may still be on its way.
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
