@@ -18,6 +18,8 @@ use crate::local_control::remote::BridgeSpawner;
 
 /// Phones that are not paired, signed in at once: more are turned away.
 const MOST_UNPAIRED: usize = 16;
+/// Of those, from one address: one phone retrying can never fill them all.
+const MOST_UNPAIRED_FROM_ONE: usize = 4;
 
 /// How long a phone that is not paired may stay connected: the three minutes of a code,
 /// the minute the person has after it, and some.
@@ -82,6 +84,7 @@ async fn serve(
         spawner,
         host_blob,
         unpaired: Arc::new(AtomicUsize::new(0)),
+        unpaired_from: Arc::default(),
     };
     if let Err(error) = russh::server::Server::run_on_socket(&mut server, config, &listener).await {
         log::warn!("phone server stopped: {error}");
@@ -97,6 +100,8 @@ struct Server {
     host_blob: Vec<u8>,
     /// Phones signed in that are not paired.
     unpaired: Arc<AtomicUsize>,
+    /// The same, by address.
+    unpaired_from: Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>,
 }
 
 impl russh::server::Server for Server {
@@ -143,6 +148,15 @@ impl Drop for Client {
     fn drop(&mut self) {
         if self.counted {
             self.server.unpaired.fetch_sub(1, Ordering::Relaxed);
+            if let Some(peer) = self.peer {
+                let mut from = self.server.unpaired_from.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(count) = from.get_mut(&peer) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        from.remove(&peer);
+                    }
+                }
+            }
         }
         if self.live {
             super::drop_live(self.id);
@@ -156,19 +170,35 @@ impl russh::server::Handler for Client {
     async fn auth_publickey(&mut self, _user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
         let line = store::line(key.public_key);
         let paired = store::is_paired(&self.server.folder, &line);
-        // A phone that is not paired gets in, but may only ask to pair
-        // (`start`) while the person has pairing open, and ask whether it is paired.
-        // Only so many at once, each for a while.
+        // A phone that is not paired gets in only while pairing is open (or its request
+        // waits for the click), and then may only ask to pair and ask whether it is paired.
+        // Otherwise it is turned away at once: a phone this Mac removed hears so straight
+        // away ("the Mac does not know this phone") and stops trying. Only so many at once,
+        // fewer from one address, each for a while.
+        let reject = || Auth::Reject {
+            proceed_with_methods: None,
+            partial_success: false,
+        };
         if !paired && !self.counted {
-            if self.server.unpaired.fetch_add(1, Ordering::Relaxed) >= MOST_UNPAIRED {
-                self.server.unpaired.fetch_sub(1, Ordering::Relaxed);
-                log::info!("phone server: too many phones that are not paired; one turned away");
-                return Ok(Auth::Reject {
-                    proceed_with_methods: None,
-                    partial_success: false,
-                });
+            if !super::takes_unpaired() {
+                log::debug!("phone server: a phone that is not paired, with pairing closed, turned away");
+                return Ok(reject());
+            }
+            if let Some(peer) = self.peer {
+                let mut from = self.server.unpaired_from.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let count = from.entry(peer).or_default();
+                if *count >= MOST_UNPAIRED_FROM_ONE {
+                    log::info!("phone server: too many unpaired connections from one address; one turned away");
+                    return Ok(reject());
+                }
+                *count += 1;
             }
             self.counted = true;
+            if self.server.unpaired.fetch_add(1, Ordering::Relaxed) >= MOST_UNPAIRED {
+                log::info!("phone server: too many phones that are not paired; one turned away");
+                // Counted, so the drop of this connection gives both counts back.
+                return Ok(reject());
+            }
         }
         self.phone = Some((line, store::blob(key.public_key)));
         Ok(Auth::Accept)
@@ -271,7 +301,16 @@ impl Client {
             return Ok(());
         }
         if !paired {
-            return session.channel_failure(id);
+            // Anything else from a phone that is not paired: no, and the connection ends now
+            // rather than holding a place for minutes.
+            session.channel_failure(id)?;
+            let handle = session.handle();
+            tokio::spawn(async move {
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "not paired".into(), "en".into())
+                    .await;
+            });
+            return Ok(());
         }
         if command.as_deref() == Some("unpair") {
             // The phone forgot this Mac: the Mac forgets the phone.
@@ -414,20 +453,31 @@ mod tests {
         .await;
         assert!(heard.contains("\"ok\":true"), "check heard {heard:?}");
 
-        // Another phone that found the Mac nearby gets in, but may only ask whether it is
-        // paired and, while pairing is open, ask to pair; it is let in when the person
-        // clicks its code.
+        // A phone this Mac does not know is turned away while pairing is closed: that is
+        // how a removed phone hears at once that it was removed.
         assert!(super::super::snapshot().invite.is_none(), "pairing is closed");
-        let other = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])));
-        let mut session = russh::client::connect(Arc::new(russh::client::Config::default()), ("127.0.0.1", port), TrustAny)
-            .await
-            .expect("connects");
+        let connect = || async {
+            russh::client::connect(Arc::new(russh::client::Config::default()), ("127.0.0.1", port), TrustAny)
+                .await
+                .expect("connects")
+        };
+        let other = || Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])));
+        let mut session = connect().await;
         let auth = session
-            .authenticate_publickey("varp", PrivateKeyWithHashAlg::new(other, None))
+            .authenticate_publickey("varp", PrivateKeyWithHashAlg::new(other(), None))
+            .await
+            .expect("answers");
+        assert!(!auth.success(), "an unknown phone got in with pairing closed");
+
+        // With pairing open it gets in, but may only ask whether it is paired and ask to
+        // pair; anything else ends its connection at once.
+        super::super::open_pairing().expect("pairing opens");
+        let mut session = connect().await;
+        let auth = session
+            .authenticate_publickey("varp", PrivateKeyWithHashAlg::new(other(), None))
             .await
             .expect("signs in");
-        assert!(auth.success(), "an unpaired phone gets in to ask");
-        // Asked, the Mac says it is not paired; the bridge stays shut.
+        assert!(auth.success(), "an unpaired phone gets in to ask while pairing is open");
         let mut channel = session.channel_open_session().await.expect("session");
         channel.exec(true, "check").await.expect("exec");
         let mut heard = String::new();
@@ -456,21 +506,43 @@ mod tests {
         })
         .await;
         assert_eq!(refused, Ok(true), "an unpaired phone reached the bridge");
-        let mut channel = session.channel_open_session().await.expect("session");
-        channel.exec(true, "pair-nearby aVBob25l").await.expect("exec");
-        let mut heard = String::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(message) = channel.wait().await {
-                match message {
-                    ChannelMsg::Data { data } => heard.push_str(&String::from_utf8_lossy(&data)),
-                    ChannelMsg::Eof | ChannelMsg::Close => break,
-                    _ => {}
-                }
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.is_closed() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
-        assert!(heard.contains("\"closed\""), "nearby with pairing closed heard {heard:?}");
-        super::super::open_pairing().expect("pairing opens");
+        assert!(ended.is_ok(), "the connection of an unpaired phone that asked for the bridge stayed open");
+        // The phone closes its end, as Varp for iPhone does when told; the place is free.
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // From one address only a few unpaired connections at once.
+        let mut held = Vec::new();
+        let mut turned_away = false;
+        for _ in 0..(MOST_UNPAIRED_FROM_ONE + 1) {
+            let mut session = connect().await;
+            let auth = session
+                .authenticate_publickey("varp", PrivateKeyWithHashAlg::new(other(), None))
+                .await
+                .expect("answers");
+            if auth.success() {
+                held.push(session);
+            } else {
+                turned_away = true;
+            }
+        }
+        // (The first phone's pairing connection above still counts: it signed in unpaired.)
+        assert!(turned_away && (1..=MOST_UNPAIRED_FROM_ONE).contains(&held.len()), "held {}", held.len());
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut session = connect().await;
+        let auth = session
+            .authenticate_publickey("varp", PrivateKeyWithHashAlg::new(other(), None))
+            .await
+            .expect("signs in");
+        assert!(auth.success(), "places come back when connections end");
         let mut channel = session.channel_open_session().await.expect("session");
         channel.exec(true, "pair-nearby aVBob25l").await.expect("exec");
         tokio::spawn(async {
