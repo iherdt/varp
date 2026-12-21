@@ -49,7 +49,10 @@ pub(super) async fn subscribe(
         .spawn(move |_, ctx| {
             let terminal_view = pane.terminal_view(ctx)?;
             let model = terminal_view.read(ctx, |terminal_view, _| terminal_view.model.clone());
-            let (tap_tx, tap_rx) = async_channel::unbounded::<Arc<Vec<u8>>>();
+            // Bounded: a phone that does not read stops getting output once this is
+            // full (the terminal drops a tap it cannot send to), and is then told to
+            // subscribe again below.
+            let (tap_tx, tap_rx) = async_channel::bounded::<Arc<Vec<u8>>>(MAX_PENDING_BATCHES + 2);
             let mut model = model.lock();
             let snapshot = snapshot(&model);
             model.add_remote_mirror_tap(tap_tx);
