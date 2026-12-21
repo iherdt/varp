@@ -40,7 +40,10 @@ pub enum PhonePageAction {
     Rename(String),
     SaveName,
     CancelName,
+    /// Remove was clicked: the row asks first.
     Remove(String),
+    ConfirmRemove(String),
+    CancelRemove,
 }
 
 /// The code last put on the clipboard with Copy code, shown under the buttons
@@ -54,6 +57,10 @@ pub struct PhonePageView {
     /// The field for a phone's new name, and the key of the phone being renamed.
     name_editor: ViewHandle<EditorView>,
     renaming: Option<String>,
+    /// The key of the phone whose Remove was clicked, until it is confirmed.
+    removing: Option<String>,
+    /// What went wrong last, shown at the top until the next thing works.
+    problem: Option<String>,
 }
 
 impl PhonePageView {
@@ -83,6 +90,8 @@ impl PhonePageView {
             ticking: false,
             name_editor,
             renaming: None,
+            removing: None,
+            problem: None,
         };
         view.tick(ctx);
         view
@@ -93,9 +102,9 @@ impl PhonePageView {
             return;
         };
         let name = self.name_editor.as_ref(ctx).buffer_text(ctx);
-        if let Err(error) = phone::rename_phone(&key, &name) {
-            log::warn!("could not rename the phone: {error}");
-        }
+        self.problem = phone::rename_phone(&key, &name)
+            .err()
+            .map(|error| format!("The phone was not renamed: {error}."));
         ctx.notify();
     }
 
@@ -126,14 +135,14 @@ impl TypedActionView for PhonePageView {
     fn handle_action(&mut self, action: &Self::Action, ctx: &mut ViewContext<Self>) {
         match action {
             PhonePageAction::Enable(on) => {
-                if let Err(error) = phone::set_enabled(*on) {
-                    log::warn!("Remote Control was not turned {}: {error}", if *on { "on" } else { "off" });
-                }
+                self.problem = phone::set_enabled(*on).err().map(|error| {
+                    format!("Remote Control was not turned {}: {error}.", if *on { "on" } else { "off" })
+                });
             }
             PhonePageAction::Pair => {
-                if let Err(error) = phone::open_pairing() {
-                    log::warn!("pairing did not open: {error}");
-                }
+                self.problem = phone::open_pairing()
+                    .err()
+                    .map(|error| format!("Pairing did not open: {error}."));
             }
             PhonePageAction::Stop => phone::close_pairing(),
             PhonePageAction::Copy => {
@@ -164,10 +173,15 @@ impl TypedActionView for PhonePageView {
                 if self.renaming.as_ref() == Some(key) {
                     self.renaming = None;
                 }
-                if let Err(error) = phone::remove_phone(key) {
-                    log::warn!("could not remove the phone: {error}");
-                }
+                self.removing = Some(key.clone());
             }
+            PhonePageAction::ConfirmRemove(key) => {
+                self.removing = None;
+                self.problem = phone::remove_phone(key)
+                    .err()
+                    .map(|error| format!("The phone was not removed: {error}."));
+            }
+            PhonePageAction::CancelRemove => self.removing = None,
         }
         self.tick(ctx);
         ctx.notify();
@@ -224,6 +238,8 @@ struct PhoneWidget {
     rename: RefCell<HashMap<String, MouseStateHandle>>,
     save_name: MouseStateHandle,
     cancel_name: MouseStateHandle,
+    keep: MouseStateHandle,
+    qr_cache: RefCell<Option<(String, QrMatrix)>>,
 }
 
 impl PhoneWidget {
@@ -302,6 +318,7 @@ impl PhoneWidget {
             0..60 => "just now".to_owned(),
             60..3600 => format!("{} min ago", ago / 60),
             3600..86400 => format!("{} h ago", ago / 3600),
+            86400..172800 => "1 day ago".to_owned(),
             _ => format!("{} days ago", ago / 86400),
         }
     }
@@ -372,6 +389,13 @@ impl SettingsWidget for PhoneWidget {
             .with_margin_top(12.)
             .finish(),
         );
+        if let Some(problem) = &view.problem {
+            column.add_child(
+                Container::new(Self::text(appearance, problem.clone()))
+                    .with_margin_top(8.)
+                    .finish(),
+            );
+        }
         if let Some(Err(error)) = &snapshot.listening {
             column.add_child(
                 Container::new(Self::text(appearance, format!("Phones cannot connect right now: {error}.")))
@@ -438,8 +462,16 @@ impl SettingsWidget for PhoneWidget {
                 .duration_since(SystemTime::now())
                 .unwrap_or_default()
                 .as_secs();
-            let qr = qr_matrix_for_url(&invite.text())
-                .map(|matrix| Self::qr(&matrix))
+            // Drawn once for each code, not on every look twice a second.
+            let text = invite.text();
+            let mut cached = self.qr_cache.borrow_mut();
+            if cached.as_ref().is_none_or(|(for_text, _)| *for_text != text) {
+                *cached = qr_matrix_for_url(&text).ok().map(|matrix| (text.clone(), matrix));
+            }
+            let qr = cached
+                .as_ref()
+                .map(|(_, matrix)| Self::qr(matrix))
+                .ok_or(())
                 .unwrap_or_else(|_| Self::text(appearance, "The code could not be drawn.".to_owned()));
             Flex::column()
                 .with_cross_axis_alignment(CrossAxisAlignment::Start)
@@ -567,6 +599,36 @@ impl SettingsWidget for PhoneWidget {
                         self.button(appearance, ButtonVariant::Accent, &self.save_name, "Save", PhonePageAction::SaveName),
                         self.button(appearance, ButtonVariant::Secondary, &self.cancel_name, "Cancel", PhonePageAction::CancelName),
                     ]))
+                    .with_vertical_margin(4.)
+                    .finish(),
+                );
+                continue;
+            }
+            if view.removing.as_ref() == Some(&paired.key) {
+                column.add_child(
+                    Container::new(
+                        Flex::row()
+                            .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_child(Self::text(
+                                appearance,
+                                format!(
+                                    "Remove \u{201c}{}\u{201d}? It is disconnected and can no longer control this Mac.",
+                                    paired.name
+                                ),
+                            ))
+                            .with_child(Self::row(vec![
+                                self.button(
+                                    appearance,
+                                    ButtonVariant::Accent,
+                                    &state,
+                                    "Remove",
+                                    PhonePageAction::ConfirmRemove(paired.key.clone()),
+                                ),
+                                self.button(appearance, ButtonVariant::Secondary, &self.keep, "Keep", PhonePageAction::CancelRemove),
+                            ]))
+                            .finish(),
+                    )
                     .with_vertical_margin(4.)
                     .finish(),
                 );
