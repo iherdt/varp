@@ -425,7 +425,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// The Mac's name as Sharing settings show it.
-fn mac_name() -> String {
+pub(crate) fn mac_name() -> String {
     scutil("ComputerName").unwrap_or_else(|| "Mac".to_owned())
 }
 
