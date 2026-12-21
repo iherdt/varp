@@ -1,0 +1,116 @@
+# Fork (Varp): builds Varp for Linux and Windows on GitHub's own runners (free for this
+# public repository). Started by hand. "check" only compiles; "bundle" makes the
+# packages (Linux: AppImage, .deb, .rpm; Windows: installer) and keeps them as artifacts
+# of the run. Varp for Mac is built and notarized on the developer's Mac
+# (script/personal/build and release), not here.
+name: Varp platforms
+
+on:
+  # Pushing the branch varp-platforms runs a check of both (until the workflow is on
+  # personal, where it can be started by hand).
+  push:
+    branches: [varp-platforms]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: check or bundle
+        default: check
+        type: choice
+        options: [check, bundle]
+      linux:
+        type: boolean
+        default: true
+      windows:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: ${{ inputs.linux != false }}
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Make room on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: ./.github/actions/prepare_environment
+        with:
+          target_os: linux
+          is_self_hosted: false
+          install_release_deps: ${{ inputs.mode == 'bundle' }}
+      - name: gcc 10 (aws-lc-rs)
+        run: |
+          sudo apt-get install -y gcc-10 g++-10
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-10 60 --slave /usr/bin/g++ g++ /usr/bin/g++-10
+      - name: Install linuxdeploy
+        if: ${{ inputs.mode == 'bundle' }}
+        run: script/linux/install_linuxdeploy
+      - name: Varp's names and artwork
+        run: ./script/personal/brand apply
+      - name: Check
+        if: ${{ inputs.mode == 'check' }}
+        run: script/linux/bundle --check-only --channel oss
+      - name: Bundle
+        if: ${{ inputs.mode == 'bundle' }}
+        run: script/linux/bundle --channel oss --packages appimage,deb,rpm
+      - name: Keep the packages
+        if: ${{ inputs.mode == 'bundle' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: varp-linux-${{ matrix.arch }}
+          path: |
+            target/**/bundle/linux/**/*.AppImage
+            target/**/bundle/linux/**/*.deb
+            target/**/bundle/linux/**/*.rpm
+          if-no-files-found: error
+
+  windows:
+    if: ${{ inputs.windows != false }}
+    name: Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: ./.github/actions/prepare_environment
+        with:
+          target_os: windows
+          is_self_hosted: false
+          install_release_deps: ${{ inputs.mode == 'bundle' }}
+      - name: Varp's names and artwork
+        shell: bash
+        run: ./script/personal/brand apply
+      - name: Check
+        if: ${{ inputs.mode == 'check' }}
+        shell: pwsh
+        run: ./script/windows/bundle.ps1 -CHANNEL oss -CHECK_ONLY
+      - name: Bundle
+        if: ${{ inputs.mode == 'bundle' }}
+        shell: pwsh
+        run: ./script/windows/bundle.ps1 -CHANNEL oss
+      - name: Keep the installer
+        if: ${{ inputs.mode == 'bundle' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: varp-windows-x64
+          path: script/windows/Output/*.exe
+          if-no-files-found: error
