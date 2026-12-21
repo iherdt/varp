@@ -42,7 +42,9 @@ Varp for Linux and Varp for Windows are on the way.
 
 **A terminal first.** Tabs, tab groups, split panes, and coding agents such as Claude Code and Codex.
 
-**Your phone, as a window onto your computer.** Varp for iPhone shows the tabs that are open on your computer right now and lets you work in them: read an agent's answers as a conversation, tap its choices, send a prompt, get a notification when it asks or finishes. It is a companion app, not a second terminal, and it needs Varp running on your computer: Varp for Mac today, Linux and Windows to follow.
+**A remote for your computer's own terminal.** Varp's phone app is a remote for your computer's own terminal, not a second terminal: the same tabs and tab groups, any coding agent shown as a chat, over your own SSH connection, with no account and no cloud in between.
+
+Varp for iPhone shows the tabs that are open on your computer right now and lets you work in them: read an agent's answers as a conversation, tap its choices, send a prompt, get a notification when it asks or finishes, follow it on the Lock Screen and in widgets, and act on many tabs at once. It needs Varp running on your computer: Varp for Mac today, Linux and Windows to follow.
 
 <p align="center">
   <img src="readme/varp-iphone-tabs.jpg" width="230" alt="Varp for iPhone: the computer's tabs and groups">
