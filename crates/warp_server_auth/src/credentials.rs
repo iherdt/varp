@@ -192,6 +192,11 @@ pub enum FirebaseToken {
 impl FirebaseToken {
     /// Returns the url for trading this long lived token into an access token.
     pub fn access_token_url(&self, api_key: &str) -> String {
+        // Without a key (Varp builds in none) nothing is sent to Firebase: the address
+        // never resolves (`.invalid`, RFC 6761).
+        if api_key.is_empty() {
+            return "https://no-server.invalid/v1/token".to_owned();
+        }
         // See https://firebase.google.com/docs/reference/rest/auth for info on these
         // authentication endpoints.
         match self {
