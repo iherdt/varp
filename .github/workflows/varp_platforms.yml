@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   linux:
-    if: ${{ inputs.linux != false }}
+    if: ${{ github.event_name == 'push' || inputs.linux }}
     name: Linux ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -83,7 +83,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    if: ${{ inputs.windows != false }}
+    if: ${{ github.event_name == 'push' || inputs.windows }}
     name: Windows x64
     runs-on: windows-2022
     timeout-minutes: 300
