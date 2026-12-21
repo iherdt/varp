@@ -40,9 +40,19 @@ if [[ -z "$SIGNING_IDENTITY" ]]; then
   exit 1
 fi
 
-# Skip the third-party license listing: it needs cargo-about, and this build is
-# not distributed.
-export NO_LICENSES=1
+# The third-party licence listing (THIRD_PARTY_LICENSES.txt in the app) needs
+# cargo-about; without it the build goes on without the listing, and the release
+# script refuses such an app.
+if ! command -v cargo-about > /dev/null; then
+  echo "cargo-about is missing: the app gets no THIRD_PARTY_LICENSES.txt." >&2
+  export NO_LICENSES=1
+fi
+
+# No path of the machine that builds (and its user's name) in the binary: panic
+# messages name files from the source folder and the cargo registry. RUSTFLAGS
+# replaces the flags of .cargo/config.toml, so those are given here too. When
+# several prefixes match, the last wins: the source folder after the home folder.
+export RUSTFLAGS="-C symbol-mangling-version=v0 -C link-args=-Wl,-headerpad_max_install_names --remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=varp"
 
 # The tree keeps Warp's wording so that it rebases cleanly. For the build, put
 # Varp's name into the interface text and its artwork in place of Warp's, and
@@ -65,6 +75,9 @@ if [[ -f "$BIN_DIR/warpctrl" ]]; then
 fi
 /bin/rm -f "$BIN_DIR/oz"
 [[ -x "$BIN_DIR/varpctrl" ]] || { echo "The varpctrl command is missing." >&2; exit 1; }
+
+# Varp's own licence, beside the listing of the others.
+cp LICENSE-AGPL LICENSE-MIT "$APP_PATH/Contents/Resources/"
 
 # The bundler compiled the stable channel's icon. Put Varp's in its place
 # (the same actool call as script/compile_icon, with this fork's artwork).
