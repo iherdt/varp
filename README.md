@@ -1,6 +1,6 @@
 # Varp for Mac
 
-This repository holds the source of **Varp for Mac**, the Mac half of [Varp](https://getvarp.app): a terminal for the Mac and an app for the phone that work as one. Varp for Mac 1.0 is being prepared for download at [getvarp.app](https://getvarp.app) (Apple silicon, macOS 14 or later). Security reports: see [SECURITY.md](SECURITY.md).
+This repository holds the source of **Varp for Mac**, the Mac half of [Varp](https://getvarp.app): a terminal for the Mac and an app for the phone that work as one. Varp for Mac 1.0 is out: [download it](https://github.com/iherdt/varp-macos/releases/tag/v1.0.0) (Apple silicon, macOS 14 or later). Security reports: see [SECURITY.md](SECURITY.md).
 
 Varp for Mac is built from the open-source code of the [Warp](https://github.com/warpdotdev/warp) terminal. The branch `personal` carries Varp's changes on top of Warp's `master` and is rebased onto it regularly. Every change is listed in [PATCHES.md](PATCHES.md), and `./script/personal/build` builds the app.
 
