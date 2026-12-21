@@ -136,10 +136,13 @@ pub(super) async fn pass_on(answer: Value, args: &Value, spawner: &BridgeSpawner
         let Some(route) = far::route(shell, &processes, far::args_of) else {
             return Ok(answer);
         };
-        let passed = far::put(&route, &path);
-        let _ = std::fs::remove_file(&path);
-        match passed {
-            Some(there) => Ok(json!({ "bytes": answer["bytes"], "path": there, "far": true })),
+        // The file here is removed only once it is there: when passing it on fails, it
+        // stays (and goes with the old uploads).
+        match far::put(&route, &path) {
+            Some(there) => {
+                let _ = std::fs::remove_file(&path);
+                Ok(json!({ "bytes": answer["bytes"], "path": there, "far": true }))
+            }
             None => Err(OpError::new(
                 "unavailable",
                 "the file could not be passed on to the machine this pane is connected to",
@@ -161,6 +164,12 @@ fn begin(name: &str) -> Result<Upload, OpError> {
     std::fs::set_permissions(&dir, Permissions::from_mode(0o700))
         .map_err(|err| unavailable("could not protect the folder", err))?;
     remove_old(&dir);
+    if kept_bytes(&dir) > MAX_KEPT_BYTES {
+        return Err(OpError::new(
+            "unavailable",
+            "the files sent to this Mac take 1 GB already; they are removed after a while",
+        ));
+    }
 
     let mut name: String = name
         .chars()
@@ -198,6 +207,22 @@ fn begin(name: &str) -> Result<Upload, OpError> {
         "unavailable",
         "could not find a free file name",
     ))
+}
+
+/// What the files sent to this Mac and still kept take, at most: more are refused.
+const MAX_KEPT_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn kept_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.metadata().ok())
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 fn remove_old(dir: &std::path::Path) {
