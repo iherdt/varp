@@ -134,15 +134,31 @@ pub(super) fn is_id(text: &str) -> bool {
         && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// `https`, or this Mac itself for a relay that is tried out.
+/// A relay a phone may name: `https://` and a host name (no address, no `localhost`, no
+/// `.local`), with no user, query or fragment and at most a path. So a phone cannot have
+/// this Mac post to a service on itself or on its network by address. A relay on this
+/// Mac itself, over plain http, is taken only in tests or with `VARP_LOCAL_RELAY=1` set.
 pub(super) fn is_relay(relay: &str) -> bool {
-    let plain = |rest: &str| !rest.is_empty() && !rest.contains(['@', ' ', '?', '#']);
-    if let Some(rest) = relay.strip_prefix("https://") {
-        return plain(rest);
+    let Ok(url) = url::Url::parse(relay) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return false;
     }
-    ["http://127.0.0.1:", "http://localhost:"]
-        .iter()
-        .any(|here| relay.strip_prefix(here).is_some_and(plain))
+    let local = cfg!(test) || std::env::var_os("VARP_LOCAL_RELAY").is_some_and(|value| value == "1");
+    match (url.scheme(), url.host()) {
+        ("https", Some(url::Host::Domain(host))) => {
+            let host = host.to_ascii_lowercase();
+            host.contains('.')
+                && host != "localhost"
+                && !host.ends_with(".localhost")
+                && !host.ends_with(".local")
+                && !host.ends_with('.')
+        }
+        ("http", Some(url::Host::Ipv4(ip))) => local && ip.is_loopback() && url.port().is_some(),
+        ("http", Some(url::Host::Domain("localhost"))) => local && url.port().is_some(),
+        _ => false,
+    }
 }
 
 fn file() -> PathBuf {
@@ -330,6 +346,13 @@ mod tests {
         assert!(with("relay", json!("https://user@push.example")).is_some());
         assert!(with("relay", json!("file:///etc")).is_some());
         assert!(with("relay", json!("http://127.0.0.1:18941")).is_none());
+        assert!(with("relay", json!("https://push.getvarp.app")).is_none());
+        assert!(with("relay", json!("https://10.0.0.1")).is_some());
+        assert!(with("relay", json!("https://[::1]:443")).is_some());
+        assert!(with("relay", json!("https://localhost")).is_some());
+        assert!(with("relay", json!("https://printer.local")).is_some());
+        assert!(with("relay", json!("https://intranet")).is_some());
+        assert!(with("relay", json!("https://push.example?x=1")).is_some());
         assert!(with("key", json!("c2hvcnQ=")).is_some());
         assert!(with("address", json!("")).is_some());
         assert!(with("expires", json!("soon")).is_some());

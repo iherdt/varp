@@ -332,7 +332,10 @@ fn model_name(id: &str) -> String {
     let mut parts = rest.split('-').filter(|part| !part.chars().all(|c| c.is_ascii_digit()) || part.len() <= 2);
     let Some(family) = parts.next() else { return id.to_owned() };
     let numbers: Vec<&str> = parts.filter(|part| part.chars().all(|c| c.is_ascii_digit())).collect();
-    let mut name = family[..1].to_uppercase() + &family[1..];
+    // By characters, not bytes: a model id is text from a file and may be anything.
+    let mut letters = family.chars();
+    let Some(first) = letters.next() else { return id.to_owned() };
+    let mut name = first.to_uppercase().collect::<String>() + letters.as_str();
     if !numbers.is_empty() {
         name.push(' ');
         name.push_str(&numbers.join("."));
