@@ -57,7 +57,14 @@ fn try_create_mutex() -> Result<Option<MutexHandle>, Error> {
     // NOTE: This lock name must stay in sync with `AppMutexName` in
     // `script/windows/windows-installer.iss`, which the installer uses to detect whether Warp is
     // running.
-    let name = format!("Local\\Warp{:?}_SingleInstance", ChannelState::channel())
+    // Varp: its own lock, so that it runs next to a Warp (`AppMutexName` in
+    // `script/personal/windows/varp-installer.iss`).
+    let name = if ChannelState::app_id().organization() == "getvarp" {
+        "Local\\Varp_SingleInstance".to_owned()
+    } else {
+        format!("Local\\Warp{:?}_SingleInstance", ChannelState::channel())
+    };
+    let name = name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();

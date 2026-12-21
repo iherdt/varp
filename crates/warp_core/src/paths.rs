@@ -391,6 +391,14 @@ fn project_dirs_for_app_id(
             let base_app_name = app_id.application_name().to_owned();
         }
     }
+    // Varp: on Linux and Windows its folders are named after the app (`varp`, `Varp`), not after
+    // the last part of its id (`linux`, `windows`). On macOS they keep the id's name.
+    #[cfg(not(target_os = "macos"))]
+    let base_app_name = if app_id.organization() == "getvarp" {
+        "Varp".to_owned()
+    } else {
+        base_app_name
+    };
     let app_name = if let Some(data_profile) = data_profile {
         format!("{base_app_name}-{data_profile}")
     } else {

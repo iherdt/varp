@@ -102,6 +102,8 @@ jobs:
     name: Windows x64
     runs-on: windows-2022
     timeout-minutes: 300
+    env:
+      VARP: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -117,17 +119,28 @@ jobs:
       - name: Check
         if: ${{ (inputs.mode || 'bundle') == 'check' }}
         shell: pwsh
-        run: ./script/windows/bundle.ps1 -CHANNEL oss -CHECK_ONLY
+        run: ./script/windows/bundle.ps1 -CHANNEL stable -CHECK_ONLY
       - name: Bundle
         if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         shell: pwsh
         run: |
           $env:GIT_RELEASE_TAG = "v$(Get-Content script/personal/VERSION)"
-          ./script/windows/bundle.ps1 -CHANNEL oss
+          ./script/windows/bundle.ps1 -CHANNEL stable
+      - name: Varp's file names
+        if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
+        shell: pwsh
+        run: |
+          $v = Get-Content script/personal/VERSION
+          $f = "script/windows/Output/Varp-$v-x64-setup.exe"
+          if (-not (Test-Path $f)) { Write-Error "no $f"; exit 1 }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $f dist/
+          Get-ChildItem dist/*.exe | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Set-Content dist/SHA256SUMS
+          Get-Content dist/SHA256SUMS
       - name: Keep the installer
         if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         uses: actions/upload-artifact@v4
         with:
           name: varp-windows-x64
-          path: script/windows/Output/*.exe
+          path: dist/*
           if-no-files-found: error

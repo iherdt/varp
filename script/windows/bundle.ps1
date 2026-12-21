@@ -210,10 +210,24 @@ if ($IS_TUI) {
     $FEATURES = "$FEATURES,nld_classifier_v3,nld_heuristic_v2"
 }
 
+# Fork: with VARP set, the stable channel is built as Varp, with its own names, its own
+# installer and without crash reporting (script/personal/windows/README.md, PATCHES.md).
+$IS_VARP = $env:VARP -and ("$CHANNEL" -eq 'stable') -and -not ($IS_TUI -or $IS_CLI)
+if ($IS_VARP) {
+    $WARP_BIN = 'stable'
+    $BINARY_NAME = 'varp.exe'
+    $APP_NAME = 'Varp'
+    $FEATURES = 'release_bundle,gui,nld_classifier_v3,nld_heuristic_v2'
+}
+
 $BINARY_PATH = "$CARGO_TARGET_OUTPUT_DIR\$BINARY_NAME"
 $BUNDLE_ID = "dev.warp.$APP_NAME"
 $INSTALLER_OUTPUT_DIR = "$WINDOWS_INSTALLER_DIR\Output"
 $INSTALLER_NAME = "$($APP_NAME)$($FILE_ENDING)"
+if ($IS_VARP) {
+    $BUNDLE_ID = 'app.getvarp.windows'
+    $INSTALLER_NAME = "Varp-$(("$env:GIT_RELEASE_TAG").TrimStart('v'))-$ARCH-setup"
+}
 $INSTALLER_PATH = "$($INSTALLER_OUTPUT_DIR)\$($INSTALLER_NAME).exe"
 $PDB_BASENAME = if ($IS_TUI) {
     # rustc normalizes hyphens to underscores in crate names, and MSVC uses
@@ -225,7 +239,9 @@ $PDB_BASENAME = if ($IS_TUI) {
 }
 $PDB_PATH = "$CARGO_TARGET_OUTPUT_DIR\$PDB_BASENAME.pdb"
 $CARGO_PACKAGE = if ($IS_TUI) { 'warp_tui' } else { 'warp' }
-$INSTALLER_SCRIPT = if ($IS_TUI) {
+$INSTALLER_SCRIPT = if ($IS_VARP) {
+    "$WORKSPACE_ROOT_DIR\script\personal\windows\varp-installer.iss"
+} elseif ($IS_TUI) {
     "$WINDOWS_INSTALLER_DIR\tui-installer.iss"
 } else {
     "$WINDOWS_INSTALLER_DIR\windows-installer.iss"
