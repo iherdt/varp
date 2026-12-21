@@ -128,6 +128,21 @@ impl SettingsWidget for AboutPageWidget {
                         .with_margin_top(16.)
                         .finish(),
                 )
+                .with_children((!ChannelState::has_warp_server()).then(|| {
+                    // The licence and where the source of this very version is (AGPL-3.0,
+                    // section 6), and where the other licences are.
+                    let tag = varp_version().map_or_else(|| "personal".to_owned(), |version| format!("v{version}"));
+                    ui_builder
+                        .span(format!(
+                            "Free software under the GNU Affero General Public License v3. \
+                             Source: github.com/iherdt/varp-macos/tree/{tag}. \
+                             Licences of the parts it uses: THIRD_PARTY_LICENSES.txt in the app."
+                        ))
+                        .with_soft_wrap()
+                        .build()
+                        .with_margin_top(8.)
+                        .finish()
+                }))
                 .finish(),
         )
         .finish()
