@@ -1,14 +1,18 @@
 # Security Policy
 
-We take security seriously at Warp and appreciate the efforts of security researchers who help keep our users safe.
+Varp for Mac lets paired phones control the terminal, so its security matters. Thank you for helping to keep its users safe.
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-If you believe you've found a security vulnerability, please follow responsible disclosure practices and **do not** open a public GitHub issue or pull request, as this could expose the vulnerability before a fix is available.
+Please do **not** open a public issue or pull request for a vulnerability: that exposes it before a fix is out.
 
-Instead, please report it through one of the following channels:
+Report it privately instead, through a GitHub security advisory on this repository:
+[Report a vulnerability](https://github.com/iherdt/varp-macos/security/advisories/new).
 
-- **Email:** [security@warp.dev](mailto:security@warp.dev)
-- **GitHub Security Advisory:** [Open a private advisory](https://github.com/warpdotdev/Warp/security/advisories/new)
+You will get an answer, and we will work with you on understanding and fixing the issue and on when it is made public.
 
-We will acknowledge your report promptly and work with you to understand and resolve the issue as quickly as possible.
+## What is in scope
+
+Varp's own code: Remote Control (the phone server on port 8278, pairing, the bridge), the phone's notifications and Live Activities, layouts, and the build and release scripts in `script/personal/`.
+
+Vulnerabilities in code that Varp shares unchanged with Warp should also be reported to Warp (github.com/warpdotdev/warp).

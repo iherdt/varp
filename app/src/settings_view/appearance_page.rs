@@ -1361,7 +1361,10 @@ impl AppearanceSettingsPageView {
             ],
         )];
 
-        if AppIconSettings::as_ref(ctx).is_supported_on_current_platform() {
+        // Varp: the other icons are Warp's artwork; Varp has its one icon.
+        if AppIconSettings::as_ref(ctx).is_supported_on_current_platform()
+            && ChannelState::has_warp_server()
+        {
             categories.push(Category::new(
                 "Icon",
                 vec![Box::new(CustomAppIconWidget::default())],
