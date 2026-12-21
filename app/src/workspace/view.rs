@@ -25169,7 +25169,8 @@ impl TypedActionView for Workspace {
                 }
             }
             SaveVerticalTabsLayout => {
-                #[cfg(feature = "local_fs")]
+                // Fork: tab layouts live with Remote Control (Unix only for now).
+                #[cfg(all(feature = "local_fs", unix))]
                 {
                     let window_id = ctx.window_id();
                     let toast = match crate::local_control::remote::layouts::save_window_layout(
@@ -25193,12 +25194,15 @@ impl TypedActionView for Workspace {
                     .iter()
                     .find(|config| &config.name == name)
                     .cloned();
+                #[cfg(unix)]
                 if let Some(config) = config {
                     ctx.dispatch_global_action(
                         "root_view:open_launch_config",
                         crate::local_control::remote::layouts::open_arg(config),
                     );
                 }
+                #[cfg(not(unix))]
+                let _ = config;
             }
             ReattachVerticalTabs => {
                 let views: Vec<_> = self
@@ -25210,7 +25214,13 @@ impl TypedActionView for Workspace {
                         pane_group.terminal_view_from_pane_id(pane_id, ctx)
                     })
                     .collect();
+                #[cfg(unix)]
                 let count = crate::local_control::remote::layouts::reattach(views, ctx);
+                #[cfg(not(unix))]
+                let count = {
+                    let _ = views;
+                    0
+                };
                 let window_id = ctx.window_id();
                 let toast = DismissibleToast::success(match count {
                     0 => "No tab here is waiting to reattach".to_owned(),
