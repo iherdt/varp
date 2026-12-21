@@ -123,7 +123,7 @@ Varp $VERSION for Mac is free software under the GNU Affero General Public Licen
 (LICENSE.txt). It is a fork of Warp (github.com/warpdotdev/warp).
 
 The source of this version:
-https://github.com/iherdt/varp-macos/tree/v$VERSION
+https://github.com/iherdt/varp/tree/v$VERSION
 (commit $COMMIT)
 TXT
 DMG="$OUT/Varp-$VERSION-$ARCH.dmg"
@@ -139,6 +139,7 @@ spctl --assess --type open --context context:primary-signature -v "$DMG"
 # The version file for getvarp.app/updates/ (mac.json and its signature mac.json.sig):
 # Varp 1.0.1 and later read it once a day and show "Varp VERSION is available".
 # Published by copying both into the website's updates/ folder.
+# The old name of the repository (GitHub forwards it): Varp 1.0.1 and 1.0.2 accept only it.
 printf '{"version":"%s","url":"https://github.com/iherdt/varp-macos/releases/tag/v%s"}' "$VERSION" "$VERSION" > "$OUT/mac.json"
 openssl pkeyutl -sign -inkey "$UPDATE_KEY" -rawin -in "$OUT/mac.json" | base64 > "$OUT/mac.json.sig"
 [[ "$(wc -c < "$OUT/mac.json.sig")" -gt 80 ]] || fail "the version file was not signed (openssl with Ed25519 needed)"

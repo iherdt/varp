@@ -189,7 +189,7 @@ impl SettingsWidget for AboutPageWidget {
                     ui_builder
                         .span(format!(
                             "Free software under the GNU Affero General Public License v3, \
-                             provided with no warranty. Source: github.com/iherdt/varp-macos/tree/{tag}. \
+                             provided with no warranty. Source: github.com/iherdt/varp/tree/{tag}. \
                              Licences of the parts it uses: THIRD_PARTY_LICENSES.txt in the app."
                         ))
                         .with_soft_wrap()
