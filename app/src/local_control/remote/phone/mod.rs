@@ -274,6 +274,12 @@ pub fn pairing_open() -> bool {
         .is_some_and(|invite| !invite.is_expired(SystemTime::now()))
 }
 
+/// A phone that is not paired may sign in only now: while pairing is open, or a phone's
+/// request waits for the click (which may come a little after the code ends).
+pub(super) fn takes_unpaired() -> bool {
+    pairing_open() || state().request.is_some()
+}
+
 pub fn close_pairing() {
     let mut state = state();
     answer_locked(&mut state, Answer::Deny);
