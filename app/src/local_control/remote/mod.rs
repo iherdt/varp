@@ -132,10 +132,12 @@ fn response_line(id: &Value, result: OpResult) -> String {
     value.to_string()
 }
 
-/// Owns the socket and the runtime that serves it.
+/// Owns the runtime of the bridge (the phone server, notifications) and the socket that
+/// programs on this Mac use, which is open only while Settings > Scripting allows it.
 pub struct RemoteBridgeServer {
     runtime: Option<tokio::runtime::Runtime>,
     socket_path: Option<PathBuf>,
+    socket_task: Option<tokio::task::AbortHandle>,
 }
 
 impl Entity for RemoteBridgeServer {
@@ -149,7 +151,9 @@ impl RemoteBridgeServer {
         let mut server = Self {
             runtime: None,
             socket_path: None,
+            socket_task: None,
         };
+        crate::settings::keep_scripting_on_from_before(ctx);
         server.refresh_for_settings(ctx);
         agent::reports::start(ctx);
         ctx.subscribe_to_model(
@@ -163,9 +167,9 @@ impl RemoteBridgeServer {
         // In Varp (no Warp servers) the phone's bridge is Remote Control's, and stays
         // up when Settings > Scripting turns the varpctrl command off: phones still
         // get in only when paired, and are removed in Settings > Remote Control.
+        let scripting = crate::settings::LocalControlSettings::as_ref(ctx).is_enabled();
         let enabled = super::permissions::warp_control_cli_enabled()
-            && (crate::settings::LocalControlSettings::as_ref(ctx).is_enabled()
-                || !ChannelState::has_warp_server());
+            && (scripting || !ChannelState::has_warp_server());
         match (enabled, self.runtime.is_some()) {
             (true, false) => {
                 if let Err(error) = self.start(ctx) {
@@ -175,20 +179,46 @@ impl RemoteBridgeServer {
             (false, true) => self.stop(),
             _ => {}
         }
+        // Programs on this Mac reach the bridge through the socket only while Scripting
+        // is on. Phones do not use it: the phone server serves them in this process.
+        if self.runtime.is_some() {
+            let spawner = LocalControlBridge::handle(ctx).update(ctx, |_, ctx| ctx.spawner());
+            if scripting {
+                if let Err(error) = self.open_socket(spawner) {
+                    log::warn!("remote bridge socket not opened: {error}");
+                }
+            } else {
+                self.close_socket();
+            }
+        }
     }
 
     fn stop(&mut self) {
+        self.close_socket();
         // Not waited for: a call to another machine may still be on its way.
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
-        if let Some(path) = self.socket_path.take() {
-            let _ = std::fs::remove_file(path);
-        }
         log::info!("remote bridge stopped");
     }
 
-    fn start(&mut self, ctx: &mut ModelContext<Self>) -> Result<(), String> {
+    fn close_socket(&mut self) {
+        if let Some(task) = self.socket_task.take() {
+            task.abort();
+        }
+        if let Some(path) = self.socket_path.take() {
+            let _ = std::fs::remove_file(path);
+            log::info!("remote bridge socket closed");
+        }
+    }
+
+    fn open_socket(&mut self, spawner: BridgeSpawner) -> Result<(), String> {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Ok(());
+        };
+        if self.socket_task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return Ok(());
+        }
         let socket_path = socket_path();
         let dir = socket_path
             .parent()
@@ -201,13 +231,6 @@ impl RemoteBridgeServer {
                 .map_err(|err| format!("remove stale socket: {err}"))?;
         }
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_io()
-            .enable_time()
-            .thread_name("remote-bridge")
-            .build()
-            .map_err(|err| format!("create runtime: {err}"))?;
         let listener = {
             let _guard = runtime.enter();
             tokio::net::UnixListener::bind(&socket_path)
@@ -215,17 +238,27 @@ impl RemoteBridgeServer {
         };
         std::fs::set_permissions(&socket_path, Permissions::from_mode(0o600))
             .map_err(|err| format!("protect socket: {err}"))?;
+        self.socket_task = Some(runtime.spawn(accept_loop(listener, spawner)).abort_handle());
+        log::info!("remote bridge listening on {}", socket_path.display());
+        self.socket_path = Some(socket_path);
+        Ok(())
+    }
 
+    fn start(&mut self, ctx: &mut ModelContext<Self>) -> Result<(), String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_io()
+            .enable_time()
+            .thread_name("remote-bridge")
+            .build()
+            .map_err(|err| format!("create runtime: {err}"))?;
         let spawner = LocalControlBridge::handle(ctx).update(ctx, |_, ctx| ctx.spawner());
         agent::codex::server::live_on(runtime.handle().clone());
         push::start(runtime.handle(), spawner.clone());
-        runtime.spawn(accept_loop(listener, spawner.clone()));
-        // The phone's own way in, beside the socket (Varp; see `phone`).
+        // The phone's own way in (Varp; see `phone`).
         phone::start(runtime.handle(), spawner);
-
-        log::info!("remote bridge listening on {}", socket_path.display());
+        log::info!("remote bridge started");
         self.runtime = Some(runtime);
-        self.socket_path = Some(socket_path);
         Ok(())
     }
 }
