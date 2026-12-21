@@ -52,7 +52,14 @@ fi
 # messages name files from the source folder and the cargo registry. RUSTFLAGS
 # replaces the flags of .cargo/config.toml, so those are given here too. When
 # several prefixes match, the last wins: the source folder after the home folder.
+# Paths that remain in the debug map are stripped by the release script.
+case "$HOME$PWD" in *" "*) echo "The home or source folder has a space in its path: the build flags cannot name it." >&2; exit 1 ;; esac
 export RUSTFLAGS="-C symbol-mangling-version=v0 -C link-args=-Wl,-headerpad_max_install_names --remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=varp"
+
+# The commit the app is built from, and whether the source matched it: the release
+# script makes a download only of an app built from a clean, pushed commit.
+export VARP_COMMIT="$(git rev-parse HEAD)"
+if [[ -z "$(git status --porcelain --untracked-files=no)" ]]; then export VARP_CLEAN=yes; else export VARP_CLEAN=no; fi
 
 # The tree keeps Warp's wording so that it rebases cleanly. For the build, put
 # Varp's name into the interface text and its artwork in place of Warp's, and
@@ -105,6 +112,12 @@ for key, value in info.items():
 # the upstream release tag.
 with open("script/personal/VERSION") as handle:
     info["CFBundleShortVersionString"] = handle.read().strip()
+# Built from (see the release script).
+import os
+info["VarpCommit"] = os.environ.get("VARP_COMMIT", "")
+info["VarpClean"] = os.environ.get("VARP_CLEAN", "no") == "yes"
+# Varp for Mac needs macOS 14 or later.
+info["LSMinimumSystemVersion"] = "14.0"
 # Phones on the same network find Varp's phone server over Bonjour.
 info["NSBonjourServices"] = ["_varp._tcp"]
 info["NSLocalNetworkUsageDescription"] = "Varp lets your phone find this Mac on your network."

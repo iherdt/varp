@@ -205,16 +205,33 @@ fn keep(devices: &[Device]) {
     }
 }
 
+/// The registrations still in force: one past its `expires` is forgotten.
+fn current() -> MutexGuard<'static, Option<Vec<Device>>> {
+    let mut devices = known();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    if let Some(list) = devices.as_mut() {
+        let before = list.len();
+        list.retain(|device| device.expires > now);
+        if list.len() != before {
+            log::info!("{} expired registration(s) for notifications forgotten", before - list.len());
+            keep(list);
+        }
+    }
+    devices
+}
+
 pub(super) fn all() -> Vec<Device> {
-    known().clone().unwrap_or_default()
+    current().clone().unwrap_or_default()
 }
 
 pub(super) fn any() -> bool {
-    known().as_ref().is_some_and(|devices| !devices.is_empty())
+    current().as_ref().is_some_and(|devices| !devices.is_empty())
 }
 
 pub(super) fn get(device: &str) -> Option<Device> {
-    known()
+    current()
         .as_ref()?
         .iter()
         .find(|known| known.device == device)
@@ -294,7 +311,7 @@ mod tests {
     fn args() -> Value {
         json!({
             "device": "0B5C-11", "name": " My iPhone ", "machine": "M-1",
-            "relay": "https://push.example/", "address": "v1.abc", "expires": 1_800_000_000_000u64,
+            "relay": "https://push.example/", "address": "v1.abc", "expires": 4_000_000_000_000u64,
             "key": base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             "want": {"ask": true, "done": false, "done_after": 300},
             "muted": ["scratch", "", 7],
