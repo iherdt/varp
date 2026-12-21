@@ -80,6 +80,26 @@ const MAX_LAST_COMMAND: usize = 4096;
 const LAST_LINE_ROWS: usize = 6;
 const MAX_LAST_LINE: usize = 200;
 
+/// The command a pane runs right now, as the pane shows it, and whether the app hides a secret
+/// in it (then it cannot be run again elsewhere from what is shown).
+pub(super) fn running_command(model: &TerminalModel) -> Option<(String, bool)> {
+    let block_list = model.block_list();
+    let block = block_list
+        .blocks()
+        .iter()
+        .rev()
+        .find(|block| !block.is_command_empty())?;
+    if block.finished() {
+        return None;
+    }
+    let shown = block.command_to_string().trim().to_owned();
+    if shown.is_empty() || shown.len() > MAX_LAST_COMMAND {
+        return None;
+    }
+    let typed = block.command_with_secrets_unobfuscated(false);
+    Some((shown.clone(), typed.trim() != shown))
+}
+
 /// The last command that ran to its end in the pane, if the pane still shows it.
 pub(super) fn last_command(model: &TerminalModel) -> Option<LastCommand> {
     let block_list = model.block_list();
@@ -146,6 +166,16 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                     if let Some(last) = last_command(&model) {
                         pane["last_command"] = json!(last.shown);
                         pane["last_line"] = json!(last.last_line);
+                    }
+                } else {
+                    // While a program runs: what started it, so a viewer can open the same
+                    // tab on another Mac (`layout.open`).
+                    let model = terminal_view.model.lock();
+                    if let Some((shown, secret)) = running_command(&model) {
+                        pane["running_command"] = json!(shown);
+                        if secret {
+                            pane["running_command_secret"] = json!(true);
+                        }
                     }
                 }
             }
