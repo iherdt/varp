@@ -10,12 +10,14 @@
 # Store Connect API key in the environment: ASC_KEY_ID, ASC_ISSUER_ID and
 # ASC_PRIVATE_KEY_PATH (the .p8 file). Nothing of it is kept here.
 set -euo pipefail
-VERSION="${1:?version, e.g. 0.1.0}"
+VERSION="${1:?version, as in script/personal/VERSION (1.0.0)}"
 APP="${2:?path to the built Varp.app}"
 OUT="${3:?folder for the disk image}"
 : "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}" "${ASC_PRIVATE_KEY_PATH:?}"
 KEY="${ASC_PRIVATE_KEY_PATH/#\~/$HOME}"
 cd "$(dirname "$0")/../.."
+WANTED="$(tr -d '[:space:]' < script/personal/VERSION)"
+[[ "$VERSION" == "$WANTED" ]] || { echo "Version $VERSION is not script/personal/VERSION ($WANTED)." >&2; exit 1; }
 ENTITLEMENTS="$PWD/script/personal/Entitlements.plist"
 
 IDENTITY="${VARP_RELEASE_IDENTITY:-$(security find-identity -p codesigning -v | awk -F'"' '/Developer ID Application/ {print $2; exit}')}"
