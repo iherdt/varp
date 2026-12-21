@@ -2769,8 +2769,10 @@ pub(crate) fn initialize_app(
         aliases.connect(ctx);
     });
 
+    // Varp: the local web server answers warp.dev pages that look for an installed app,
+    // and profiling; neither is wanted, so it does not start (no port 8277 open).
     #[cfg(not(target_family = "wasm"))]
-    if launch_mode.should_start_local_http_server() {
+    if launch_mode.should_start_local_http_server() && ChannelState::has_warp_server() {
         ctx.add_singleton_model(move |ctx| {
             let routers = vec![
                 app_installation_detection::make_router(),

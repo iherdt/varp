@@ -3055,6 +3055,12 @@ impl RootView {
 
     #[allow(clippy::ptr_arg)]
     fn handle_incoming_auth_url(&mut self, url: &Url, ctx: &mut ViewContext<Self>) -> bool {
+        // Varp has no account: a sign-in link (from a page or anybody) is taken and dropped,
+        // never traded for a token.
+        if !ChannelState::has_warp_server() {
+            log::info!("a sign-in link was opened; Varp has no account and ignores it");
+            return true;
+        }
         match AuthRedirectPayload::from_url(url.clone()) {
             Ok(redirect_payload) => {
                 AuthManager::handle(ctx).update(ctx, |auth_manager, ctx| {
