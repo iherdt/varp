@@ -148,7 +148,7 @@ pub(super) async fn op(op: &str, args: &Value, phone: Option<&str>) -> OpResult 
                 Some(true) => true,
                 _ => shows(session).await,
             };
-            activity::op(args, now(), here).map_err(OpError::bad_request)
+            activity::op(args, now(), here, phone).map_err(OpError::bad_request)
         }
         "push.seen" => {
             let device = device_of(args)?;
@@ -173,8 +173,8 @@ pub(super) fn forget_phone(phone: &str, none_left: bool) {
     let gone = devices::forget_phone(phone, none_left);
     if !gone.is_empty() {
         log::info!("removed phone: {} registration(s) for notifications forgotten", gone.len());
-        activity::forget(&gone);
     }
+    activity::forget(&gone, phone);
 }
 
 /// Tells every phone that gets notifications from this Mac that another

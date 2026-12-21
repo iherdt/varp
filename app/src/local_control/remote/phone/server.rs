@@ -23,10 +23,25 @@ const MOST_UNPAIRED: usize = 16;
 /// the minute the person has after it, and some.
 const UNPAIRED_FOR: Duration = Duration::from_secs(5 * 60);
 
+/// Channels one connection may have open but not yet used.
+const MOST_CHANNELS: usize = 8;
+
 pub async fn run(key: PrivateKey, folder: PathBuf, spawner: Option<BridgeSpawner>) {
     let host_blob = store::blob(key.public_key());
     let config = config(key);
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", super::PORT)).await {
+    // Turned off and on again quickly, the server before may not have let go of the
+    // port yet: tried for a few seconds.
+    let mut tries = 0;
+    let bound = loop {
+        match tokio::net::TcpListener::bind(("0.0.0.0", super::PORT)).await {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && tries < 15 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            other => break other,
+        }
+    };
+    let listener = match bound {
         Ok(listener) => listener,
         Err(error) => {
             let error = format!("port {} is taken: {error}", super::PORT);
@@ -96,7 +111,6 @@ impl russh::server::Server for Server {
             phone: None,
             counted: false,
             live: false,
-            timed: false,
             channels: HashMap::new(),
         }
     }
@@ -110,10 +124,8 @@ struct Client {
     phone: Option<(String, Vec<u8>)>,
     /// Counted among the phones that are not paired.
     counted: bool,
-    /// Listed among the connections of paired phones.
+    /// Listed among the connections, which turning Remote Control off ends.
     live: bool,
-    /// Will be let go when it is still not paired after `UNPAIRED_FOR`.
-    timed: bool,
     channels: HashMap<ChannelId, Channel<Msg>>,
 }
 
@@ -162,32 +174,46 @@ impl russh::server::Handler for Client {
         Ok(Auth::Accept)
     }
 
+    /// Signed in: the connection is listed (so removing its phone, or turning Remote
+    /// Control off, ends it), and one that is not paired is let go after a while, whether
+    /// it opens a channel or not.
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        let Some((key, _)) = &self.phone else {
+            return Ok(());
+        };
+        if !self.live {
+            super::add_live(self.id, key.clone(), session.handle());
+            self.live = true;
+        }
+        if !store::is_paired(&self.server.folder, key) {
+            let (handle, folder, key) = (session.handle(), self.server.folder.clone(), key.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(UNPAIRED_FOR).await;
+                if !store::is_paired(&folder, &key) {
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "not paired".into(), "en".into())
+                        .await;
+                }
+            });
+        }
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let paired = self.paired();
-        if let Some((key, _)) = &self.phone {
-            if paired {
-                if !self.live {
-                    super::add_live(self.id, key.clone(), session.handle());
-                    self.live = true;
-                }
-                store::seen(&self.server.folder, key);
-            } else if !self.timed {
-                self.timed = true;
-                let (handle, folder, key) = (session.handle(), self.server.folder.clone(), key.clone());
-                tokio::spawn(async move {
-                    tokio::time::sleep(UNPAIRED_FOR).await;
-                    if !store::is_paired(&folder, &key) {
-                        let _ = handle
-                            .disconnect(russh::Disconnect::ByApplication, "not paired".into(), "en".into())
-                            .await;
-                    }
-                });
-            }
+        let _ = session;
+        if self.channels.len() >= MOST_CHANNELS {
+            reply.reject(russh::ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        if self.paired()
+            && let Some((key, _)) = &self.phone
+        {
+            store::seen(&self.server.folder, key);
         }
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
