@@ -740,6 +740,11 @@ pub(super) struct VerticalTabsPanelState {
     /// One per row of the filter menu, top to bottom.
     filter_option_mouse_states: [MouseStateHandle; 7],
     pub(super) show_filter_popup: bool,
+    layouts_button_mouse_state: MouseStateHandle,
+    layouts_scroll_state: ClippedScrollStateHandle,
+    /// Rows of the Layouts menu, by what they do.
+    layouts_option_mouse_states: RefCell<HashMap<String, MouseStateHandle>>,
+    pub(super) show_layouts_popup: bool,
     /// Sections of an arrangement that are folded, by their id.
     folded_sections: HashSet<String>,
     section_mouse_states: RefCell<HashMap<String, MouseStateHandle>>,
@@ -785,6 +790,10 @@ impl Default for VerticalTabsPanelState {
             density_button_mouse_state: Default::default(),
             filter_option_mouse_states: Default::default(),
             show_filter_popup: false,
+            layouts_button_mouse_state: Default::default(),
+            layouts_scroll_state: ClippedScrollStateHandle::default(),
+            layouts_option_mouse_states: RefCell::default(),
+            show_layouts_popup: false,
             folded_sections: HashSet::new(),
             section_mouse_states: RefCell::default(),
         }
@@ -1457,6 +1466,7 @@ fn render_control_bar(
         .finish();
 
     let filter_button = render_filter_button(state, app);
+    let layouts_button = render_layouts_button(state, app);
     let density_button = render_density_button(state, app);
     let settings_button = render_settings_button(state, appearance);
     let new_tab_button = render_new_tab_button(state, workspace, appearance, app);
@@ -1468,6 +1478,7 @@ fn render_control_bar(
             .with_spacing(CONTROL_BAR_SPACING)
             .with_child(Shrinkable::new(1., search_bar).finish())
             .with_child(filter_button)
+            .with_child(layouts_button)
             .with_child(density_button)
             .with_child(settings_button)
             .with_child(new_tab_button)
@@ -1610,6 +1621,25 @@ fn render_filter_button(state: &VerticalTabsPanelState, app: &AppContext) -> Box
             Appearance::as_ref(app),
         ),
         VERTICAL_TABS_FILTER_BUTTON_POSITION_ID,
+    )
+    .finish()
+}
+
+pub(super) const VERTICAL_TABS_LAYOUTS_BUTTON_POSITION_ID: &str = "vertical_tabs_layouts_button";
+
+/// Saves this window's tabs as a layout, and opens saved ones.
+fn render_layouts_button(state: &VerticalTabsPanelState, app: &AppContext) -> Box<dyn Element> {
+    SavePosition::new(
+        render_control_bar_button(
+            WarpIcon::LayersThree01,
+            "Layouts",
+            false,
+            state.show_layouts_popup,
+            state.layouts_button_mouse_state.clone(),
+            WorkspaceAction::ToggleVerticalTabsLayoutsPopup,
+            Appearance::as_ref(app),
+        ),
+        VERTICAL_TABS_LAYOUTS_BUTTON_POSITION_ID,
     )
     .finish()
 }
@@ -6869,6 +6899,161 @@ pub(super) fn render_filter_popup(
         .finish(),
     )
     .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+    .finish()
+}
+
+/// The Layouts menu: save this window's tabs, open a saved layout in a new window, show the
+/// folder they are kept in. The phone app can open a Mac's tabs on another Mac.
+pub(super) fn render_layouts_popup(
+    state: &VerticalTabsPanelState,
+    app: &AppContext,
+) -> Box<dyn Element> {
+    let appearance = Appearance::as_ref(app);
+    let theme = appearance.theme();
+    let sub_text = theme.sub_text_color(theme.background());
+    let font_family = appearance.ui_font_family();
+    let mouse_state = |key: &str| {
+        state
+            .layouts_option_mouse_states
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_default()
+            .clone()
+    };
+    let divider = || {
+        Container::new(
+            ConstrainedBox::new(
+                Container::new(Empty::new().finish())
+                    .with_background(internal_colors::fg_overlay_2(theme))
+                    .finish(),
+            )
+            .with_height(1.)
+            .finish(),
+        )
+        .with_vertical_margin(6.)
+        .finish()
+    };
+    let mut menu = Flex::column()
+        .with_main_axis_size(MainAxisSize::Min)
+        .with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+    menu.add_child(render_layouts_option(
+        WarpIcon::Save,
+        "Save this window's tabs".to_owned(),
+        mouse_state("save"),
+        WorkspaceAction::SaveVerticalTabsLayout,
+        appearance,
+    ));
+    let mut names: Vec<String> = crate::user_config::WarpConfig::as_ref(app)
+        .launch_configs()
+        .iter()
+        .map(|config| config.name.clone())
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup();
+    menu.add_child(divider());
+    menu.add_child(
+        Container::new(
+            Text::new_inline(
+                if names.is_empty() { "No saved layouts yet" } else { "Open in a new window" },
+                font_family,
+                11.,
+            )
+            .with_color(sub_text.into())
+            .finish(),
+        )
+        .with_horizontal_padding(10.)
+        .with_vertical_padding(3.)
+        .finish(),
+    );
+    for name in names {
+        menu.add_child(render_layouts_option(
+            WarpIcon::LayersThree01,
+            name.clone(),
+            mouse_state(&format!("open:{name}")),
+            WorkspaceAction::OpenVerticalTabsLayout(name),
+            appearance,
+        ));
+    }
+    menu.add_child(divider());
+    menu.add_child(render_layouts_option(
+        WarpIcon::Folder,
+        "Show saved layouts in Finder".to_owned(),
+        mouse_state("folder"),
+        WorkspaceAction::ShowVerticalTabsLayoutsFolder,
+        appearance,
+    ));
+    EventHandler::new(
+        ConstrainedBox::new(
+            Container::new(
+                ClippedScrollable::vertical(
+                    state.layouts_scroll_state.clone(),
+                    menu.finish(),
+                    ScrollbarWidth::Auto,
+                    theme.nonactive_ui_detail().into(),
+                    theme.active_ui_detail().into(),
+                    ElementFill::None,
+                )
+                .finish(),
+            )
+            .with_vertical_padding(6.)
+            .with_background(internal_colors::neutral_1(theme))
+            .with_border(Border::all(1.).with_border_fill(internal_colors::fg_overlay_1(theme)))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+            .with_drop_shadow(DropShadow::default())
+            .finish(),
+        )
+        .with_width(300.)
+        .with_max_height(460.)
+        .finish(),
+    )
+    .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+    .finish()
+}
+
+fn render_layouts_option(
+    icon: WarpIcon,
+    label: String,
+    mouse_state: MouseStateHandle,
+    action: WorkspaceAction,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    const ICON_SIZE: f32 = 14.;
+    let theme = appearance.theme();
+    let main_text = theme.main_text_color(theme.background());
+    let font_family = appearance.ui_font_family();
+    Hoverable::new(mouse_state, move |hover_state| {
+        let row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(8.)
+            .with_child(
+                ConstrainedBox::new(icon.to_warpui_icon(main_text).finish())
+                    .with_width(ICON_SIZE)
+                    .with_height(ICON_SIZE)
+                    .finish(),
+            )
+            .with_child(
+                Shrinkable::new(
+                    1.,
+                    Text::new_inline(label.clone(), font_family, 12.)
+                        .with_color(main_text.into())
+                        .finish(),
+                )
+                .finish(),
+            )
+            .finish();
+        let mut container = Container::new(row)
+            .with_horizontal_padding(10.)
+            .with_vertical_padding(4.);
+        if hover_state.is_hovered() {
+            container = container.with_background(internal_colors::fg_overlay_1(theme));
+        }
+        container.finish()
+    })
+    .on_click(move |ctx, _, _| {
+        ctx.dispatch_typed_action(WorkspaceAction::ToggleVerticalTabsLayoutsPopup);
+        ctx.dispatch_typed_action(action.clone());
+    })
+    .with_cursor(Cursor::PointingHand)
     .finish()
 }
 

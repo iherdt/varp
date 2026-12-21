@@ -9648,6 +9648,7 @@ impl Workspace {
     fn close_vertical_tabs_settings_popup(&mut self) {
         self.vertical_tabs_panel.show_settings_popup = false;
         self.vertical_tabs_panel.show_filter_popup = false;
+        self.vertical_tabs_panel.show_layouts_popup = false;
     }
 
     /// Sets the visibility state of the agent management view
@@ -25122,6 +25123,53 @@ impl TypedActionView for Workspace {
                     ctx.notify();
                 }
             }
+            ToggleVerticalTabsLayoutsPopup => {
+                if FeatureFlag::VerticalTabs.is_enabled()
+                    && *TabSettings::as_ref(ctx).use_vertical_tabs
+                    && self.vertical_tabs_panel_open
+                {
+                    self.vertical_tabs_panel.show_layouts_popup =
+                        !self.vertical_tabs_panel.show_layouts_popup;
+                    ctx.notify();
+                }
+            }
+            SaveVerticalTabsLayout => {
+                #[cfg(feature = "local_fs")]
+                {
+                    let window_id = ctx.window_id();
+                    let toast = match crate::local_control::remote::layouts::save_window_layout(
+                        self, ctx,
+                    ) {
+                        Ok(name) => DismissibleToast::success(format!(
+                            "Saved this window's tabs as \u{201c}{name}\u{201d}"
+                        )),
+                        Err(error) => {
+                            DismissibleToast::error(format!("Could not save the layout: {error}"))
+                        }
+                    };
+                    WorkspaceToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                        toast_stack.add_ephemeral_toast(toast, window_id, ctx);
+                    });
+                }
+            }
+            OpenVerticalTabsLayout(name) => {
+                let config = WarpConfig::as_ref(ctx)
+                    .launch_configs()
+                    .iter()
+                    .find(|config| &config.name == name)
+                    .cloned();
+                if let Some(config) = config {
+                    ctx.dispatch_global_action(
+                        "root_view:open_launch_config",
+                        crate::local_control::remote::layouts::open_arg(config),
+                    );
+                }
+            }
+            ShowVerticalTabsLayoutsFolder => {
+                let folder = crate::user_config::launch_configs_dir();
+                let _ = std::fs::create_dir_all(&folder);
+                let _ = std::process::Command::new("/usr/bin/open").arg(&folder).spawn();
+            }
             SetVerticalTabsArrangement(arrangement) => {
                 let arrangement = *arrangement;
                 TabSettings::handle(ctx).update(ctx, |settings, ctx| {
@@ -27141,6 +27189,32 @@ impl View for Workspace {
                 .finish(),
                 OffsetPositioning::offset_from_save_position_element(
                     vertical_tabs::VERTICAL_TABS_FILTER_BUTTON_POSITION_ID,
+                    vec2f(0., 4.),
+                    PositionedElementOffsetBounds::WindowByPosition,
+                    PositionedElementAnchor::BottomLeft,
+                    ChildAnchor::TopLeft,
+                ),
+            );
+        }
+
+        if !use_simplified_wasm_tab_bar
+            && FeatureFlag::VerticalTabs.is_enabled()
+            && *TabSettings::as_ref(app).use_vertical_tabs
+            && self.vertical_tabs_panel_open
+            && self.vertical_tabs_panel.show_layouts_popup
+        {
+            stack.add_positioned_overlay_child(
+                Dismiss::new(vertical_tabs::render_layouts_popup(
+                    &self.vertical_tabs_panel,
+                    app,
+                ))
+                .prevent_interaction_with_other_elements()
+                .on_dismiss(|ctx, _| {
+                    ctx.dispatch_typed_action(WorkspaceAction::ToggleVerticalTabsLayoutsPopup);
+                })
+                .finish(),
+                OffsetPositioning::offset_from_save_position_element(
+                    vertical_tabs::VERTICAL_TABS_LAYOUTS_BUTTON_POSITION_ID,
                     vec2f(0., 4.),
                     PositionedElementOffsetBounds::WindowByPosition,
                     PositionedElementAnchor::BottomLeft,
