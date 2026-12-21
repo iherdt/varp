@@ -61,12 +61,20 @@ mod dns_sd {
             callback: Option<Reply>,
             context: *mut c_void,
         ) -> i32;
+        fn DNSServiceRefDeallocate(sd_ref: Ref);
+    }
+
+    /// Takes the registration down.
+    pub fn deallocate(reference: Ref) {
+        // SAFETY: a reference DNSServiceRegister gave, deallocated once (it is taken out
+        // of HELD first).
+        unsafe { DNSServiceRefDeallocate(reference) }
     }
 
     extern "C" fn ignore(_: Ref, _: u32, _: i32, _: *const c_char, _: *const c_char, _: *const c_char, _: *mut c_void) {}
 
-    /// The registration lasts as long as the returned reference is open, which
-    /// is as long as the app runs; mDNSResponder takes it down with the app.
+    /// The registration lasts as long as the returned reference is open: until
+    /// Remote Control is turned off, or the app quits (mDNSResponder takes it down then).
     pub fn register(port: u16, txt: &[u8]) -> Result<Ref, i32> {
         let regtype = CString::new(super::SERVICE).expect("no NUL");
         let mut reference: Ref = std::ptr::null_mut();
@@ -91,15 +99,30 @@ mod dns_sd {
     }
 }
 
-/// Announces the phone server once; later calls do nothing.
+#[cfg(target_os = "macos")]
+struct Held(dns_sd::Ref);
+// Only kept and deallocated, never used across threads otherwise.
+#[cfg(target_os = "macos")]
+unsafe impl Send for Held {}
+#[cfg(target_os = "macos")]
+static HELD: std::sync::Mutex<Option<Held>> = std::sync::Mutex::new(None);
+
+/// Stops announcing the phone server (Remote Control was turned off).
+pub fn withdraw() {
+    #[cfg(target_os = "macos")]
+    {
+        let held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        if let Some(Held(reference)) = held {
+            dns_sd::deallocate(reference);
+            log::info!("phone server no longer announced on the network");
+        }
+    }
+}
+
+/// Announces the phone server; while it is announced, later calls do nothing.
 pub fn announce(port: u16, name: &str, addresses: &[String]) {
     #[cfg(target_os = "macos")]
     {
-        use std::sync::Mutex;
-        struct Held(#[allow(dead_code)] dns_sd::Ref);
-        // Only kept, never used across threads.
-        unsafe impl Send for Held {}
-        static HELD: Mutex<Option<Held>> = Mutex::new(None);
         let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if held.is_some() {
             return;
