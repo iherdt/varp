@@ -374,6 +374,20 @@ pub fn remove_phone(key: &str) -> Result<(), String> {
 
 /// Called when the bridge starts: the server starts on the bridge's runtime when Remote
 /// Control is on, and ends with the runtime.
+/// The bridge stops (its runtime goes, and the server with it): nothing is left that
+/// claims to listen. Whether Remote Control is on stays as chosen.
+pub(super) fn shutdown() {
+    *RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    let mut state = state();
+    answer_locked(&mut state, Answer::Deny);
+    state.invite = None;
+    state.listening = None;
+    state.server = None;
+    state.live.clear();
+    drop(state);
+    bonjour::withdraw();
+}
+
 pub(super) fn start(runtime: &tokio::runtime::Handle, spawner: super::BridgeSpawner) {
     notice::set(spawner.clone());
     *RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((runtime.clone(), spawner));
