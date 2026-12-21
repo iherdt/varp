@@ -2,12 +2,14 @@
 //! pairing a phone with this Mac by a code (protocol/PAIRING.md in the phone
 //! app's repository). macOS Remote Login is not used.
 //!
-//! The server listens on every interface while the bridge runs. A phone that
-//! was paired signs in with its key and gets the bridge, nothing else: no
-//! shell, no files, no forwarding. Pairing is opened from Settings > Remote Control for
-//! three minutes; a phone that shows the code's one-time secret is let in only
-//! after the person, at the Mac, clicks the six digits the phone shows among
-//! three that the Mac offers.
+//! The server listens only while Remote Control is on (Settings > Remote Control; off
+//! on a new Mac until it is turned on or a phone is paired). A phone that was paired
+//! signs in with its key and gets the bridge, nothing else: no shell, no files, no
+//! forwarding. Whether a key is paired is checked again for every channel, and removing a
+//! phone ends its connections. Pairing is opened from Settings > Remote Control for three
+//! minutes; a phone with the code, the six typed digits, or (on this Mac's own network) one
+//! that found the Mac nearby, is let in only after the person, at the Mac, clicks the six
+//! digits the phone shows among three that the Mac offers.
 
 mod bonjour;
 mod invite;
@@ -15,7 +17,6 @@ mod notice;
 mod server;
 mod store;
 
-use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
@@ -60,8 +61,11 @@ pub struct Asking {
 struct State {
     invite: Option<Invite>,
     request: Option<Request>,
-    /// Sessions of paired phones, by key, so that removing a phone ends them.
-    live: Vec<(String, russh::server::Handle)>,
+    /// Connections of paired phones: their number, the phone's key, and the handle that
+    /// ends them. A connection takes itself out when it ends.
+    live: Vec<(u64, String, russh::server::Handle)>,
+    /// The server, while Remote Control is on.
+    server: Option<tokio::task::AbortHandle>,
     /// Whether the server listens, or why not.
     listening: Option<Result<u16, String>>,
     /// When the person last turned away a phone that found the Mac on the
@@ -85,8 +89,13 @@ const NEARBY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
-/// The bridge's runtime, where the server and its sessions live.
-static RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+/// The bridge's runtime, where the server and its sessions live, and what serves a paired
+/// phone's connection. Both replaced when the bridge starts again.
+static RUNTIME: Mutex<Option<(tokio::runtime::Handle, super::BridgeSpawner)>> = Mutex::new(None);
+
+fn runtime() -> Option<(tokio::runtime::Handle, super::BridgeSpawner)> {
+    RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -94,6 +103,8 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 
 /// What Settings > Remote Control shows.
 pub struct Snapshot {
+    /// Remote Control is on: the server runs (or tries to).
+    pub enabled: bool,
     pub invite: Option<Invite>,
     /// The six digits to type on the phone, while pairing is open.
     pub typed: Option<String>,
@@ -113,7 +124,9 @@ pub fn snapshot() -> Snapshot {
     {
         state.invite = None;
     }
+    let enabled = state.server.is_some();
     Snapshot {
+        enabled,
         typed: state.invite.as_ref().and(state.typed.clone()),
         away: if state.invite.is_some() { state.away.clone() } else { Vec::new() },
         invite: state.invite.clone(),
@@ -129,9 +142,84 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
-/// Opens pairing for three minutes with a fresh code.
+/// Turns Remote Control on or off, and keeps the choice. Off: the port closes, the Mac is no
+/// longer announced on the network, pairing closes and paired phones are disconnected; they
+/// stay paired.
+pub fn set_enabled(on: bool) -> Result<(), String> {
+    let folder = store::folder().ok_or("no home folder")?;
+    store::set_enabled(&folder, on)?;
+    if on {
+        listen();
+    } else {
+        stop_listening();
+    }
+    log::info!("Remote Control turned {}", if on { "on" } else { "off" });
+    Ok(())
+}
+
+fn listen() {
+    let Some((runtime, spawner)) = runtime() else {
+        return;
+    };
+    let Some(folder) = store::folder() else {
+        state().listening = Some(Err("no home folder".into()));
+        return;
+    };
+    let mut state = state();
+    if state.server.as_ref().is_some_and(|server| !server.is_finished()) {
+        return;
+    }
+    match store::host_key(&folder) {
+        Ok(key) => {
+            let server = runtime.spawn(server::run(key, folder, Some(spawner)));
+            state.server = Some(server.abort_handle());
+        }
+        Err(error) => {
+            log::warn!("phone server did not start: {error}");
+            state.listening = Some(Err(error));
+        }
+    }
+}
+
+fn stop_listening() {
+    let (server, live) = {
+        let mut state = state();
+        answer_locked(&mut state, Answer::Deny);
+        state.invite = None;
+        state.listening = None;
+        (state.server.take(), std::mem::take(&mut state.live))
+    };
+    if let Some(server) = server {
+        server.abort();
+    }
+    bonjour::withdraw();
+    disconnect(live.into_iter().map(|(_, _, handle)| handle).collect(), "Remote Control is off");
+}
+
+/// Ends connections, on the bridge's runtime: called from Settings on the app's main
+/// thread too, which has none.
+fn disconnect(handles: Vec<russh::server::Handle>, why: &'static str) {
+    if handles.is_empty() {
+        return;
+    }
+    let Some(runtime) = tokio::runtime::Handle::try_current().ok().or_else(|| runtime().map(|(runtime, _)| runtime)) else {
+        return;
+    };
+    for handle in handles {
+        runtime.spawn(async move {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, why.into(), "en".into())
+                .await;
+        });
+    }
+}
+
+/// Opens pairing for three minutes with a fresh code, turning Remote Control on first.
 pub fn open_pairing() -> Result<Invite, String> {
     let folder = store::folder().ok_or("no home folder")?;
+    if state().server.is_none() {
+        set_enabled(true)?;
+    }
     let key = store::host_key(&folder)?;
     let mut token = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut token)
@@ -243,52 +331,33 @@ pub fn rename_phone(key: &str, name: &str) -> Result<(), String> {
     store::rename(&folder, key, name)
 }
 
+/// Forgets a phone: its connections end, and what it registered for notifications and
+/// Live Activities is forgotten.
 pub fn remove_phone(key: &str) -> Result<(), String> {
     let folder = store::folder().ok_or("no home folder")?;
     store::remove(&folder, key)?;
     let ended: Vec<_> = {
         let mut state = state();
-        let (ended, kept) = std::mem::take(&mut state.live)
+        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.live)
             .into_iter()
-            .partition(|(live, _)| live == key);
+            .partition(|(_, live, _)| live == key);
         state.live = kept;
-        ended
+        ended.into_iter().map(|(_, _, handle)| handle).collect()
     };
-    // Called from Settings on the app's main thread too, which has no tokio
-    // runtime: the sessions are ended on the bridge's.
-    let Some(runtime) = tokio::runtime::Handle::try_current().ok().or_else(|| RUNTIME.get().cloned()) else {
-        return Ok(());
-    };
-    for (_, handle) in ended {
-        runtime.spawn(async move {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "removed".into(), "en".into())
-                .await;
-        });
-    }
+    disconnect(ended, "removed");
+    // Tests never reach the files of real phones.
+    #[cfg(not(test))]
+    super::push::forget_phone(key, store::phones(&folder).is_empty());
     Ok(())
 }
 
-/// Starts the server on the bridge's runtime; it ends with the runtime.
-pub(super) fn start(
-    runtime: &tokio::runtime::Handle,
-    bridge_socket: PathBuf,
-    spawner: super::BridgeSpawner,
-) {
-    notice::set(spawner);
-    let _ = RUNTIME.set(runtime.clone());
-    let Some(folder) = store::folder() else {
-        state().listening = Some(Err("no home folder".into()));
-        return;
-    };
-    match store::host_key(&folder) {
-        Ok(key) => {
-            runtime.spawn(server::run(key, folder, bridge_socket));
-        }
-        Err(error) => {
-            log::warn!("phone server did not start: {error}");
-            state().listening = Some(Err(error));
-        }
+/// Called when the bridge starts: the server starts on the bridge's runtime when Remote
+/// Control is on, and ends with the runtime.
+pub(super) fn start(runtime: &tokio::runtime::Handle, spawner: super::BridgeSpawner) {
+    notice::set(spawner.clone());
+    *RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((runtime.clone(), spawner));
+    if store::folder().is_some_and(|folder| store::enabled(&folder)) {
+        listen();
     }
 }
 
@@ -296,18 +365,23 @@ fn set_listening(result: Result<u16, String>) {
     state().listening = Some(result);
 }
 
-fn add_live(key: String, handle: russh::server::Handle) {
-    let mut state = state();
-    // Ended sessions stay listed until a phone is removed; the newest are kept.
-    if state.live.len() >= 64 {
-        state.live.remove(0);
-    }
-    state.live.push((key, handle));
+fn add_live(id: u64, key: String, handle: russh::server::Handle) {
+    state().live.push((id, key, handle));
+}
+
+fn drop_live(id: u64) {
+    state().live.retain(|(live, _, _)| *live != id);
 }
 
 /// Checks a pair request and waits for the person's answer. The answer line
 /// for the phone.
-async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: Vec<u8>) -> String {
+async fn pair(
+    command: &str,
+    phone_key: String,
+    phone_blob: Vec<u8>,
+    host_blob: Vec<u8>,
+    peer: Option<std::net::IpAddr>,
+) -> String {
     let fail = |error: &str| serde_json::json!({ "ok": false, "error": error }).to_string();
     // A phone with the code the Mac shows, or one that found the Mac on the
     // network: that one needs no code, the six digits alone decide.
@@ -324,15 +398,21 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
     };
     let (receiver, expires) = {
         let mut state = state();
-        let expires = if nearby {
-            if state
-                .nearby_refused
-                .is_some_and(|at| at.elapsed() < NEARBY_PAUSE)
-            {
-                return fail("denied");
+        let expires = {
+            // A phone that found the Mac nearby has no code: it is heard only while the
+            // person has pairing open, and only from this Mac's own network.
+            if nearby {
+                if state
+                    .nearby_refused
+                    .is_some_and(|at| at.elapsed() < NEARBY_PAUSE)
+                {
+                    return fail("denied");
+                }
+                if !peer.is_some_and(on_own_network) {
+                    log::info!("pairing: a phone asked from outside this Mac's network: {peer:?}");
+                    return fail("closed");
+                }
             }
-            SystemTime::now() + invite::LIFETIME
-        } else {
             let Some(invite) = state.invite.as_ref() else {
                 return fail("closed");
             };
@@ -352,7 +432,7 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
                     }
                     return fail("code");
                 }
-            } else if !same(&token, &invite.token) {
+            } else if !nearby && !same(&token, &invite.token) {
                 return fail("token");
             }
             expires
@@ -388,9 +468,8 @@ async fn pair(command: &str, phone_key: String, phone_blob: Vec<u8>, host_blob: 
         // Any answer ends pairing: the code is used up.
         let mut state = state();
         state.request = None;
-        if !nearby {
-            state.invite = None;
-        } else if answer != Answer::Allow {
+        state.invite = None;
+        if nearby && answer != Answer::Allow {
             state.nearby_refused = Some(std::time::Instant::now());
         }
     }
@@ -424,9 +503,19 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The Mac's name as Sharing settings show it.
+/// The Mac's name as Sharing settings show it. Asked of the system at most once a minute:
+/// every `check` answers with it.
 pub(crate) fn mac_name() -> String {
-    scutil("ComputerName").unwrap_or_else(|| "Mac".to_owned())
+    static NAME: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
+    let mut name = NAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((at, known)) = name.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return known.clone();
+    }
+    let fresh = scutil("ComputerName").unwrap_or_else(|| "Mac".to_owned());
+    *name = Some((std::time::Instant::now(), fresh.clone()));
+    fresh
 }
 
 fn scutil(key: &str) -> Option<String> {
@@ -449,6 +538,84 @@ fn addresses() -> Vec<String> {
         addresses.push(format!("{name}.local"));
     }
     addresses
+}
+
+/// The addresses Bonjour tells the network: Wi-Fi and Ethernet only, not this Mac's VPN
+/// addresses.
+fn lan_addresses() -> Vec<String> {
+    let mut addresses: Vec<String> = interface_addresses()
+        .into_iter()
+        .filter(|(rank, _)| *rank == 0)
+        .map(|(_, ip)| ip)
+        .collect();
+    addresses.dedup();
+    addresses.truncate(7);
+    addresses
+}
+
+/// Whether an address is on one of this Mac's own networks (Wi-Fi, Ethernet; not a VPN),
+/// or is this Mac.
+fn on_own_network(peer: std::net::IpAddr) -> bool {
+    let peer = peer.to_canonical();
+    if peer.is_loopback() {
+        return true;
+    }
+    local_networks()
+        .into_iter()
+        .any(|(address, mask)| masked(address, mask) == masked(peer, mask) && masked(peer, mask).is_some())
+}
+
+fn masked(address: std::net::IpAddr, mask: std::net::IpAddr) -> Option<u128> {
+    match (address, mask) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(m)) => Some(u128::from(u32::from(a) & u32::from(m))),
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(m)) => Some((u128::from(a) & u128::from(m)) | (1 << 127)),
+        _ => None,
+    }
+}
+
+/// Addresses and netmasks of the Wi-Fi and Ethernet interfaces that are up, IPv4 and IPv6.
+fn local_networks() -> Vec<(std::net::IpAddr, std::net::IpAddr)> {
+    let mut found = Vec::new();
+    // SAFETY: getifaddrs gives a list freed with freeifaddrs; each address is read as the
+    // family it says it is.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return found;
+        }
+        let mut item = list;
+        while !item.is_null() {
+            let entry = &*item;
+            item = entry.ifa_next;
+            if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() || entry.ifa_flags as i32 & libc::IFF_UP == 0 {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy();
+            if !(name.starts_with("en") || name.starts_with("bridge")) {
+                continue;
+            }
+            let read = |pointer: *const libc::sockaddr| -> Option<std::net::IpAddr> {
+                match i32::from((*pointer).sa_family) {
+                    libc::AF_INET => {
+                        let address = &*(pointer as *const libc::sockaddr_in);
+                        Some(std::net::Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)).into())
+                    }
+                    libc::AF_INET6 => {
+                        let address = &*(pointer as *const libc::sockaddr_in6);
+                        Some(std::net::Ipv6Addr::from(address.sin6_addr.s6_addr).into())
+                    }
+                    _ => None,
+                }
+            };
+            if let (Some(address), Some(mask)) = (read(entry.ifa_addr), read(entry.ifa_netmask))
+                && address.is_ipv4() == mask.is_ipv4()
+            {
+                found.push((address, mask));
+            }
+        }
+        libc::freeifaddrs(list);
+    }
+    found
 }
 
 /// This Mac's addresses on VPNs (tunnel interfaces), each as "name (ip)" when a

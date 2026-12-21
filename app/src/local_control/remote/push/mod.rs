@@ -94,10 +94,11 @@ fn device_of(args: &Value) -> Result<String, OpError> {
 }
 
 /// The `push.` operations.
-pub(super) async fn op(op: &str, args: &Value) -> OpResult {
+pub(super) async fn op(op: &str, args: &Value, phone: Option<&str>) -> OpResult {
     match op {
         "push.register" => {
-            let device = Device::from_args(args).map_err(OpError::bad_request)?;
+            let mut device = Device::from_args(args).map_err(OpError::bad_request)?;
+            device.phone = phone.map(str::to_owned);
             let put = tokio::task::spawn_blocking(move || devices::put(device)).await;
             if !put.unwrap_or(false) {
                 return Err(OpError::new(
@@ -163,6 +164,16 @@ pub(super) async fn op(op: &str, args: &Value) -> OpResult {
             "unknown_op",
             format!("unknown operation {other:?}"),
         )),
+    }
+}
+
+/// A paired phone was removed: what it registered for notifications and Live Activities
+/// goes with it, so the relay is told nothing more for it.
+pub(super) fn forget_phone(phone: &str, none_left: bool) {
+    let gone = devices::forget_phone(phone, none_left);
+    if !gone.is_empty() {
+        log::info!("removed phone: {} registration(s) for notifications forgotten", gone.len());
+        activity::forget(&gone);
     }
 }
 
@@ -542,6 +553,7 @@ mod tests {
             },
             muted: muted.iter().map(|name| (*name).to_owned()).collect(),
             last: None,
+            phone: None,
         }
     }
 
@@ -641,7 +653,7 @@ mod tests {
     fn a_phone_that_looks_at_a_pane_says_so_for_a_while() {
         let seen = |device: &str, pane: Option<&str>| {
             let args = json!({ "device": device, "pane": pane });
-            futures_lite::future::block_on(op("push.seen", &args)).expect("answered");
+            futures_lite::future::block_on(op("push.seen", &args, None)).expect("answered");
         };
         seen("phone-a", Some("7"));
         assert!(looks_at("phone-a", "7"));

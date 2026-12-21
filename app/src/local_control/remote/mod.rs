@@ -221,7 +221,7 @@ impl RemoteBridgeServer {
         push::start(runtime.handle(), spawner.clone());
         runtime.spawn(accept_loop(listener, spawner.clone()));
         // The phone's own way in, beside the socket (Varp; see `phone`).
-        phone::start(runtime.handle(), socket_path.clone(), spawner);
+        phone::start(runtime.handle(), spawner);
 
         log::info!("remote bridge listening on {}", socket_path.display());
         self.runtime = Some(runtime);
@@ -302,7 +302,23 @@ async fn serve_connection(
     // The peer check comes first: nothing a client sends is read before the
     // kernel has confirmed it runs as the same user.
     super::ensure_same_user_peer(&stream).map_err(|error| format!("{error:?}"))?;
+    serve_stream(stream, spawner, None).await
+}
 
+/// A paired phone's connection, handed over by the phone server in this process: served
+/// like a client of the socket, with the phone's key, under which what it registers for
+/// notifications is kept (removing the phone removes that too).
+pub(super) async fn serve_phone(stream: tokio::net::UnixStream, spawner: BridgeSpawner, phone: String) {
+    if let Err(error) = serve_stream(stream, spawner, Some(phone)).await {
+        log::debug!("phone connection ended: {error}");
+    }
+}
+
+async fn serve_stream(
+    stream: tokio::net::UnixStream,
+    spawner: BridgeSpawner,
+    phone: Option<String>,
+) -> Result<(), String> {
     let (read_half, mut write_half) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_LINES);
     let writer = tokio::spawn(async move {
@@ -365,7 +381,7 @@ async fn serve_connection(
             });
             continue;
         }
-        let result = handle_request(request, &spawner, &out_tx, &mut tasks).await;
+        let result = handle_request(request, &spawner, &out_tx, &mut tasks, phone.as_deref()).await;
         if out_tx.send(response_line(&id, result)).await.is_err() {
             break;
         }
@@ -388,6 +404,7 @@ async fn handle_request(
     spawner: &BridgeSpawner,
     out_tx: &mpsc::Sender<String>,
     tasks: &mut ConnectionTasks,
+    phone: Option<&str>,
 ) -> OpResult {
     match request.op.as_str() {
         "pane.subscribe" => {
@@ -466,7 +483,7 @@ async fn handle_request(
             chat::closed(was_open)
         }
         "agent.addon" => agent::addon_op(request.args).await,
-        op if op.starts_with("push.") => push::op(op, &request.args).await,
+        op if op.starts_with("push.") => push::op(op, &request.args, phone).await,
         "chat.earlier" => {
             let key = chat::Target::from_args(&request.args)?.key();
             let before = request
