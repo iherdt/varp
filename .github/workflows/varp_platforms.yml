@@ -70,7 +70,7 @@ jobs:
         run: script/linux/bundle --check-only --channel oss
       - name: Bundle
         if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
-        run: script/linux/bundle --channel oss --packages appimage,deb,rpm
+        run: script/linux/bundle --channel oss --packages appimage,deb,rpm --release-tag "v$(cat script/personal/VERSION)"
       - name: Keep the packages
         if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         uses: actions/upload-artifact@v4
@@ -106,7 +106,9 @@ jobs:
       - name: Bundle
         if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         shell: pwsh
-        run: ./script/windows/bundle.ps1 -CHANNEL oss
+        run: |
+          $env:GIT_RELEASE_TAG = "v$(Get-Content script/personal/VERSION)"
+          ./script/windows/bundle.ps1 -CHANNEL oss
       - name: Keep the installer
         if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         uses: actions/upload-artifact@v4
