@@ -5,8 +5,8 @@
 <h1 align="center">Varp</h1>
 
 <p align="center">
-  <b>The terminal for your Mac, on your phone too.</b><br>
-  Tabs, tab groups and coding agents on the Mac. A companion app that lets you follow and answer them from your phone.<br>
+  <b>The terminal for your computer, on your phone too.</b><br>
+  Tabs, tab groups and coding agents on your computer. A companion app that lets you follow and answer them from your phone.<br>
   Open source, no account, no cloud.
 </p>
 
@@ -34,25 +34,27 @@ Download the disk image for [Apple silicon](https://getvarp.app/download/mac) or
 curl -fsSL https://getvarp.app/install.sh | bash
 ```
 
-macOS 14 or later. Every release is signed with a Developer ID, notarized by Apple, and listed with its SHA-256 on the [releases page](https://getvarp.app/releases/). Varp tells you when a new version is out and never updates itself. Linux and Windows builds are on the way.
+Varp for Mac needs macOS 14 or later. Every release is signed with a Developer ID, notarized by Apple, and listed with its SHA-256 on the [releases page](https://getvarp.app/releases/). Varp tells you when a new version is out and never updates itself.
+
+Varp for Linux and Varp for Windows are on the way.
 
 ## What it is
 
 **A terminal first.** Tabs, tab groups, split panes, and coding agents such as Claude Code and Codex.
 
-**Your phone, as a window onto your Mac.** Varp for iPhone shows the tabs that are open on the Mac right now and lets you work in them: read an agent's answers as a conversation, tap its choices, send a prompt, get a notification when it asks or finishes. It is a companion app, not a second terminal, and it needs Varp for Mac running.
+**Your phone, as a window onto your computer.** Varp for iPhone shows the tabs that are open on your computer right now and lets you work in them: read an agent's answers as a conversation, tap its choices, send a prompt, get a notification when it asks or finishes. It is a companion app, not a second terminal, and it needs Varp running on your computer: Varp for Mac today, Linux and Windows to follow.
 
 <p align="center">
-  <img src="readme/varp-iphone-tabs.jpg" width="230" alt="Varp for iPhone: the Mac's tabs and groups">
+  <img src="readme/varp-iphone-tabs.jpg" width="230" alt="Varp for iPhone: the computer's tabs and groups">
   &nbsp;&nbsp;
   <img src="readme/varp-iphone-question.jpg" width="230" alt="Varp for iPhone: answering a coding agent's question">
 </p>
 
-**Your Mac, your network, nothing in between.** The phone connects straight to Varp on your Mac over an encrypted SSH connection, on the same Wi-Fi or over your own VPN. You pair once in Settings › Remote Control with a QR code and a six-digit check. Remote Control stays off until you turn it on.
+**Your computer, your network, nothing in between.** The phone connects straight to Varp on your computer over an encrypted SSH connection, on the same Wi-Fi or over your own VPN. You pair once in Settings › Remote Control with a QR code and a six-digit check. Remote Control stays off until you turn it on.
 
 **Private by default.** No account, no sign-in, no telemetry, no crash reports, and no contact with Warp's servers. On its own, Varp only checks once a day for a new version (signed, and easy to turn off) and, when you turn on phone notifications, hands them sealed for your phone to a relay that cannot read them.
 
-**Scriptable.** With Scripting turned on, `varpctrl` controls Varp from scripts and other programs. From the phone, you can save a Mac's tabs as a layout and open them on another Mac.
+**Scriptable.** With Scripting turned on, `varpctrl` controls Varp from scripts and other programs. From the phone, you can save a computer's tabs as a layout and open them on another computer.
 
 Varp for iPhone is in testing and not on the App Store yet. Varp for Android follows.
 
@@ -62,7 +64,7 @@ Varp for iPhone is in testing and not on the App Store yet. Varp for Android fol
 ./script/personal/build
 ```
 
-builds `Varp.app` on a Mac with Xcode and Rust. [`PATCHES.md`](/PATCHES.md) lists every change Varp makes and why.
+builds Varp for Mac (`Varp.app`) on a Mac with Xcode and Rust. [`PATCHES.md`](/PATCHES.md) lists every change Varp makes and why.
 
 ## Security
 
