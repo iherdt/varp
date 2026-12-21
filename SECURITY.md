@@ -7,7 +7,7 @@ Varp for Mac lets paired phones control the terminal, so its security matters. T
 Please do **not** open a public issue or pull request for a vulnerability: that exposes it before a fix is out.
 
 Report it privately instead, through a GitHub security advisory on this repository:
-[Report a vulnerability](https://github.com/iherdt/varp-macos/security/advisories/new).
+[Report a vulnerability](https://github.com/iherdt/varp/security/advisories/new).
 
 You will get an answer, and we will work with you on understanding and fixing the issue and on when it is made public.
 
