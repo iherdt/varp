@@ -51,17 +51,20 @@ ditto "$APP" "$STAGED"
 # The version people see; the build number stays the build's release tag.
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGED/Contents/Info.plist"
 
-# Inside out: every nested piece of code first, deepest first, then the app, each
+# Inside out: every nested piece of code first, then the app, each
 # with the hardened runtime and a secure timestamp, as notarization requires.
-while IFS= read -r item; do
-  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
-done < <(find "$STAGED/Contents" \( -name '*.dylib' -o -name '*.framework' -o -name '*.bundle' -o -name '*.xpc' \
-  -o -name '*.plugin' -o -name '*.docktileplugin' -o -name '*.appex' \) -print | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2-)
+# Loose executables first (also those inside plug-ins and frameworks), then the
+# bundles that hold them, deepest first: signing a file inside a bundle after the
+# bundle would break the bundle's seal.
 while IFS= read -r -d '' item; do
   [[ "$item" == "$STAGED/Contents/MacOS/"* ]] && continue
   file -b "$item" | grep -q 'Mach-O' || continue
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
 done < <(find "$STAGED/Contents" -type f -perm -u+x -print0)
+while IFS= read -r item; do
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
+done < <(find "$STAGED/Contents" \( -name '*.dylib' -o -name '*.framework' -o -name '*.bundle' -o -name '*.xpc' \
+  -o -name '*.plugin' -o -name '*.docktileplugin' -o -name '*.appex' \) -print | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2-)
 for item in "$STAGED/Contents/MacOS/"*; do
   [[ "$(basename "$item")" == "$(defaults read "$STAGED/Contents/Info" CFBundleExecutable)" ]] && continue
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"

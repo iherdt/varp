@@ -37,11 +37,6 @@ impl LocalControlBridge {
         self.instance_id = Some(instance_id);
     }
 
-    /// Fork (remote bridge): the identity that in-process requests are bound to.
-    pub(super) fn instance_id(&self) -> Option<&InstanceId> {
-        self.instance_id.as_ref()
-    }
-
     pub(super) fn handle_request(
         &mut self,
         request: RequestEnvelope,
@@ -69,6 +64,28 @@ impl LocalControlBridge {
         if let Err(error) = ensure_action_allowed(request.action.kind, ctx) {
             return ResponseEnvelope::error(request.request_id, error);
         }
+        self.perform(request, ctx)
+    }
+
+    /// Fork (remote bridge): a request made in this process for a client that is already
+    /// let in, a paired phone or a program on the bridge's socket (open only while
+    /// Settings > Scripting is on). Neither a grant nor Scripting is asked: phones keep
+    /// working with Scripting off.
+    pub(super) fn handle_in_process(
+        &mut self,
+        request: RequestEnvelope,
+        ctx: &mut ModelContext<Self>,
+    ) -> ResponseEnvelope {
+        if let Err(error) = ensure_feature_enabled() {
+            return ResponseEnvelope::error(request.request_id, error);
+        }
+        if let Err(error) = ensure_protocol_version(request.protocol_version) {
+            return ResponseEnvelope::error(request.request_id, error);
+        }
+        self.perform(request, ctx)
+    }
+
+    fn perform(&mut self, request: RequestEnvelope, ctx: &mut ModelContext<Self>) -> ResponseEnvelope {
         if let Err(error) = validate_action_target(request.action.kind, &request.target) {
             return ResponseEnvelope::error(request.request_id, error);
         }
