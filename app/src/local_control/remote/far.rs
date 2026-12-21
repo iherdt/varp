@@ -107,6 +107,9 @@ const SHARED_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the list of sessions may take, and the first part of the file.
 const LIST_TIMEOUT: Duration = Duration::from_secs(12);
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(20);
+/// The most a far conversation that is followed may write to its file here.
+const FEED_MOST_BYTES: libc::rlim_t = 512 * 1024 * 1024;
+
 /// How long passing a file on may take (64 MB at most).
 const PUT_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -861,6 +864,23 @@ fn open_with(
     // Compressed: what is sent is text, and several times smaller that way.
     let options = [options, &["-o", "Compression=yes"]].concat();
     let mut call = ssh_with(route, &feed_script(), &options);
+    // The file it writes may not grow past FEED_MOST_BYTES: the system stops the call.
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: only setrlimit runs between fork and exec.
+        unsafe {
+            call.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: FEED_MOST_BYTES,
+                    rlim_max: FEED_MOST_BYTES,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let child = match call.stdin(Stdio::piped()).stdout(file).stderr(list).spawn() {
         Ok(child) => child,
         Err(_) => {

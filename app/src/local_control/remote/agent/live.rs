@@ -169,10 +169,22 @@ impl Report {
         })
     }
 
-    /// A file it names. One without a folder is beside the report.
+    /// A file it names. One without a folder is beside the report. Never through `..`,
+    /// and only a file of this user: a report cannot have a phone read another's file.
     fn beside(&self, field: &str) -> Option<PathBuf> {
+        use std::os::unix::fs::MetadataExt as _;
         let name = self.said[field].as_str().filter(|name| !name.is_empty())?;
-        Some(self.file.parent()?.join(name))
+        let path = Path::new(name);
+        if path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let path = self.file.parent()?.join(path);
+        let owner = std::fs::symlink_metadata(&path).ok()?.uid();
+        // SAFETY: getuid cannot fail.
+        (owner == unsafe { libc::getuid() }).then_some(path)
     }
 
     fn socket(&self) -> Option<PathBuf> {
