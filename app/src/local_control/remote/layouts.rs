@@ -245,6 +245,52 @@ pub(crate) fn default_name(
     )
 }
 
+/// Whether a pane's last line says its session goes on elsewhere: tmux's word that its client
+/// was detached, or ssh's and mosh's that the connection ended. Running the pane's last command
+/// again takes it back into the session. The phone reads the same lines (`Rerun.swift`).
+pub(crate) fn left_session(line: &str) -> bool {
+    let line = line.trim();
+    if line == "[detached]"
+        || (line.starts_with("[detached (from session ") && line.ends_with(")]"))
+    {
+        return true;
+    }
+    if matches!(line, "[mosh is exiting.]" | "[lost server]" | "[lost tty]") {
+        return true;
+    }
+    (line.starts_with("Connection to ")
+        && (line.ends_with(" closed.") || line.ends_with(" closed by remote host.")))
+        || line.contains("Broken pipe")
+        || line.starts_with("mosh: Last contact")
+}
+
+/// Runs the last command again in each of these terminals that sits at its prompt after its
+/// session went on elsewhere (`left_session`). Answers how many.
+pub(crate) fn reattach(
+    views: Vec<warpui::ViewHandle<crate::terminal::TerminalView>>,
+    ctx: &mut warpui::ViewContext<Workspace>,
+) -> usize {
+    let mut count = 0;
+    for view in views {
+        let typed = {
+            let terminal_view = view.as_ref(ctx);
+            if terminal_view.is_long_running() {
+                continue;
+            }
+            let model = terminal_view.model.lock();
+            match super::state::last_command(&model) {
+                Some(last) if left_session(&last.last_line) => last.typed,
+                _ => continue,
+            }
+        };
+        view.update(ctx, |terminal_view, ctx| {
+            terminal_view.execute_command_or_set_pending(&typed, ctx)
+        });
+        count += 1;
+    }
+    count
+}
+
 /// A file name for a layout's name: letters, digits, spaces, dots, commas and hyphens.
 fn file_name_for(name: &str) -> String {
     let cleaned: String = name
@@ -357,6 +403,18 @@ mod tests {
         assert_eq!(config.windows[0].tabs.len(), 3);
         assert_eq!(config.windows[0].tab_groups.len(), 1);
         assert_eq!(config.windows[0].tabs[0].group, Some(0));
+    }
+
+    #[test]
+    fn lines_of_a_session_that_goes_on_elsewhere() {
+        assert!(left_session("[detached (from session VARP)]"));
+        assert!(left_session("  [detached]  "));
+        assert!(left_session("[mosh is exiting.]"));
+        assert!(left_session("Connection to ilmini closed."));
+        assert!(left_session("Connection to ilmini closed by remote host."));
+        assert!(!left_session("[exited]"));
+        assert!(!left_session("done"));
+        assert!(!left_session(""));
     }
 
     #[test]
