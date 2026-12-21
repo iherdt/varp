@@ -7,9 +7,9 @@ pub const SLACK_URL: &str = "http://go.warp.dev/join-preview";
 pub const PRIVACY_POLICY_URL: &str = "https://www.warp.dev/privacy";
 
 /// Varp's own source, and where its issues go.
-pub const VARP_SOURCE_URL: &str = "https://github.com/iherdt/varp-macos";
-const VARP_ISSUES_URL: &str = "https://github.com/iherdt/varp-macos/issues";
-const VARP_NEW_ISSUE_URL: &str = "https://github.com/iherdt/varp-macos/issues/new";
+pub const VARP_SOURCE_URL: &str = "https://github.com/iherdt/varp";
+const VARP_ISSUES_URL: &str = "https://github.com/iherdt/varp/issues";
+const VARP_NEW_ISSUE_URL: &str = "https://github.com/iherdt/varp/issues/new";
 
 /// The issue tracker: Warp's, or Varp's in a build without Warp's servers.
 pub fn issues_url() -> &'static str {
