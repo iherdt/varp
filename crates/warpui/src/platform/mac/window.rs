@@ -697,6 +697,25 @@ impl Window {
         }
     }
 
+    /// Fork (Varp): the app is active but none of its windows has the keyboard, as after a
+    /// system prompt that took it at launch (the keychain's): the front window takes it,
+    /// so that the menus and shortcuts have a window to act in (they are greyed out
+    /// otherwise).
+    pub fn make_frontmost_key_if_none() {
+        if Self::key_window().is_some() {
+            return;
+        }
+        // SAFETY: on the main thread; `get_frontmost_window` returns null or a valid
+        // `WarpWindow`.
+        unsafe {
+            if let Some(native_window) = get_frontmost_window().as_ref() {
+                if is_warp_window(native_window).as_bool() {
+                    native_window.makeKeyWindow();
+                }
+            }
+        }
+    }
+
     pub fn key_window_is_modal_panel() -> bool {
         let Some(native_window) = Self::key_window() else {
             return false;
