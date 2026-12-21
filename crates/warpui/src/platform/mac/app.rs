@@ -309,6 +309,7 @@ pub unsafe extern "C-unwind" fn warp_app_will_finish_launching(this: &mut Object
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C-unwind" fn warp_app_did_become_active(this: &mut Object, _: Sel, _: id) {
+    Window::make_frontmost_key_if_none();
     let app = unsafe { get_app(this) };
     app.callbacks.app_became_active();
 }
