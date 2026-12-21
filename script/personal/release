@@ -44,7 +44,9 @@ INFO="$APP/Contents/Info.plist"
 [[ -f "$APP/Contents/Resources/LICENSE-AGPL" && -f "$APP/Contents/Resources/LICENSE-MIT" ]] || fail "no LICENSE-AGPL or LICENSE-MIT"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$INFO")" == "14.0" ]] || fail "minimum macOS is not 14.0"
 EXE="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO")"
-[[ "$(lipo -archs "$EXE")" == "arm64" ]] || fail "not an Apple silicon build only ($(lipo -archs "$EXE"))"
+# One architecture per download: arm64 (Apple silicon) or x86_64 (Intel), named so.
+ARCH="$(lipo -archs "$EXE")"
+[[ "$ARCH" == "arm64" || "$ARCH" == "x86_64" ]] || fail "not a build for one architecture ($ARCH)"
 ! grep -qE 'AIza[0-9A-Za-z_-]{30}' "$EXE" || fail "a Firebase key is in the binary"
 
 # The download is the source at one commit, published: built from HEAD with no
@@ -124,7 +126,7 @@ The source of this version:
 https://github.com/iherdt/varp-macos/tree/v$VERSION
 (commit $COMMIT)
 TXT
-DMG="$OUT/Varp-$VERSION-arm64.dmg"
+DMG="$OUT/Varp-$VERSION-$ARCH.dmg"
 /bin/rm -f "$DMG"
 hdiutil create -quiet -volname "Varp" -srcfolder "$WORK/image" -fs HFS+ -format UDZO -ov "$DMG"
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
