@@ -51,6 +51,7 @@ mod sessions;
 pub(crate) mod shown;
 mod state;
 mod transcript;
+pub(crate) mod update;
 
 use std::collections::HashMap;
 use std::fs::Permissions;
@@ -256,6 +257,8 @@ impl RemoteBridgeServer {
         let spawner = LocalControlBridge::handle(ctx).update(ctx, |_, ctx| ctx.spawner());
         agent::codex::server::live_on(runtime.handle().clone());
         push::start(runtime.handle(), spawner.clone());
+        // Varp: once a day, whether a new version is out (see `update`).
+        update::start(runtime.handle(), spawner.clone());
         // The phone's own way in (Varp; see `phone`).
         phone::start(runtime.handle(), spawner);
         log::info!("remote bridge started");
