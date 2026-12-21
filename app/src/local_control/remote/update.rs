@@ -28,8 +28,13 @@ const MANIFEST: &str = "https://getvarp.app/updates/mac.json";
 /// The public half of the key that signs it (raw Ed25519, base64). The private half is kept
 /// by the release script's user, never in the repository.
 const PUBLIC_KEY: &str = "p+BXUwGFYbZwCzhGSR9dXzM6nVpucwJzGTaN/SdYg24=";
-/// Where a download may point: the project's releases on GitHub.
-const DOWNLOADS: &str = "https://github.com/iherdt/varp-macos/releases/";
+/// Where a download may point: the project's releases on GitHub. The repository was
+/// called varp-macos until 1.0.2, and Varp 1.0.1 and 1.0.2 accept only that address, so
+/// the release keeps writing it (GitHub forwards it).
+const DOWNLOADS: [&str; 2] = [
+    "https://github.com/iherdt/varp/releases/",
+    "https://github.com/iherdt/varp-macos/releases/",
+];
 const FIRST_AFTER: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const ANSWERS_WITHIN: Duration = Duration::from_secs(20);
@@ -161,7 +166,7 @@ fn checked(file: &[u8], signature: &[u8]) -> Result<Available, String> {
     if parts(&manifest.version).is_none() {
         return Err("the version is not understood".to_owned());
     }
-    if !manifest.url.starts_with(DOWNLOADS) {
+    if !DOWNLOADS.iter().any(|downloads| manifest.url.starts_with(downloads)) {
         return Err("the download is not on the project's releases".to_owned());
     }
     Ok(Available {
