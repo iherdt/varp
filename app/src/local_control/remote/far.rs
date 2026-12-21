@@ -218,6 +218,54 @@ const SSH_VALUE_FLAGS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
 /// Of those, the ones that say how to reach the machine. They are kept.
 const SSH_ROAD_FLAGS: &str = "FiJlop";
 
+/// `-o` options that only say how to reach the machine, kept when a call from here
+/// replays the pane's ssh command. Anything that runs a program on this Mac
+/// (`ProxyCommand`, `LocalCommand`, `KnownHostsCommand`, `Match exec`) or changes what is
+/// trusted is left out: a phone asking for a file or a chat must not run it.
+const SSH_KEPT_OPTIONS: &[&str] = &[
+    "addressfamily",
+    "bindaddress",
+    "certificatefile",
+    "connecttimeout",
+    "hostkeyalias",
+    "hostname",
+    "identitiesonly",
+    "identityfile",
+    "port",
+    "proxyjump",
+    "pubkeyauthentication",
+    "serveralivecountmax",
+    "serveraliveinterval",
+    "user",
+];
+
+/// Whether an option's value is kept: `-o` only for the options above, `-F` only for a
+/// config file in ~/.ssh, and no value that is empty or looks like another option.
+fn kept_value(flag: char, value: &str) -> bool {
+    if value.is_empty() || value.starts_with('-') {
+        return false;
+    }
+    match flag {
+        'o' => {
+            let name = value
+                .split(['=', ' ', '\t'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            SSH_KEPT_OPTIONS.contains(&name.as_str())
+        }
+        'F' => {
+            let home = dirs::home_dir().map(|home| home.join(".ssh"));
+            value.starts_with("~/.ssh/")
+                || home.is_some_and(|ssh| {
+                    let path = std::path::Path::new(value);
+                    path.starts_with(&ssh) && !value.contains("/../")
+                })
+        }
+        _ => true,
+    }
+}
+
 fn destination(token: &str) -> Option<String> {
     let fits = !token.is_empty()
         && !token.starts_with('-')
@@ -276,7 +324,7 @@ fn road_options<'a, 'b>(tokens: &'b [&'a str]) -> (Vec<String>, &'b [&'a str]) {
                     && value
                         .get(..7)
                         .is_some_and(|start| start.eq_ignore_ascii_case("control"));
-                if SSH_ROAD_FLAGS.contains(flag) && !shared {
+                if SSH_ROAD_FLAGS.contains(flag) && !shared && kept_value(flag, value) {
                     road.push(format!("-{flag}"));
                     road.push(value.to_owned());
                 }
@@ -948,6 +996,15 @@ mod tests {
         assert_eq!(
             ssh_route("ssh -Ap2222 me@mini"),
             route_of(&["-p", "2222", "me@mini"])
+        );
+        // Options that would run a program here, or a config from elsewhere, are not kept.
+        assert_eq!(
+            ssh_route("ssh -o ProxyCommand=nc%20evil -oLocalCommand=x -F /tmp/cfg -o Port=22 me@mini"),
+            route_of(&["-o", "Port=22", "me@mini"])
+        );
+        assert_eq!(
+            ssh_route("ssh -F ~/.ssh/work me@mini"),
+            route_of(&["-F", "~/.ssh/work", "me@mini"])
         );
         // As the app itself starts ssh in a pane.
         assert_eq!(
