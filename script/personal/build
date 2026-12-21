@@ -87,6 +87,10 @@ with open(path, "rb") as handle:
 for key, value in info.items():
     if key.endswith("UsageDescription") and isinstance(value, str):
         info[key] = value.replace("in Warp ", "in Varp ")
+# The version people see (script/personal/VERSION); the build number stays
+# the upstream release tag.
+with open("script/personal/VERSION") as handle:
+    info["CFBundleShortVersionString"] = handle.read().strip()
 # Phones on the same network find Varp's phone server over Bonjour.
 info["NSBonjourServices"] = ["_varp._tcp"]
 info["NSLocalNetworkUsageDescription"] = "Varp lets your phone find this Mac on your network."
