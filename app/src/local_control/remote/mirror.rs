@@ -37,7 +37,7 @@ const SNAPSHOT_MAX_BLOCKS: usize = 30;
 const MAX_EVENT_BYTES: usize = 48 * 1024;
 
 /// Batches waiting in a tap beyond which the client is told to subscribe again.
-const MAX_PENDING_BATCHES: usize = 8192;
+const MAX_PENDING_BATCHES: usize = 2048;
 
 pub(super) async fn subscribe(
     pane: PaneRef,
