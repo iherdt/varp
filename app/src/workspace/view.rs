@@ -25165,6 +25165,27 @@ impl TypedActionView for Workspace {
                     );
                 }
             }
+            ReattachVerticalTabs => {
+                let views: Vec<_> = self
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| {
+                        let pane_group = tab.pane_group.as_ref(ctx);
+                        let pane_id = pane_group.focused_pane_id(ctx);
+                        pane_group.terminal_view_from_pane_id(pane_id, ctx)
+                    })
+                    .collect();
+                let count = crate::local_control::remote::layouts::reattach(views, ctx);
+                let window_id = ctx.window_id();
+                let toast = DismissibleToast::success(match count {
+                    0 => "No tab here is waiting to reattach".to_owned(),
+                    1 => "Reattached 1 tab".to_owned(),
+                    count => format!("Reattached {count} tabs"),
+                });
+                WorkspaceToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                    toast_stack.add_ephemeral_toast(toast, window_id, ctx);
+                });
+            }
             ShowVerticalTabsLayoutsFolder => {
                 let folder = crate::user_config::launch_configs_dir();
                 let _ = std::fs::create_dir_all(&folder);
