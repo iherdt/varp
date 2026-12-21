@@ -398,6 +398,10 @@ impl Files {
     }
 }
 
+/// The longest chain of sessions, each continuing the one before, that `chat.earlier`
+/// goes back through.
+const MOST_SESSIONS_BACK: usize = 64;
+
 /// `chat.earlier`: the part of the history that ends before the place
 /// `before`, which the answer to `chat.open` or to the last `chat.earlier`
 /// gave as `earlier`. Where a session's file begins with the summary of the
@@ -409,6 +413,11 @@ pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
     };
     let (items, earlier) = tokio::task::spawn_blocking(move || {
         let (back, before) = transcript::place_parts(before);
+        // A place a client made up must not walk a long (or circular) chain of sessions,
+        // each a read, and over ssh for a session on another machine.
+        if back > MOST_SESSIONS_BACK {
+            return Err(OpError::bad_request("before: not a place this conversation gave"));
+        }
         let file = source.file(back).ok_or_else(|| {
             OpError::new(
                 "unavailable",
