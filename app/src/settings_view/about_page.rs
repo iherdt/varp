@@ -18,12 +18,42 @@ use crate::workspace::WorkspaceAction;
 
 pub struct AboutPageView {
     page: PageType<Self>,
+    /// Redrawing while a look for a new version is under way.
+    ticking: bool,
+}
+
+/// Fork (Varp): the new version section.
+#[derive(Clone, Debug)]
+pub enum AboutPageAction {
+    CheckNow,
+    Download(String),
+    ToggleDailyCheck,
 }
 
 impl AboutPageView {
     pub fn new(_ctx: &mut ViewContext<AboutPageView>) -> Self {
         AboutPageView {
             page: PageType::new_monolith(AboutPageWidget::default(), None, false),
+            ticking: false,
+        }
+    }
+
+    fn tick(&mut self, ctx: &mut ViewContext<Self>) {
+        #[cfg(unix)]
+        {
+            use crate::local_control::remote::update;
+            if self.ticking || update::status() != update::Status::Checking {
+                return;
+            }
+            self.ticking = true;
+            ctx.spawn(
+                async { warpui::r#async::Timer::after(std::time::Duration::from_millis(400)).await },
+                |view, _, ctx| {
+                    view.ticking = false;
+                    ctx.notify();
+                    view.tick(ctx);
+                },
+            );
         }
     }
 }
@@ -32,7 +62,28 @@ impl Entity for AboutPageView {
     type Event = SettingsPageEvent;
 }
 impl TypedActionView for AboutPageView {
-    type Action = ();
+    type Action = AboutPageAction;
+
+    fn handle_action(&mut self, action: &Self::Action, ctx: &mut ViewContext<Self>) {
+        match action {
+            AboutPageAction::CheckNow => {
+                #[cfg(unix)]
+                crate::local_control::remote::update::check_now();
+                self.tick(ctx);
+            }
+            AboutPageAction::Download(url) => ctx.open_url(url),
+            AboutPageAction::ToggleDailyCheck => {
+                use ::settings::ToggleableSetting as _;
+                use warpui::SingletonEntity as _;
+                crate::settings::VarpUpdateSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    if let Err(error) = settings.check_for_new_versions.toggle_and_save_value(ctx) {
+                        log::warn!("the daily check setting was not saved: {error:#}");
+                    }
+                });
+            }
+        }
+        ctx.notify();
+    }
 }
 
 impl View for AboutPageView {
@@ -48,20 +99,23 @@ impl View for AboutPageView {
 #[derive(Default)]
 struct AboutPageWidget {
     copy_version_button_mouse_state: MouseStateHandle,
+    download: MouseStateHandle,
+    check_now: MouseStateHandle,
+    daily: warpui::ui_components::switch::SwitchStateHandle,
 }
 
 impl SettingsWidget for AboutPageWidget {
     type View = AboutPageView;
 
     fn search_terms(&self) -> &str {
-        "about warp version"
+        "about warp version update new version download"
     }
 
     fn render(
         &self,
         _view: &AboutPageView,
         appearance: &Appearance,
-        _app: &AppContext,
+        app: &AppContext,
     ) -> Box<dyn Element> {
         let theme = appearance.theme();
         let ui_builder = appearance.ui_builder();
@@ -143,9 +197,103 @@ impl SettingsWidget for AboutPageWidget {
                         .with_margin_top(8.)
                         .finish()
                 }))
+                .with_children(self.new_version(appearance, app))
                 .finish(),
         )
         .finish()
+    }
+}
+
+impl AboutPageWidget {
+    /// Fork (Varp): whether a new version is out, a way to look now, the download, and
+    /// the daily look on or off (see `local_control::remote::update`).
+    #[cfg(unix)]
+    fn new_version(&self, appearance: &Appearance, app: &AppContext) -> Option<Box<dyn Element>> {
+        use warpui::SingletonEntity as _;
+        use warpui::ui_components::button::ButtonVariant;
+
+        use crate::local_control::remote::update::{self, Status};
+
+        if ChannelState::has_warp_server() || update::own_version().is_none() {
+            return None;
+        }
+        let ui_builder = appearance.ui_builder();
+        let daily = *crate::settings::VarpUpdateSettings::as_ref(app).check_for_new_versions;
+        let status = update::status();
+        let said = match &status {
+            Status::Available(available) => format!("Varp {} is available.", available.version),
+            Status::Checking => "Looking for a new version\u{2026}".to_owned(),
+            Status::UpToDate(at) => format!(
+                "Varp is up to date (looked at {}).",
+                chrono::DateTime::<chrono::Local>::from(*at).format("%-I:%M %p")
+            ),
+            Status::Failed(error) => format!("Could not look for a new version: {error}."),
+            Status::NotChecked if daily => "Varp looks for a new version once a day.".to_owned(),
+            Status::NotChecked => "Varp does not look for new versions by itself.".to_owned(),
+        };
+        let button = |state: &MouseStateHandle, variant, label: &str, action: AboutPageAction| {
+            ui_builder
+                .button(variant, state.clone())
+                .with_text_label(label.to_owned())
+                .build()
+                .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+                .finish()
+        };
+        let mut buttons = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
+        if let Status::Available(available) = &status {
+            buttons.add_child(button(
+                &self.download,
+                ButtonVariant::Accent,
+                "Download",
+                AboutPageAction::Download(available.url.clone()),
+            ));
+        }
+        if status != Status::Checking {
+            buttons.add_child(
+                Container::new(button(
+                    &self.check_now,
+                    ButtonVariant::Secondary,
+                    "Check Now",
+                    AboutPageAction::CheckNow,
+                ))
+                .with_margin_left(if matches!(status, Status::Available(_)) { 8. } else { 0. })
+                .finish(),
+            );
+        }
+        let switch = ui_builder
+            .switch(self.daily.clone())
+            .check(daily)
+            .build()
+            .on_click(|ctx, _, _| ctx.dispatch_typed_action(AboutPageAction::ToggleDailyCheck))
+            .finish();
+        let daily_row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_child(switch)
+            .with_child(
+                Container::new(
+                    ui_builder
+                        .span("Look for a new version once a day (never installed by itself)".to_owned())
+                        .build()
+                        .finish(),
+                )
+                .with_padding_left(8.)
+                .finish(),
+            )
+            .finish();
+        Some(
+            Flex::column()
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(ui_builder.span(said).with_soft_wrap().build().finish())
+                .with_child(Container::new(buttons.finish()).with_margin_top(10.).finish())
+                .with_child(Container::new(daily_row).with_margin_top(12.).finish())
+                .finish(),
+        )
+        .map(|section| Container::new(section).with_margin_top(28.).finish())
+    }
+
+    #[cfg(not(unix))]
+    fn new_version(&self, _appearance: &Appearance, _app: &AppContext) -> Option<Box<dyn Element>> {
+        None
     }
 }
 
