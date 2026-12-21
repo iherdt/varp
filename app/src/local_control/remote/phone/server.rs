@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use russh::keys::PrivateKey;
@@ -13,8 +14,16 @@ use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use tokio::io::AsyncWriteExt as _;
 
 use super::store;
+use crate::local_control::remote::BridgeSpawner;
 
-pub async fn run(key: PrivateKey, folder: PathBuf, bridge_socket: PathBuf) {
+/// Phones that are not paired, signed in at once: more are turned away.
+const MOST_UNPAIRED: usize = 16;
+
+/// How long a phone that is not paired may stay connected: the three minutes of a code,
+/// the minute the person has after it, and some.
+const UNPAIRED_FOR: Duration = Duration::from_secs(5 * 60);
+
+pub async fn run(key: PrivateKey, folder: PathBuf, spawner: Option<BridgeSpawner>) {
     let host_blob = store::blob(key.public_key());
     let config = config(key);
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", super::PORT)).await {
@@ -27,9 +36,9 @@ pub async fn run(key: PrivateKey, folder: PathBuf, bridge_socket: PathBuf) {
         }
     };
     super::set_listening(Ok(super::PORT));
-    super::bonjour::announce(super::PORT, &super::mac_name(), &super::addresses());
+    super::bonjour::announce(super::PORT, &super::mac_name(), &super::lan_addresses());
     log::info!("phone server listening on port {}", super::PORT);
-    serve(config, host_blob, folder, bridge_socket, listener).await;
+    serve(config, host_blob, folder, spawner, listener).await;
 }
 
 fn config(key: PrivateKey) -> Arc<russh::server::Config> {
@@ -50,13 +59,14 @@ async fn serve(
     config: Arc<russh::server::Config>,
     host_blob: Vec<u8>,
     folder: PathBuf,
-    bridge_socket: PathBuf,
+    spawner: Option<BridgeSpawner>,
     listener: tokio::net::TcpListener,
 ) {
     let mut server = Server {
         folder,
-        bridge_socket,
+        spawner,
         host_blob,
+        unpaired: Arc::new(AtomicUsize::new(0)),
     };
     if let Err(error) = russh::server::Server::run_on_socket(&mut server, config, &listener).await {
         log::warn!("phone server stopped: {error}");
@@ -67,30 +77,65 @@ async fn serve(
 #[derive(Clone)]
 struct Server {
     folder: PathBuf,
-    bridge_socket: PathBuf,
+    /// Serves a paired phone's bridge; none in tests.
+    spawner: Option<BridgeSpawner>,
     host_blob: Vec<u8>,
+    /// Phones signed in that are not paired.
+    unpaired: Arc<AtomicUsize>,
 }
 
 impl russh::server::Server for Server {
     type Handler = Client;
 
-    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Client {
+    fn new_client(&mut self, peer: Option<std::net::SocketAddr>) -> Client {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Client {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
             server: self.clone(),
+            peer: peer.map(|peer| peer.ip()),
             phone: None,
-            paired: false,
+            counted: false,
+            live: false,
+            timed: false,
             channels: HashMap::new(),
         }
     }
 }
 
 struct Client {
+    id: u64,
     server: Server,
+    peer: Option<std::net::IpAddr>,
     /// The key the phone signed in with: its OpenSSH line and blob.
     phone: Option<(String, Vec<u8>)>,
-    /// Signed in with a paired key, not only to pair.
-    paired: bool,
+    /// Counted among the phones that are not paired.
+    counted: bool,
+    /// Listed among the connections of paired phones.
+    live: bool,
+    /// Will be let go when it is still not paired after `UNPAIRED_FOR`.
+    timed: bool,
     channels: HashMap<ChannelId, Channel<Msg>>,
+}
+
+impl Client {
+    /// Whether the key is paired now: asked again for every channel, so a phone removed
+    /// while connected gets nothing more.
+    fn paired(&self) -> bool {
+        self.phone
+            .as_ref()
+            .is_some_and(|(key, _)| store::is_paired(&self.server.folder, key))
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if self.counted {
+            self.server.unpaired.fetch_sub(1, Ordering::Relaxed);
+        }
+        if self.live {
+            super::drop_live(self.id);
+        }
+    }
 }
 
 impl russh::server::Handler for Client {
@@ -98,13 +143,21 @@ impl russh::server::Handler for Client {
 
     async fn auth_publickey(&mut self, _user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
         let line = store::line(key.public_key);
-        let paired = store::phones(&self.server.folder)
-            .iter()
-            .any(|phone| phone.key == line);
+        let paired = store::is_paired(&self.server.folder, &line);
         // A phone that is not paired gets in, but may only ask to pair
-        // (`start`): with the code while pairing is open, or as a phone that
-        // found the Mac nearby, which the person must still let in.
-        self.paired = paired;
+        // (`start`) while the person has pairing open, and ask whether it is paired.
+        // Only so many at once, each for a while.
+        if !paired && !self.counted {
+            if self.server.unpaired.fetch_add(1, Ordering::Relaxed) >= MOST_UNPAIRED {
+                self.server.unpaired.fetch_sub(1, Ordering::Relaxed);
+                log::info!("phone server: too many phones that are not paired; one turned away");
+                return Ok(Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                });
+            }
+            self.counted = true;
+        }
         self.phone = Some((line, store::blob(key.public_key)));
         Ok(Auth::Accept)
     }
@@ -115,11 +168,26 @@ impl russh::server::Handler for Client {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.paired
-            && let Some((key, _)) = &self.phone
-        {
-            super::add_live(key.clone(), session.handle());
-            store::seen(&self.server.folder, key);
+        let paired = self.paired();
+        if let Some((key, _)) = &self.phone {
+            if paired {
+                if !self.live {
+                    super::add_live(self.id, key.clone(), session.handle());
+                    self.live = true;
+                }
+                store::seen(&self.server.folder, key);
+            } else if !self.timed {
+                self.timed = true;
+                let (handle, folder, key) = (session.handle(), self.server.folder.clone(), key.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(UNPAIRED_FOR).await;
+                    if !store::is_paired(&folder, &key) {
+                        let _ = handle
+                            .disconnect(russh::Disconnect::ByApplication, "not paired".into(), "en".into())
+                            .await;
+                    }
+                });
+            }
         }
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
@@ -144,12 +212,14 @@ impl Client {
         let pairing = command
             .as_deref()
             .is_some_and(|command| command.starts_with("pair ") || command.starts_with("pair-nearby") || command.starts_with("pair-code "));
+        let paired = self.paired();
         if pairing {
             session.channel_success(id)?;
             let host_blob = self.server.host_blob.clone();
             let command = command.unwrap_or_default();
+            let peer = self.peer;
             tokio::spawn(async move {
-                let answer = super::pair(&command, key, blob, host_blob).await;
+                let answer = super::pair(&command, key, blob, host_blob, peer).await;
                 log::info!("pairing: answering the phone: {answer}");
                 let mut stream = channel.into_stream();
                 let written = stream.write_all(format!("{answer}\n").as_bytes()).await;
@@ -162,7 +232,6 @@ impl Client {
             // The phone asks whether it is still paired: so it can say so when
             // the phone was removed here.
             session.channel_success(id)?;
-            let paired = self.paired;
             tokio::spawn(async move {
                 let mut stream = channel.into_stream();
                 let answer = if paired {
@@ -175,7 +244,7 @@ impl Client {
             });
             return Ok(());
         }
-        if !self.paired {
+        if !paired {
             return session.channel_failure(id);
         }
         if command.as_deref() == Some("unpair") {
@@ -192,14 +261,17 @@ impl Client {
             return Ok(());
         }
         // Whatever the command, a paired phone gets the bridge: what
-        // `nc -U <socket>` gave it behind Remote Login.
+        // `nc -U <socket>` gave it behind Remote Login, served here with the phone's key.
+        let Some(spawner) = self.server.spawner.clone() else {
+            return session.channel_failure(id);
+        };
         session.channel_success(id)?;
-        let socket = self.server.bridge_socket.clone();
         tokio::spawn(async move {
             let mut stream = channel.into_stream();
-            match tokio::net::UnixStream::connect(&socket).await {
-                Ok(mut bridge) => {
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut bridge).await;
+            match tokio::net::UnixStream::pair() {
+                Ok((mut ours, theirs)) => {
+                    tokio::spawn(crate::local_control::remote::serve_phone(theirs, spawner, key));
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut ours).await;
                 }
                 Err(error) => log::warn!("phone server: bridge not reached: {error}"),
             }
@@ -242,7 +314,7 @@ mod tests {
         let config = config(key);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("address").port();
-        tokio::spawn(serve(config, host_blob, folder.clone(), folder.join("none.sock"), listener));
+        tokio::spawn(serve(config, host_blob, folder.clone(), None, listener));
 
         let invite = super::super::open_pairing().expect("pairing opens");
         let phone = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[9; 32])));
@@ -316,8 +388,9 @@ mod tests {
         .await;
         assert!(heard.contains("\"ok\":true"), "check heard {heard:?}");
 
-        // With pairing closed, another phone that found the Mac nearby gets in
-        // and asks; it is let in when the person clicks its code.
+        // Another phone that found the Mac nearby gets in, but may only ask whether it is
+        // paired and, while pairing is open, ask to pair; it is let in when the person
+        // clicks its code.
         assert!(super::super::snapshot().invite.is_none(), "pairing is closed");
         let other = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])));
         let mut session = russh::client::connect(Arc::new(russh::client::Config::default()), ("127.0.0.1", port), TrustAny)
@@ -359,6 +432,21 @@ mod tests {
         assert_eq!(refused, Ok(true), "an unpaired phone reached the bridge");
         let mut channel = session.channel_open_session().await.expect("session");
         channel.exec(true, "pair-nearby aVBob25l").await.expect("exec");
+        let mut heard = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => heard.push_str(&String::from_utf8_lossy(&data)),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(heard.contains("\"closed\""), "nearby with pairing closed heard {heard:?}");
+        super::super::open_pairing().expect("pairing opens");
+        let mut channel = session.channel_open_session().await.expect("session");
+        channel.exec(true, "pair-nearby aVBob25l").await.expect("exec");
         tokio::spawn(async {
             loop {
                 let code = super::super::state().request.as_ref().map(|request| request.code.clone());
@@ -391,10 +479,10 @@ mod tests {
         assert_eq!(digits.len(), 6);
         let wrong = if digits == "000000" { "111111" } else { "000000" };
         for _ in 0..4 {
-            let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone()).await;
+            let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone(), None).await;
             assert!(answer.contains("\"code\""), "wrong code answered {answer}");
         }
-        let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone()).await;
+        let answer = super::super::pair(&format!("pair-code {wrong} VGVzdA"), "k".into(), vec![1], host_blob.clone(), None).await;
         assert!(answer.contains("\"closed\""), "fifth wrong code answered {answer}");
         assert!(super::super::snapshot().invite.is_none(), "five wrong codes close pairing");
         super::super::open_pairing().expect("pairing opens again");
@@ -414,11 +502,25 @@ mod tests {
             "ssh-ed25519 AAAATYPED".into(),
             vec![2],
             host_blob.clone(),
+            None,
         )
         .await;
         assert!(answer.contains("\"ok\":true"), "typed code answered {answer}");
         assert_eq!(store::phones(&folder).len(), 3);
         assert!(super::super::snapshot().invite.is_none(), "the code is used up");
+
+        // From outside this Mac's networks, a phone nearby is not heard, pairing open or not.
+        super::super::open_pairing().expect("pairing opens");
+        let answer = super::super::pair(
+            "pair-nearby aVBob25l",
+            "ssh-ed25519 AAAAFAR".into(),
+            vec![3],
+            host_blob.clone(),
+            Some("203.0.113.9".parse().expect("an address")),
+        )
+        .await;
+        assert!(answer.contains("\"closed\""), "a far phone nearby answered {answer}");
+        super::super::close_pairing();
     }
 
     /// For the phone's own test (VarpTests `PairingServerTests`): a server on port 18278 with a
@@ -436,7 +538,7 @@ mod tests {
         let key = store::host_key(&folder).expect("host key");
         let host_blob = store::blob(key.public_key());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:18278").await.expect("bind");
-        tokio::spawn(serve(config(key), host_blob, folder.clone(), folder.join("none.sock"), listener));
+        tokio::spawn(serve(config(key), host_blob, folder.clone(), None, listener));
         let invite = super::super::open_pairing().expect("pairing opens");
         // The short code next to it, for the phone's typed-code test.
         let typed = super::super::snapshot().typed.expect("a short code");
