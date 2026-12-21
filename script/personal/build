@@ -33,10 +33,13 @@ RELEASE_TAG="$(TZ=UTC git log -1 --date='format-local:v0.%Y.%m.%d.%H.%M.stable_0
 
 # Sign with one fixed identity. A changing or ad-hoc signature makes macOS ask
 # again for the keychain and for privacy permissions, so fail instead of
-# falling back.
-SIGNING_IDENTITY="${WARP_SIGNING_IDENTITY:-$(security find-identity -p codesigning -v | awk '/Apple Development/ {print $2; exit}')}"
+# falling back. The Developer ID of Varp's team (W6UZ377VJR), as the release
+# (script/personal/release) is signed: a build then replaces a released app
+# without the keychain asking again. Without that identity, Apple Development.
+SIGNING_IDENTITY="${WARP_SIGNING_IDENTITY:-$(security find-identity -p codesigning -v | awk '/Developer ID Application/ && /\(W6UZ377VJR\)/ {print $2; exit}')}"
+SIGNING_IDENTITY="${SIGNING_IDENTITY:-$(security find-identity -p codesigning -v | awk '/Apple Development/ {print $2; exit}')}"
 if [[ -z "$SIGNING_IDENTITY" ]]; then
-  echo "No Apple Development signing identity found; set WARP_SIGNING_IDENTITY." >&2
+  echo "No Developer ID Application or Apple Development signing identity found; set WARP_SIGNING_IDENTITY." >&2
   exit 1
 fi
 
