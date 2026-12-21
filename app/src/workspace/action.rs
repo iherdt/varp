@@ -404,6 +404,9 @@ pub enum WorkspaceAction {
     OpenVerticalTabsLayout(String),
     /// Fork: shows the folder saved layouts live in.
     ShowVerticalTabsLayoutsFolder,
+    /// Fork: runs the last command again in this window's tabs whose session went on
+    /// elsewhere (tmux detached them, or their connection ended).
+    ReattachVerticalTabs,
     SetVerticalTabsArrangement(VerticalTabsArrangement),
     SetVerticalTabsSessionsOnly(bool),
     /// Folds or unfolds a section of such an arrangement, by its id.
@@ -1118,6 +1121,7 @@ impl WorkspaceAction {
             | SaveVerticalTabsLayout
             | OpenVerticalTabsLayout(_)
             | ShowVerticalTabsLayoutsFolder
+            | ReattachVerticalTabs
             | SetVerticalTabsArrangement(_)
             | SetVerticalTabsSessionsOnly(_)
             | ToggleVerticalTabsSection(_)
