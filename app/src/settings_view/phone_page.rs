@@ -34,8 +34,8 @@ pub enum PhonePageAction {
     Stop,
     Copy,
     /// One of the offered codes was clicked.
-    Pick(String),
-    Deny,
+    Pick(u64, String),
+    Deny(u64),
     /// Rename was clicked for the phone with this key: its name becomes a text field.
     Rename(String),
     SaveName,
@@ -143,8 +143,8 @@ impl TypedActionView for PhonePageView {
                     *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(invite.text());
                 }
             }
-            PhonePageAction::Pick(choice) => phone::pick(choice),
-            PhonePageAction::Deny => phone::deny(),
+            PhonePageAction::Pick(round, choice) => phone::pick(*round, choice),
+            PhonePageAction::Deny(round) => phone::deny(*round),
             PhonePageAction::Rename(key) => {
                 let name = phone::phones()
                     .into_iter()
@@ -423,13 +423,13 @@ impl SettingsWidget for PhoneWidget {
                         })
                         .build()
                         .on_click({
-                            let choice = choice.clone();
-                            move |ctx, _, _| ctx.dispatch_typed_action(PhonePageAction::Pick(choice.clone()))
+                            let (choice, round) = (choice.clone(), asking.round);
+                            move |ctx, _, _| ctx.dispatch_typed_action(PhonePageAction::Pick(round, choice.clone()))
                         })
                         .finish()
                 })
                 .collect();
-            buttons.push(self.button(appearance, ButtonVariant::Secondary, &self.deny, "Deny", PhonePageAction::Deny));
+            buttons.push(self.button(appearance, ButtonVariant::Secondary, &self.deny, "Deny", PhonePageAction::Deny(asking.round)));
             block.add_child(Container::new(Self::row(buttons)).with_margin_top(12.).finish());
             block.finish()
         } else if let Some(invite) = &snapshot.invite {

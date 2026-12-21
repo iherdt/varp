@@ -260,7 +260,11 @@ pub(crate) fn left_session(line: &str) -> bool {
     }
     (line.starts_with("Connection to ")
         && (line.ends_with(" closed.") || line.ends_with(" closed by remote host.")))
-        || line.contains("Broken pipe")
+        // ssh's own words when the connection broke, not any program's SIGPIPE: a
+        // `deploy | head` that ends with "Broken pipe" is not run again.
+        || line.starts_with("client_loop: send disconnect: Broken pipe")
+        || line.starts_with("packet_write_wait: Connection to ")
+        || line.starts_with("Write failed: Broken pipe")
         || line.starts_with("mosh: Last contact")
 }
 
@@ -414,6 +418,8 @@ mod tests {
         assert!(left_session("Connection to ilmini closed by remote host."));
         assert!(!left_session("[exited]"));
         assert!(!left_session("done"));
+        assert!(left_session("client_loop: send disconnect: Broken pipe"));
+        assert!(!left_session("deploy.sh: line 3: echo: write error: Broken pipe"));
         assert!(!left_session(""));
     }
 

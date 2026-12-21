@@ -37,6 +37,8 @@ pub struct Request {
     pub choices: Vec<String>,
     /// Another phone asked with the same code while this one waited.
     pub contested: bool,
+    /// Which request this is: a click meant for an earlier one does not answer it.
+    round: u64,
     answer: Option<oneshot::Sender<Answer>>,
 }
 
@@ -55,6 +57,8 @@ pub struct Asking {
     pub name: String,
     pub choices: Vec<String>,
     pub contested: bool,
+    /// Passed back with the click.
+    pub round: u64,
 }
 
 #[derive(Default)]
@@ -76,13 +80,23 @@ struct State {
     /// one was tried: after `TYPED_TRIES` pairing closes.
     typed: Option<String>,
     typed_misses: u8,
+    /// Wrong short codes by address: one address that keeps guessing is no longer heard,
+    /// without closing pairing for the person's own phone.
+    misses_by: Vec<(Option<std::net::IpAddr>, u8)>,
+    /// Counts pairings opened and requests made; the pairing open now and the requests
+    /// carry their number, so a request that ends late never closes a newer pairing.
+    round: u64,
+    invite_round: u64,
     /// What to type on a phone on another network: this Mac's VPN addresses, each
     /// with its name when the VPN's DNS has one. Looked up after pairing opens.
     away: Vec<String>,
 }
 
-/// Wrong short codes before pairing closes: one in 200,000 to guess it.
-const TYPED_TRIES: u8 = 5;
+/// Wrong short codes before pairing closes: one in 100,000 to guess it.
+const TYPED_TRIES: u8 = 10;
+
+/// Wrong short codes one address may type while pairing is open.
+const TYPED_TRIES_EACH: u8 = 3;
 
 /// How long phones found on the network are refused after one was turned away.
 const NEARBY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -137,6 +151,7 @@ pub fn snapshot() -> Snapshot {
                 name: request.name.clone(),
                 choices: request.choices.clone(),
                 contested: request.contested,
+                round: request.round,
             }),
         listening: state.listening.clone(),
     }
@@ -235,8 +250,11 @@ pub fn open_pairing() -> Result<Invite, String> {
     let mut state = state();
     answer_locked(&mut state, Answer::Deny);
     state.invite = Some(invite.clone());
+    state.round += 1;
+    state.invite_round = state.round;
     state.typed = invite::new_typed_code();
     state.typed_misses = 0;
+    state.misses_by.clear();
     state.away = Vec::new();
     drop(state);
     // A name lookup can take a moment: off the main thread.
@@ -262,16 +280,19 @@ pub fn close_pairing() {
     state.invite = None;
 }
 
-/// The person turned the waiting phone away.
-pub fn deny() {
-    answer_locked(&mut state(), Answer::Deny);
+/// The person turned the waiting phone away (the request `round`).
+pub fn deny(round: u64) {
+    let mut state = state();
+    if state.request.as_ref().is_some_and(|request| request.round == round) {
+        answer_locked(&mut state, Answer::Deny);
+    }
 }
 
-/// The person clicked one of the offered codes: the phone is let in only if
-/// it is the one the phone shows.
-pub fn pick(choice: &str) {
+/// The person clicked one of the offered codes of request `round`: the phone is let in
+/// only if it is the one the phone shows.
+pub fn pick(round: u64, choice: &str) {
     let mut state = state();
-    let Some(request) = state.request.as_ref() else {
+    let Some(request) = state.request.as_ref().filter(|request| request.round == round) else {
         return;
     };
     let answer = if same(choice.as_bytes(), request.code.as_bytes()) {
@@ -396,7 +417,7 @@ async fn pair(
     } else {
         return fail("request");
     };
-    let (receiver, expires) = {
+    let (receiver, expires, round, opened) = {
         let mut state = state();
         let expires = {
             // A phone that found the Mac nearby has no code: it is heard only while the
@@ -421,8 +442,20 @@ async fn pair(
             }
             let expires = invite.expires;
             if let Some(digits) = &typed {
+                let peer_misses = state
+                    .misses_by
+                    .iter()
+                    .find(|(by, _)| *by == peer)
+                    .map_or(0, |(_, misses)| *misses);
+                if peer_misses >= TYPED_TRIES_EACH {
+                    return fail("closed");
+                }
                 let right = state.typed.as_deref().is_some_and(|code| same(code.as_bytes(), digits.as_bytes()));
                 if !right {
+                    match state.misses_by.iter_mut().find(|(by, _)| *by == peer) {
+                        Some((_, misses)) => *misses += 1,
+                        None => state.misses_by.push((peer, 1)),
+                    }
                     state.typed_misses += 1;
                     log::info!("pairing: a wrong short code was typed ({} of {TYPED_TRIES})", state.typed_misses);
                     if state.typed_misses >= TYPED_TRIES {
@@ -444,14 +477,17 @@ async fn pair(
         }
         let (sender, receiver) = oneshot::channel();
         let code = invite::code(&host_blob, &phone_blob, &token);
+        state.round += 1;
+        let round = state.round;
         state.request = Some(Request {
             name: name.clone(),
             choices: choices(&code, random_u32),
             code,
             contested: false,
+            round,
             answer: Some(sender),
         });
-        (receiver, expires)
+        (receiver, expires, round, state.invite_round)
     };
     log::info!("pairing: \u{201c}{name}\u{201d} showed the code and waits");
     notice::tell(notice::Notice::Asking(name.clone()));
@@ -466,9 +502,15 @@ async fn pair(
     };
     {
         // Any answer ends pairing: the code is used up.
+        // Only this request, and the pairing it came in on: the person may have opened
+        // pairing again meanwhile, and another phone may be asking.
         let mut state = state();
-        state.request = None;
-        state.invite = None;
+        if state.request.as_ref().is_some_and(|request| request.round == round) {
+            state.request = None;
+        }
+        if state.invite_round == opened {
+            state.invite = None;
+        }
         if nearby && answer != Answer::Allow {
             state.nearby_refused = Some(std::time::Instant::now());
         }
