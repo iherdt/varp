@@ -131,7 +131,7 @@ jobs:
         shell: pwsh
         run: |
           $v = Get-Content script/personal/VERSION
-          $f = "script/windows/Output/Varp-$v-x64-setup.exe"
+          $f = "script/personal/windows/Output/Varp-$v-x64-setup.exe"
           if (-not (Test-Path $f)) { Write-Error "no $f"; exit 1 }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $f dist/
