@@ -52,6 +52,11 @@ pub(super) struct Device {
     pub muted: Vec<String>,
     #[serde(default)]
     pub last: Option<Last>,
+    /// The key of the paired phone that registered it (its SSH key, as phones.json has
+    /// it): removing that phone removes this. None for registrations made before 1.0 or
+    /// through the socket on this Mac.
+    #[serde(default)]
+    pub phone: Option<String>,
 }
 
 impl Device {
@@ -105,6 +110,7 @@ impl Device {
                 .map(str::to_owned)
                 .collect(),
             last: None,
+            phone: None,
         };
         found.key().ok_or("key: 32 bytes in base64")?;
         Ok(found)
@@ -217,6 +223,28 @@ pub(super) fn put(mut device: Device) -> bool {
     }
     keep(devices);
     true
+}
+
+/// Forgets the phones for notifications that the paired phone with this key registered,
+/// and, when no phone is paired any more, those whose phone is not known. Their ids.
+pub(super) fn forget_phone(phone: &str, none_left: bool) -> Vec<String> {
+    let mut known = known();
+    let devices = known.get_or_insert_with(Vec::new);
+    let mut gone = Vec::new();
+    devices.retain(|device| {
+        let goes = match &device.phone {
+            Some(owner) => owner == phone,
+            None => none_left,
+        };
+        if goes {
+            gone.push(device.device.clone());
+        }
+        !goes
+    });
+    if !gone.is_empty() {
+        keep(devices);
+    }
+    gone
 }
 
 pub(super) fn remove(device: &str) -> bool {
