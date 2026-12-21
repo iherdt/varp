@@ -134,8 +134,8 @@ impl SettingsWidget for AboutPageWidget {
                     let tag = varp_version().map_or_else(|| "personal".to_owned(), |version| format!("v{version}"));
                     ui_builder
                         .span(format!(
-                            "Free software under the GNU Affero General Public License v3. \
-                             Source: github.com/iherdt/varp-macos/tree/{tag}. \
+                            "Free software under the GNU Affero General Public License v3, \
+                             provided with no warranty. Source: github.com/iherdt/varp-macos/tree/{tag}. \
                              Licences of the parts it uses: THIRD_PARTY_LICENSES.txt in the app."
                         ))
                         .with_soft_wrap()
