@@ -6,7 +6,7 @@
 name: Varp platforms
 
 on:
-  # Pushing the branch varp-platforms runs a check of both (until the workflow is on
+  # Pushing the branch varp-platforms builds the packages of both (until the workflow is on
   # personal, where it can be started by hand).
   push:
     branches: [varp-platforms]
@@ -55,24 +55,24 @@ jobs:
         with:
           target_os: linux
           is_self_hosted: false
-          install_release_deps: ${{ inputs.mode == 'bundle' }}
+          install_release_deps: ${{ (inputs.mode || 'bundle') == 'bundle' }}
       - name: gcc 10 (aws-lc-rs)
         run: |
           sudo apt-get install -y gcc-10 g++-10
           sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-10 60 --slave /usr/bin/g++ g++ /usr/bin/g++-10
       - name: Install linuxdeploy
-        if: ${{ inputs.mode == 'bundle' }}
+        if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         run: script/linux/install_linuxdeploy
       - name: Varp's names and artwork
         run: ./script/personal/brand apply
       - name: Check
-        if: ${{ inputs.mode == 'check' }}
+        if: ${{ (inputs.mode || 'bundle') == 'check' }}
         run: script/linux/bundle --check-only --channel oss
       - name: Bundle
-        if: ${{ inputs.mode == 'bundle' }}
+        if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         run: script/linux/bundle --channel oss --packages appimage,deb,rpm
       - name: Keep the packages
-        if: ${{ inputs.mode == 'bundle' }}
+        if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         uses: actions/upload-artifact@v4
         with:
           name: varp-linux-${{ matrix.arch }}
@@ -95,20 +95,20 @@ jobs:
         with:
           target_os: windows
           is_self_hosted: false
-          install_release_deps: ${{ inputs.mode == 'bundle' }}
+          install_release_deps: ${{ (inputs.mode || 'bundle') == 'bundle' }}
       - name: Varp's names and artwork
         shell: bash
         run: ./script/personal/brand apply
       - name: Check
-        if: ${{ inputs.mode == 'check' }}
+        if: ${{ (inputs.mode || 'bundle') == 'check' }}
         shell: pwsh
         run: ./script/windows/bundle.ps1 -CHANNEL oss -CHECK_ONLY
       - name: Bundle
-        if: ${{ inputs.mode == 'bundle' }}
+        if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         shell: pwsh
         run: ./script/windows/bundle.ps1 -CHANNEL oss
       - name: Keep the installer
-        if: ${{ inputs.mode == 'bundle' }}
+        if: ${{ (inputs.mode || 'bundle') == 'bundle' }}
         uses: actions/upload-artifact@v4
         with:
           name: varp-windows-x64
