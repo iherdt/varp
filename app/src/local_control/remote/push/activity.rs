@@ -119,6 +119,8 @@ pub(super) struct Activity {
     feed: Option<far::Feed>,
     /// When opening that copy last failed.
     far_failed: u64,
+    /// The key of the paired phone that handed it over: removing that phone ends it.
+    phone: Option<String>,
 }
 
 /// What is to be told to one activity.
@@ -191,6 +193,7 @@ fn kept() -> Vec<Activity> {
                 ended: false,
                 feed: None,
                 far_failed: 0,
+                phone: text("phone"),
             })
         })
         .collect()
@@ -214,6 +217,7 @@ fn keep(all: &[Activity]) {
                 "worked": activity.worked,
                 "key": activity.key.as_ref().map(|key| base64::engine::general_purpose::STANDARD.encode(key)),
                 "name": activity.name,
+                "phone": activity.phone,
             })
         })
         .collect();
@@ -271,7 +275,7 @@ fn short(id: &str) -> &str {
 /// phone for that session. Answers `{"here": …}`: whether the session runs on
 /// this Mac. One that does not is not taken: the phone hands it to the Mac it
 /// runs on.
-pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
+pub(super) fn op(args: &Value, now: u64, here: bool, phone: Option<&str>) -> Result<Value, String> {
     let device = args["device"]
         .as_str()
         .filter(|device| devices::is_id(device))
@@ -328,6 +332,7 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
         ended: false,
         feed: None,
         far_failed: 0,
+        phone: phone.map(str::to_owned),
     });
     if let (Some(before), Some(new)) = (before.filter(|before| !before.ended), all.last_mut()) {
         new.progress = before.progress;
@@ -340,11 +345,14 @@ pub(super) fn op(args: &Value, now: u64, here: bool) -> Result<Value, String> {
     Ok(json!({ "here": true }))
 }
 
-/// Forgets every activity of these phones: they were removed.
-pub(super) fn forget(devices: &[String]) {
+/// Forgets every activity of these phones for notifications, and every activity the
+/// removed paired phone `phone` started: it was removed.
+pub(super) fn forget(devices: &[String], phone: &str) {
     let mut all = activities();
     let before = all.len();
-    all.retain(|activity| !devices.contains(&activity.device));
+    all.retain(|activity| {
+        !devices.contains(&activity.device) && activity.phone.as_deref() != Some(phone)
+    });
     if all.len() != before {
         keep(&all);
     }
@@ -640,6 +648,7 @@ mod tests {
             ended: false,
             feed: None,
             far_failed: 0,
+            phone: None,
         }
     }
 
@@ -707,14 +716,20 @@ mod tests {
     fn a_phone_hands_over_an_activity_and_takes_it_back() {
         let args = json!({ "device": "phone-x", "session": "s-9",
             "relay": "https://push.example/", "address": "v1.abc", "expires": 9_000_000u64 });
-        assert_eq!(op(&args, 1_000, false).expect("answered"), json!({ "here": false }));
+        assert_eq!(op(&args, 1_000, false, None).expect("answered"), json!({ "here": false }));
         assert!(!covers("phone-x", "s-9"));
-        op(&args, 1_000, true).expect("taken");
+        op(&args, 1_000, true, None).expect("taken");
         assert!(covers("phone-x", "s-9"));
         assert!(!covers("phone-y", "s-9"));
         assert!(op(&json!({ "device": "phone-x", "session": "s-9", "relay": "file:///x",
-            "address": "v1.abc", "expires": 1 }), 1_000, true).is_err());
-        op(&json!({ "device": "phone-x", "session": "s-9", "address": null }), 1_000, true).expect("forgotten");
+            "address": "v1.abc", "expires": 1 }), 1_000, true, None).is_err());
+        op(&json!({ "device": "phone-x", "session": "s-9", "address": null }), 1_000, true, None).expect("forgotten");
+        assert!(!covers("phone-x", "s-9"));
+        // Handed over by a paired phone, ended when that phone is removed, also when it
+        // has no registration for notifications.
+        op(&args, 1_000, true, Some("ssh-ed25519 AAAAPHONE")).expect("taken");
+        assert!(covers("phone-x", "s-9"));
+        forget(&[], "ssh-ed25519 AAAAPHONE");
         assert!(!covers("phone-x", "s-9"));
     }
 }

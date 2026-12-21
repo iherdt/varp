@@ -65,8 +65,8 @@ pub struct Asking {
 struct State {
     invite: Option<Invite>,
     request: Option<Request>,
-    /// Connections of paired phones: their number, the phone's key, and the handle that
-    /// ends them. A connection takes itself out when it ends.
+    /// Every signed-in connection: its number, the phone's key, and the handle that ends
+    /// it. A connection takes itself out when it ends.
     live: Vec<(u64, String, russh::server::Handle)>,
     /// The server, while Remote Control is on.
     server: Option<tokio::task::AbortHandle>,
