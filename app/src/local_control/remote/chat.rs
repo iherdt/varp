@@ -183,7 +183,7 @@ pub(super) async fn open(
             (Target::Pane(_), None) => return Err(OpError::not_found("the pane is gone")),
         };
         let path = transcript::session_file(&home, &id)
-            .ok_or_else(|| OpError::not_found("that session has no file on this Mac"))?;
+            .ok_or_else(|| OpError::not_found("that session has no file on this computer"))?;
         let history = transcript::history(&path, Lines::Claude, Places::Own).map_err(unreadable)?;
         let session = path
             .file_stem()

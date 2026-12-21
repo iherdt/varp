@@ -167,7 +167,7 @@ fn begin(name: &str) -> Result<Upload, OpError> {
     if kept_bytes(&dir) > MAX_KEPT_BYTES {
         return Err(OpError::new(
             "unavailable",
-            "the files sent to this Mac take 1 GB already; they are removed after a while",
+            "the files sent to this computer take 1 GB already; they are removed after a while",
         ));
     }
 
