@@ -17,6 +17,10 @@ OUT="${3:?folder for the disk image}"
 APP="$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")"
 mkdir -p "$OUT" && OUT="$(cd "$OUT" && pwd)"
 : "${ASC_KEY_ID:?}" "${ASC_ISSUER_ID:?}" "${ASC_PRIVATE_KEY_PATH:?}"
+# The key that signs the version file the app reads to tell of a new version (Ed25519,
+# PEM; its public half is in app/src/local_control/remote/update.rs).
+UPDATE_KEY="${VARP_UPDATE_KEY:-$HOME/.config/varp/update-signing-key.pem}"
+[[ -r "$UPDATE_KEY" ]] || { echo "No update signing key at $UPDATE_KEY." >&2; exit 1; }
 KEY="${ASC_PRIVATE_KEY_PATH/#\~/$HOME}"
 cd "$(dirname "$0")/../.."
 WANTED="$(tr -d '[:space:]' < script/personal/VERSION)"
@@ -129,6 +133,15 @@ xcrun stapler staple "$DMG"
 xcrun stapler validate "$DMG"
 spctl --assess --type open --context context:primary-signature -v "$DMG"
 (cd "$OUT" && shasum -a 256 "$(basename "$DMG")" | tee "$(basename "$DMG").sha256")
+
+# The version file for getvarp.app/updates/ (mac.json and its signature mac.json.sig):
+# Varp 1.0.1 and later read it once a day and show "Varp VERSION is available".
+# Published by copying both into the website's updates/ folder.
+printf '{"version":"%s","url":"https://github.com/iherdt/varp-macos/releases/tag/v%s"}' "$VERSION" "$VERSION" > "$OUT/mac.json"
+openssl pkeyutl -sign -inkey "$UPDATE_KEY" -rawin -in "$OUT/mac.json" | base64 > "$OUT/mac.json.sig"
+[[ "$(wc -c < "$OUT/mac.json.sig")" -gt 80 ]] || fail "the version file was not signed (openssl with Ed25519 needed)"
+echo "Version file: $OUT/mac.json (+ .sig), for website/updates/"
+
 if ! git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null; then
   echo "Tag the source: git tag v$VERSION $COMMIT && git push origin v$VERSION"
 fi
