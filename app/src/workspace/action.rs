@@ -396,6 +396,14 @@ pub enum WorkspaceAction {
     /// Fork: opens or closes the menu that says which tabs the vertical tabs
     /// panel lists and how it groups them.
     ToggleVerticalTabsFilterPopup,
+    /// Fork: opens or closes the Layouts menu next to the filter button.
+    ToggleVerticalTabsLayoutsPopup,
+    /// Fork: saves this window's tabs as a layout (a launch configuration).
+    SaveVerticalTabsLayout,
+    /// Fork: opens a saved layout, by its name, in a new window.
+    OpenVerticalTabsLayout(String),
+    /// Fork: shows the folder saved layouts live in.
+    ShowVerticalTabsLayoutsFolder,
     SetVerticalTabsArrangement(VerticalTabsArrangement),
     SetVerticalTabsSessionsOnly(bool),
     /// Folds or unfolds a section of such an arrangement, by its id.
@@ -1106,6 +1114,10 @@ impl WorkspaceAction {
             | OpenCodeReviewPanel(..)
             | ToggleVerticalTabsSettingsPopup
             | ToggleVerticalTabsFilterPopup
+            | ToggleVerticalTabsLayoutsPopup
+            | SaveVerticalTabsLayout
+            | OpenVerticalTabsLayout(_)
+            | ShowVerticalTabsLayoutsFolder
             | SetVerticalTabsArrangement(_)
             | SetVerticalTabsSessionsOnly(_)
             | ToggleVerticalTabsSection(_)
