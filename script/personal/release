@@ -20,8 +20,27 @@ WANTED="$(tr -d '[:space:]' < script/personal/VERSION)"
 [[ "$VERSION" == "$WANTED" ]] || { echo "Version $VERSION is not script/personal/VERSION ($WANTED)." >&2; exit 1; }
 ENTITLEMENTS="$PWD/script/personal/Entitlements.plist"
 
-IDENTITY="${VARP_RELEASE_IDENTITY:-$(security find-identity -p codesigning -v | awk -F'"' '/Developer ID Application/ {print $2; exit}')}"
-[[ -n "$IDENTITY" ]] || { echo "No Developer ID Application identity in the keychain." >&2; exit 1; }
+# Signed only by Varp's own team.
+TEAM="W6UZ377VJR"
+IDENTITY="${VARP_RELEASE_IDENTITY:-$(security find-identity -p codesigning -v | awk -F'"' -v team="($TEAM)" '/Developer ID Application/ && index($2, team) {print $2; exit}')}"
+[[ -n "$IDENTITY" && "$IDENTITY" == *"($TEAM)"* ]] || { echo "No Developer ID Application identity of team $TEAM in the keychain." >&2; exit 1; }
+
+# The app must be what script/personal/build makes, not the bundler's first copy.
+fail() { echo "Not a Varp build: $*" >&2; exit 1; }
+INFO="$APP/Contents/Info.plist"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO")" == "app.getvarp.mac" ]] || fail "bundle id"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO")" == "$VERSION" ]] || fail "version is not $VERSION"
+/usr/libexec/PlistBuddy -c 'Print :NSBonjourServices' "$INFO" | grep -q '_varp._tcp' || fail "no Bonjour service"
+[[ -x "$APP/Contents/Resources/bin/varpctrl" ]] || fail "no varpctrl"
+[[ ! -e "$APP/Contents/Resources/bin/warpctrl" && ! -e "$APP/Contents/Resources/bin/oz" ]] || fail "warpctrl or oz is still in it"
+[[ -s "$APP/Contents/Resources/THIRD_PARTY_LICENSES.txt" ]] || fail "no THIRD_PARTY_LICENSES.txt (cargo-about missing at build)"
+[[ -f "$APP/Contents/Resources/LICENSE-AGPL" ]] || fail "no LICENSE-AGPL"
+EXE="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO")"
+[[ "$(lipo -archs "$EXE")" == "arm64" ]] || fail "not an Apple silicon build only ($(lipo -archs "$EXE"))"
+! grep -q "$HOME" "$EXE" || fail "the builder's home folder is in the binary"
+! grep -qE 'AIza[0-9A-Za-z_-]{30}' "$EXE" || fail "a Firebase key is in the binary"
+COMMIT="$(git rev-parse HEAD)"
+[[ -z "$(git status --porcelain --untracked-files=no)" ]] || fail "the source folder has changes: the release must match a commit"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/varp-release.XXXXXX")"
 trap '/bin/rm -rf "$WORK"' EXIT
@@ -32,11 +51,12 @@ ditto "$APP" "$STAGED"
 # The version people see; the build number stays the build's release tag.
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGED/Contents/Info.plist"
 
-# Inside out: every nested piece of code first, then the app, each with the
-# hardened runtime and a secure timestamp, as notarization requires.
-while IFS= read -r -d '' item; do
+# Inside out: every nested piece of code first, deepest first, then the app, each
+# with the hardened runtime and a secure timestamp, as notarization requires.
+while IFS= read -r item; do
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
-done < <(find "$STAGED/Contents" \( -name '*.dylib' -o -name '*.framework' -o -name '*.bundle' -o -name '*.xpc' \) -prune -print0)
+done < <(find "$STAGED/Contents" \( -name '*.dylib' -o -name '*.framework' -o -name '*.bundle' -o -name '*.xpc' \
+  -o -name '*.plugin' -o -name '*.docktileplugin' -o -name '*.appex' \) -print | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2-)
 while IFS= read -r -d '' item; do
   [[ "$item" == "$STAGED/Contents/MacOS/"* ]] && continue
   file -b "$item" | grep -q 'Mach-O' || continue
@@ -49,6 +69,7 @@ done
 codesign --force --options runtime --timestamp --sign "$IDENTITY" \
   --entitlements "$ENTITLEMENTS" "$STAGED"
 codesign --verify --deep --strict "$STAGED"
+codesign -dvv "$STAGED" 2>&1 | grep -q "TeamIdentifier=$TEAM" || fail "signed by another team"
 
 notarize() {
   xcrun notarytool submit "$1" --key "$KEY" --key-id "$ASC_KEY_ID" \
@@ -59,13 +80,29 @@ notarize() {
 ditto -c -k --keepParent "$STAGED" "$WORK/Varp.zip"
 notarize "$WORK/Varp.zip"
 xcrun stapler staple "$STAGED"
+xcrun stapler validate "$STAGED"
+spctl --assess --type execute -v "$STAGED"
 
 ln -s /Applications "$WORK/image/Applications"
-DMG="$OUT/Varp-$VERSION.dmg"
+cp LICENSE-AGPL "$WORK/image/LICENSE.txt"
+cp "$STAGED/Contents/Resources/THIRD_PARTY_LICENSES.txt" "$WORK/image/"
+cat > "$WORK/image/Source code.txt" <<TXT
+Varp $VERSION for Mac is free software under the GNU Affero General Public License v3
+(LICENSE.txt). It is a fork of Warp (github.com/warpdotdev/warp).
+
+The source of this version:
+https://github.com/iherdt/varp-macos/tree/v$VERSION
+(commit $COMMIT)
+TXT
+DMG="$OUT/Varp-$VERSION-arm64.dmg"
 /bin/rm -f "$DMG"
 hdiutil create -quiet -volname "Varp" -srcfolder "$WORK/image" -fs HFS+ -format UDZO -ov "$DMG"
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 notarize "$DMG"
 xcrun stapler staple "$DMG"
+xcrun stapler validate "$DMG"
 spctl --assess --type open --context context:primary-signature -v "$DMG"
-shasum -a 256 "$DMG"
+(cd "$OUT" && shasum -a 256 "$(basename "$DMG")" | tee "$(basename "$DMG").sha256")
+if ! git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null; then
+  echo "Tag the source: git tag v$VERSION $COMMIT && git push origin v$VERSION"
+fi
