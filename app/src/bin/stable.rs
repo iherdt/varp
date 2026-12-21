@@ -41,6 +41,8 @@ fn no_server() -> WarpServerConfig {
 }
 
 fn main() -> Result<()> {
+    // Varp collects no usage data: nothing is recorded, kept or sent.
+    warpui::telemetry::turn_off();
     // The build does not enable `release_bundle` (that would switch on
     // autoupdate, which would try to install stock releases over this build),
     // so the flags that ship in stable are enabled here, minus the ones that
@@ -66,7 +68,7 @@ fn main() -> Result<()> {
             Channel::Stable,
             ChannelConfig {
                 app_id: AppId::new(APP_ID.0, APP_ID.1, APP_ID.2),
-                logfile_name: "warp.log".into(),
+                logfile_name: "varp.log".into(),
                 server_config: no_server(),
                 oz_config: OzConfig {
                     oz_root_url: NO_SERVER.into(),

@@ -72,6 +72,18 @@ pub fn create_event(
     )
 }
 
+/// Set by an app that collects nothing (Varp): no event is recorded, kept or sent.
+static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns telemetry off for good in this process.
+pub fn turn_off() {
+    OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn off() -> bool {
+    OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn record_event(
     user_id: Option<String>,
     anonymous_id: String,
@@ -80,6 +92,9 @@ pub fn record_event(
     contains_ugc: bool,
     timestamp: DateTime<Utc>,
 ) {
+    if off() {
+        return;
+    }
     let mut telemetry = TELEMETRY.lock();
     telemetry.record_event(
         user_id,
@@ -92,6 +107,9 @@ pub fn record_event(
 }
 
 pub fn record_identify_user_event(user_id: String, anonymous_id: String, timestamp: DateTime<Utc>) {
+    if off() {
+        return;
+    }
     let mut telemetry = TELEMETRY.lock();
     telemetry.record_identify_user_event(user_id, anonymous_id, timestamp);
 }
@@ -103,6 +121,9 @@ pub fn record_app_active_event(
     anonymous_id: String,
     timestamp: DateTime<Utc>,
 ) {
+    if off() {
+        return;
+    }
     let mut telemetry = TELEMETRY.lock();
     telemetry.record_app_active(user_id, anonymous_id, timestamp);
 }

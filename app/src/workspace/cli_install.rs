@@ -206,6 +206,10 @@ fn uninstall_symlink(target: &Path, command_name: &str) -> Result<()> {
 /// the `oz`-prefixed invocation name to print CLI help rather than launch the
 /// GUI when no subcommand is provided.
 pub fn install_oz() -> Result<()> {
+    // Varp has no Oz: its cloud agents are Warp's.
+    if !ChannelState::has_warp_server() {
+        return Err(anyhow!("Varp has no Oz command."));
+    }
     let oz_path = oz_install_target_path();
     let current_binary =
         std::env::current_exe().context("Failed to get current executable path")?;
