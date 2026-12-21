@@ -61,8 +61,8 @@ fn default_settings() -> LocalControlSettings {
 }
 
 #[test]
-fn default_mode_is_enabled_on_every_channel() {
-    // Varp: the phone bridge needs local control, so it is on unless the user turns it off.
+fn default_mode_is_disabled_on_every_channel() {
+    // Varp 1.0: Scripting is off until the person turns it on; phones do not need it.
     for channel in [
         Channel::Dev,
         Channel::Local,
@@ -73,8 +73,8 @@ fn default_mode_is_enabled_on_every_channel() {
     ] {
         assert_eq!(
             default_mode_for_channel(channel),
-            LocalControlMode::Enabled,
-            "{channel} must start with local control on"
+            LocalControlMode::Disabled,
+            "{channel} must start with local control off"
         );
     }
 }
