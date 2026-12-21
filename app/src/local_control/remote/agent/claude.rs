@@ -456,7 +456,9 @@ fn model_name(id: &str) -> Option<String> {
     let version: Vec<&str> = parts
         .take_while(|part| part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit()))
         .collect();
-    let mut name = family[..1].to_uppercase() + &family[1..];
+    // By characters, not bytes: a model id is text from a file and may be anything.
+    let mut letters = family.chars();
+    let mut name = letters.next()?.to_uppercase().collect::<String>() + letters.as_str();
     if !version.is_empty() {
         name.push(' ');
         name.push_str(&version.join("."));
