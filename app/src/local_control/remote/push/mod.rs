@@ -103,7 +103,7 @@ pub(super) async fn op(op: &str, args: &Value, phone: Option<&str>) -> OpResult 
             if !put.unwrap_or(false) {
                 return Err(OpError::new(
                     "push_failed",
-                    "too many phones are registered with this Mac",
+                    "too many phones are registered with this computer",
                 ));
             }
             Ok(json!({ "host": ops::gethostname() }))
@@ -181,9 +181,9 @@ pub(super) fn forget_phone(phone: &str, none_left: bool) {
 /// phone was just paired with it, so that a phone nobody meant to add does
 /// not go unnoticed.
 pub(super) fn paired(phone: &str) {
-    let host = ops::gethostname().unwrap_or_else(|| "this Mac".to_owned());
+    let host = ops::gethostname().unwrap_or_else(|| "this computer".to_owned());
     let text = format!(
-        "\u{201c}{phone}\u{201d} can now control {host}. Not you? In Varp on the Mac, open Settings \u{203a} Remote Control and remove it."
+        "\u{201c}{phone}\u{201d} can now control {host}. Not you? In Varp on {host}, open Settings \u{203a} Remote Control and remove it."
     );
     tokio::spawn(async move {
         let all = tokio::task::spawn_blocking(devices::all).await.unwrap_or_default();

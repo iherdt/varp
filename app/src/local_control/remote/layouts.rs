@@ -99,7 +99,7 @@ fn launch_config_from_args_in(args: &Value, home: &Path) -> Result<LaunchConfig,
         });
     }
     Ok(LaunchConfig {
-        name: text(args, "name").unwrap_or_else(|| "From another Mac".to_owned()),
+        name: text(args, "name").unwrap_or_else(|| "From another computer".to_owned()),
         active_window_index: Some(0),
         windows: vec![WindowTemplate {
             active_tab_index: Some(0),
