@@ -1,9 +1,12 @@
 //! What the phone server keeps in `~/.varp/remote/`: its host key and the
 //! phones that were paired with this Mac. Both files are the owner's only.
 
+use std::collections::HashSet;
 use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use russh::keys::ssh_key::LineEnding;
@@ -46,19 +49,67 @@ fn ensure(folder: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(folder, Permissions::from_mode(0o700))
 }
 
-/// Writes next to the file and renames, mode 600.
+/// Every change of phones.json goes through this lock, so that two changes at once (a phone
+/// connecting while it is removed in Settings) cannot undo each other.
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The keys of the paired phones, as phones.json last said: asked on every sign-in and
+/// every new channel, so it is kept in memory and dropped whenever the file is written.
+static KEYS: Mutex<Option<(PathBuf, HashSet<String>)>> = Mutex::new(None);
+
+/// Whether the key is a paired phone's, now.
+pub fn is_paired(folder: &Path, key: &str) -> bool {
+    let mut cache = KEYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.as_ref().is_none_or(|(cached, _)| cached != folder) {
+        let keys = phones(folder).into_iter().map(|phone| phone.key).collect();
+        *cache = Some((folder.to_path_buf(), keys));
+    }
+    cache.as_ref().is_some_and(|(_, keys)| keys.contains(key))
+}
+
+fn forget_keys() {
+    *KEYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Writes a new file of its own next to the target (mode 600 from the start, a name no one
+/// can guess), flushes it to disk and renames it over the target.
 fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let staged = path.with_extension("new");
-    std::fs::write(&staged, bytes)?;
-    std::fs::set_permissions(&staged, Permissions::from_mode(0o600))?;
-    std::fs::rename(staged, path)
+    let mut suffix = [0u8; 8];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut suffix);
+    let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+    let staged = path.with_extension(format!("new-{suffix}"));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&staged, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    forget_keys();
+    result
 }
 
 /// The host key, made on first use.
 pub fn host_key(folder: &Path) -> Result<PrivateKey, String> {
     let path = folder.join("host_key");
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        return PrivateKey::from_openssh(text).map_err(|err| format!("read host key: {err}"));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => return PrivateKey::from_openssh(text).map_err(|err| format!("read host key: {err}")),
+        // Only a missing key is made anew: any other error would change the key the
+        // paired phones know this Mac by.
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("read host key: {error}"));
+        }
+        Err(_) => {}
     }
     ensure(folder).map_err(|err| format!("create {}: {err}", folder.display()))?;
     let mut seed = [0u8; 32];
@@ -70,6 +121,22 @@ pub fn host_key(folder: &Path) -> Result<PrivateKey, String> {
         .map_err(|err| format!("write host key: {err}"))?;
     write(&path, text.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))?;
     Ok(key)
+}
+
+/// Whether phones may connect: the person's choice in Settings > Remote Control. Before it
+/// was made: on when a phone is paired (a Mac that had phones before 1.0 keeps working),
+/// otherwise off.
+pub fn enabled(folder: &Path) -> bool {
+    match std::fs::read_to_string(folder.join("enabled")) {
+        Ok(text) => text.trim() == "on",
+        Err(_) => !phones(folder).is_empty(),
+    }
+}
+
+pub fn set_enabled(folder: &Path, on: bool) -> Result<(), String> {
+    ensure(folder).map_err(|err| format!("create {}: {err}", folder.display()))?;
+    let path = folder.join("enabled");
+    write(&path, if on { b"on\n" } else { b"off\n" }).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 /// The key's public blob, as SSH sends it.
@@ -100,6 +167,7 @@ pub fn save_phones(folder: &Path, phones: &[Phone]) -> Result<(), String> {
 
 /// Adds the phone, or gives a phone that pairs again its new name and date.
 pub fn add(folder: &Path, key: &str, name: &str) -> Result<(), String> {
+    let _lock = lock();
     let mut all = phones(folder);
     let now = now();
     match all.iter_mut().find(|phone| phone.key == key) {
@@ -143,6 +211,7 @@ pub fn rename(folder: &Path, key: &str, name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("the name is empty".to_owned());
     }
+    let _lock = lock();
     let mut all = phones(folder);
     let phone = all.iter_mut().find(|phone| phone.key == key).ok_or("no such phone")?;
     phone.name = name;
@@ -150,6 +219,7 @@ pub fn rename(folder: &Path, key: &str, name: &str) -> Result<(), String> {
 }
 
 pub fn remove(folder: &Path, key: &str) -> Result<(), String> {
+    let _lock = lock();
     let mut all = phones(folder);
     all.retain(|phone| phone.key != key);
     save_phones(folder, &all)
@@ -157,6 +227,7 @@ pub fn remove(folder: &Path, key: &str) -> Result<(), String> {
 
 /// Notes that a phone connected; written at most once a minute per phone.
 pub fn seen(folder: &Path, key: &str) {
+    let _lock = lock();
     let mut all = phones(folder);
     let now = now();
     let Some(phone) = all.iter_mut().find(|phone| phone.key == key) else {
@@ -206,7 +277,18 @@ mod tests {
         assert!(rename(&folder, "ecdsa-sha2-nistp256 NONE", "X").is_err());
         rename(&folder, "ecdsa-sha2-nistp256 AAAA1", &"x".repeat(60)).unwrap();
         assert_eq!(phones(&folder)[0].name.len(), 40);
+        assert!(is_paired(&folder, "ecdsa-sha2-nistp256 AAAA1"));
         remove(&folder, "ecdsa-sha2-nistp256 AAAA1").unwrap();
         assert_eq!(phones(&folder).len(), 1);
+        // The cache follows the file at once.
+        assert!(!is_paired(&folder, "ecdsa-sha2-nistp256 AAAA1"));
+        assert!(is_paired(&folder, "ecdsa-sha2-nistp256 AAAA2"));
+        // A phone seen after it was removed does not come back.
+        seen(&folder, "ecdsa-sha2-nistp256 AAAA1");
+        assert!(!is_paired(&folder, "ecdsa-sha2-nistp256 AAAA1"));
+        // No staged files are left behind.
+        let left: Vec<_> = std::fs::read_dir(&folder).unwrap().filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".new")).collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

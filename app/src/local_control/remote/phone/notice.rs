@@ -1,7 +1,7 @@
-//! What the person at the Mac is told about pairing, wherever they are: a
-//! phone that waits for the answer opens Settings > Remote Control in the front
-//! window, and both that and a phone that was let in are also said in a
-//! notification of the system.
+//! What the person at the Mac is told about pairing, wherever they are: a phone that
+//! waits for the answer, and one that was let in, are said in a notification of the
+//! system. Nothing is opened on its own: pairing is open only while the person has
+//! Settings > Remote Control in front of them.
 
 use std::sync::OnceLock;
 
@@ -49,14 +49,14 @@ fn show(notice: Notice, ctx: &mut ModelContext<LocalControlBridge>) {
         Notice::Asking(name) => (
             "A phone wants to pair".to_owned(),
             format!(
-                "\u{201c}{name}\u{201d} shows a code. Click the same code in Varp, Settings \u{203a} Phone."
+                "\u{201c}{name}\u{201d} shows a code. Click the same code in Varp, Settings \u{203a} Remote Control."
             ),
-            true,
+            false,
         ),
         Notice::Paired(name) => (
             "Phone paired".to_owned(),
             format!(
-                "\u{201c}{name}\u{201d} can now control this Mac. You can remove it in Settings \u{203a} Phone."
+                "\u{201c}{name}\u{201d} can now control this Mac. You can remove it in Settings \u{203a} Remote Control."
             ),
             false,
         ),
