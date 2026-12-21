@@ -42,8 +42,8 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -206,8 +206,28 @@ pub(super) fn route(
     ssh_route(&args_of(named("ssh")?)?)
 }
 
-/// The command line of a process, as `ps` shows it.
+/// How long the command line of a process is taken as known. Looked up for
+/// every far pane with every look (every few seconds, for some hundred panes),
+/// while the command line of an `ssh` or `mosh-client` does not change.
+const ARGS_KNOWN: Duration = Duration::from_secs(120);
+
+/// The command line of a process, as `ps` shows it. Kept a while by process id.
 pub(super) fn args_of(pid: u32) -> Option<String> {
+    static KNOWN: Mutex<Vec<(u32, Instant, String)>> = Mutex::new(Vec::new());
+    if let Ok(mut known) = KNOWN.lock() {
+        known.retain(|(_, at, _)| at.elapsed() < ARGS_KNOWN);
+        if let Some((_, _, args)) = known.iter().find(|(known, _, _)| *known == pid) {
+            return Some(args.clone());
+        }
+    }
+    let args = args_now(pid)?;
+    if let Ok(mut known) = KNOWN.lock() {
+        known.push((pid, Instant::now(), args.clone()));
+    }
+    Some(args)
+}
+
+fn args_now(pid: u32) -> Option<String> {
     let output = Command::new("/bin/ps")
         .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
         .output()
@@ -412,12 +432,25 @@ fn ssh_with(route: &Route, script: &str, options: &[&str]) -> Command {
 /// Takes away the copies an earlier run of the app left behind (it quit or was updated
 /// while a copy was open): the ones whose process is gone.
 fn sweep_left(folder: &Path) {
-    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
     let own = std::process::id();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("varp-far-")) else { continue };
-        let Some(pid) = rest.split('-').nth(1).and_then(|pid| pid.parse::<u32>().ok()) else { continue };
+        let Some(rest) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("varp-far-"))
+        else {
+            continue;
+        };
+        let Some(pid) = rest
+            .split('-')
+            .nth(1)
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
         if pid == own || pid == 0 {
             continue;
         }
@@ -485,28 +518,62 @@ const SESSIONS_FRESH: Duration = Duration::from_secs(4);
 /// new attempt with every look.
 const SESSIONS_AWAY: Duration = Duration::from_secs(30);
 
+/// How long a list that is no longer fresh still answers, while a newer one
+/// is asked for meanwhile: a look (and the phone waiting on it) never waits
+/// for the far machine once it answered.
+const SESSIONS_STALE: Duration = Duration::from_secs(60);
+
+/// What is known of a far machine's sessions: when asked, the answer, and
+/// whether a newer list is being asked for now.
+type KnownSessions = Vec<(Route, Instant, Option<Vec<Record>>, bool)>;
+static KNOWN_SESSIONS: Mutex<KnownSessions> = Mutex::new(Vec::new());
+
 /// The sessions that run on the far machine. `None` when it does not answer.
 /// Asked once for many panes, and again at the earliest after
-/// [`SESSIONS_FRESH`].
+/// [`SESSIONS_FRESH`]: then the list before answers, up to [`SESSIONS_STALE`],
+/// while a thread asks for the new one.
 pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
-    static KNOWN: Mutex<Vec<(Route, Instant, Option<Vec<Record>>)>> = Mutex::new(Vec::new());
-    if let Ok(mut known) = KNOWN.lock() {
-        known.retain(|(_, at, records)| at.elapsed() < fresh_for(records.is_some()));
-        if let Some((_, _, records)) = known.iter().find(|(at, _, _)| at == route) {
-            return records.clone();
+    if let Ok(mut known) = KNOWN_SESSIONS.lock() {
+        known.retain(|(_, at, records, asking)| {
+            *asking
+                || at.elapsed()
+                    < if records.is_some() {
+                        SESSIONS_STALE
+                    } else {
+                        SESSIONS_AWAY
+                    }
+        });
+        if let Some(entry) = known.iter_mut().find(|(at, _, _, _)| at == route) {
+            if entry.1.elapsed() >= fresh_for(entry.2.is_some()) && !entry.3 {
+                entry.3 = true;
+                let route = route.clone();
+                std::thread::spawn(move || {
+                    let records = list_sessions(&route);
+                    if let Ok(mut known) = KNOWN_SESSIONS.lock() {
+                        known.retain(|(at, _, _, _)| *at != route);
+                        known.push((route, Instant::now(), records, false));
+                    }
+                });
+            }
+            return entry.2.clone();
         }
     }
+    let records = list_sessions(route);
+    if let Ok(mut known) = KNOWN_SESSIONS.lock() {
+        known.retain(|(at, _, _, _)| at != route);
+        known.push((route.clone(), Instant::now(), records.clone(), false));
+    }
+    records
+}
+
+fn list_sessions(route: &Route) -> Option<Vec<Record>> {
     // A list that takes long says nothing about the kept connection, over
     // which a conversation may be followed: it is left as it is.
-    let records = reach(route, false, |options, timeout| {
+    reach(route, false, |options, timeout| {
         printed(ssh_with(route, LIST, options), timeout).ok_or(Missing::Machine)
     })
     .ok()
-    .map(|listing| running(&listing));
-    if let Ok(mut known) = KNOWN.lock() {
-        known.push((route.clone(), Instant::now(), records.clone()));
-    }
-    records
+    .map(|listing| running(&listing))
 }
 
 /// Prints, for each of the newest conversations kept on the far machine, a
@@ -1022,7 +1089,9 @@ mod tests {
         );
         // Options that would run a program here, or a config from elsewhere, are not kept.
         assert_eq!(
-            ssh_route("ssh -o ProxyCommand=nc%20evil -oLocalCommand=x -F /tmp/cfg -o Port=22 me@mini"),
+            ssh_route(
+                "ssh -o ProxyCommand=nc%20evil -oLocalCommand=x -F /tmp/cfg -o Port=22 me@mini"
+            ),
             route_of(&["-o", "Port=22", "me@mini"])
         );
         assert_eq!(
@@ -1416,11 +1485,9 @@ mod tests {
             assert!(Instant::now() < deadline, "the first line did not arrive");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            std::fs::read(&path)
-                .unwrap()
-                .ends_with(b"}\n{\"n\":\"first\"}\n")
-        );
+        assert!(std::fs::read(&path)
+            .unwrap()
+            .ends_with(b"}\n{\"n\":\"first\"}\n"));
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);
