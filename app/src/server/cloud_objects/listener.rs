@@ -232,6 +232,11 @@ impl Listener {
     }
 
     fn start_listener(&mut self, ctx: &mut ModelContext<Self>) {
+        // Fork (Varp): no Warp servers, so nothing to listen to (it only failed and logged
+        // an error at every launch).
+        if !warp_core::channel::ChannelState::has_warp_server() {
+            return;
+        }
         if !self.should_subscribe_to_updates {
             self.should_subscribe_to_updates = true;
             self.get_warp_drive_updates(ctx);
