@@ -72,7 +72,7 @@ impl SettingsWidget for AboutPageWidget {
             "bundled/svg/warp-logo-with-dark-title.svg"
         };
 
-        let version = ChannelState::app_version().unwrap_or("v#.##.###");
+        let version = shown_version();
 
         let version_text = ui_builder
             .span(version.to_string())
@@ -160,4 +160,27 @@ impl From<ViewHandle<AboutPageView>> for SettingsPageViewHandle {
     fn from(view_handle: ViewHandle<AboutPageView>) -> Self {
         SettingsPageViewHandle::About(view_handle)
     }
+}
+
+/// Varp's own version (script/personal/VERSION, written into the bundle by the build), then
+/// the upstream Warp release it is built from. Read once.
+fn shown_version() -> &'static str {
+    static SHOWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SHOWN.get_or_init(|| {
+        let upstream = ChannelState::app_version().unwrap_or("v#.##.###");
+        match varp_version() {
+            Some(varp) => format!("Version {varp} (from Warp {upstream})"),
+            None => upstream.to_owned(),
+        }
+    })
+}
+
+/// The version in the app bundle's Info.plist (`CFBundleShortVersionString`), when the app
+/// runs from a bundle.
+fn varp_version() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let info = exe.parent()?.parent()?.join("Info.plist");
+    let value: plist::Value = plist::from_file(info).ok()?;
+    let version = value.as_dictionary()?.get("CFBundleShortVersionString")?.as_string()?;
+    (!version.is_empty()).then(|| version.to_owned())
 }
