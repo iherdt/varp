@@ -6,7 +6,9 @@
 //! 1. In tmux, in a pane with a command of its own (`zsh -ic "work api"`): tmux runs that command
 //!    again, when it is known to bring back this very conversation.
 //! 2. In tmux, in a pane that `claude` itself was started in: tmux runs `claude --resume` there.
-//! 3. At a shell, in tmux or not: `claude --resume` is typed at its prompt.
+//! 3. In a window of screen that `claude` itself was started in: screen runs `claude --resume`
+//!    there. (On this computer.)
+//! 4. At a shell, in tmux and screen or not: `claude --resume` is typed at its prompt.
 //!
 //! What is done outside the pane is done by small scripts, the same ones on this computer and on
 //! the one the pane is connected to. No single quote may stand in them (see `far::ssh_with`).
@@ -17,6 +19,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use super::super::super::keeper::Look;
+use super::super::super::keeper::screen::{Window, window_of};
 use super::super::super::sessions::Record;
 use super::super::super::{OpError, far, transcript};
 use super::super::screen::{Pane, Question, Screen};
@@ -38,7 +42,10 @@ const LOOK: &str = r##"
     ask() { "$b" -S "$s" display-message -p -t "$t" "$1" 2>/dev/null; };
     root=; [ -n "$t" ] && [ -n "$s" ] && [ -n "$b" ] && root=$(ask "#{pane_pid}");
     q=$p; in=;
-    while [ "${q:-0}" -gt 1 ]; do [ "$q" = "$root" ] && in=1; q=$(up "$q"); done;
+    while [ "${q:-0}" -gt 1 ]; do
+        [ "$q" = "$root" ] && in=1;
+        case "$(ps -o tty= -p "$q" 2>/dev/null)" in *[0-9]*) q=$(up "$q");; *) break;; esac;
+    done;
     u=$(up $p);
     echo "args=$(ps -o args= -p $p | tr "\n" " ")";
     echo "parent=$u";
@@ -118,6 +125,31 @@ const IN_TMUX: &str = r##"
     done;
     echo silent; finish
 "##;
+
+/// A window of screen whose program ends stays (`on`), or closes with it as before (`off`). The two
+/// keys are Control-A and Control-R: with `zombie`, screen takes them for closing such a window and
+/// for running its command again. It is one setting for the whole session.
+const HOLD_WINDOW: &str = r##"
+    if [ @HOLD@ = on ]; then set -- "$(printf "\001\022")"; else set -- @ZOMBIE@; fi;
+    SCREENDIR="@SDIR@" "@SCREEN@" -S "@SNAME@" -X zombie "$@" > /dev/null 2>&1 && echo held;
+    exit 0
+"##;
+
+/// [`AGAIN`] in a window of screen. It is not told another command, so it is closed, and one with
+/// the same number takes its place. Meanwhile a third one keeps the session. It all goes in one
+/// message, which screen does in one go.
+const IN_SCREEN: &str = r##"
+    i=0; while kill -0 @ROOT@ 2>/dev/null && [ $i -lt 75 ]; do i=$((i+1)); sleep 0.2; done;
+    back || SCREENDIR="@SDIR@" "@SCREEN@" -S "@SNAME@" -p @N@ -X eval
+        "screen -t varp-hold /bin/sleep 9" "select @N@" "kill" "chdir \"@CWD@\""
+        "screen -t claude @N@ @COMMAND@" "select varp-hold" "kill" "select @N@"
+        "chdir \"@STARTS@\"" "zombie @ZOMBIE@" > /dev/null 2>&1;
+    i=0;
+    while [ $i -lt 300 ]; do back && exit 0; i=$((i+1)); sleep 0.3; done;
+    echo silent
+"##;
+/// What Apple's screen takes in one message is cut off beyond this.
+const LONGEST_MESSAGE: usize = 900;
 
 /// [`AGAIN`] at a shell, up to its prompt.
 const TO_PROMPT: &str = r##"
@@ -214,6 +246,8 @@ struct Stands {
     start: String,
     /// The program's search path. Empty when it is not known, or would not go into a script.
     path: String,
+    /// The window of screen that the program was started in.
+    window: Option<Window>,
 }
 
 impl Stands {
@@ -266,6 +300,8 @@ enum Way {
     Own,
     /// tmux runs this in the pane.
     Command(String),
+    /// screen runs this in the window.
+    InWindow(String, Window),
     /// This is typed at the shell above it.
     Typed(String),
 }
@@ -307,6 +343,12 @@ impl Settings {
 }
 
 fn way(stands: &Stands, id: &str, name: &str, now: &Settings) -> Result<Way, String> {
+    // First what is certain: a pane that was started with a command of its own may have come to
+    // a prompt since (`exec zsh`, or a shell that tmux is told to start), and that command would
+    // bring back the shell alone.
+    if is_shell_at_prompt(&stands.above) {
+        return resume_command(&stands.args, id, now).map(Way::Typed);
+    }
     // As tmux prints it: in double quotes when it has blanks.
     let start = stands.start.trim().trim_matches('"');
     if stands.tmux.is_some() && !start.is_empty() {
@@ -325,10 +367,41 @@ fn way(stands: &Stands, id: &str, name: &str, now: &Settings) -> Result<Way, Str
             ),
         };
     }
-    if is_shell_at_prompt(&stands.above) {
-        return resume_command(&stands.args, id, now).map(Way::Typed);
+    if let Some(window) = &stands.window {
+        // No shell reads it there.
+        let command = resume_command(&stands.args, id, now)?.replace('\\', "");
+        return Ok(Way::InWindow(command, window.clone()));
     }
     Err("it was started by a program or a script".to_owned())
+}
+
+/// What [`IN_SCREEN`] and [`HOLD_WINDOW`] need filled in. An error when it does not fit into what
+/// screen reads: then nothing is touched.
+fn message_for(
+    command: &str,
+    window: &Window,
+    cwd: &str,
+) -> Result<Vec<(&'static str, String)>, OpError> {
+    let values = vec![
+        ("@SCREEN@", window.program.clone()),
+        ("@SDIR@", window.folder.clone()),
+        ("@SNAME@", window.session.clone()),
+        ("@N@", window.number.clone()),
+        ("@ROOT@", window.root.to_string()),
+        ("@CWD@", cwd.to_owned()),
+        ("@STARTS@", window.starts_in.clone()),
+        ("@COMMAND@", command.to_owned()),
+        ("@ZOMBIE@", window.zombie.clone()),
+    ];
+    // Blanks may stand in a folder, and nothing that a shell or screen would read as more.
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@,:=~[] ".contains(c);
+    let fits = values.iter().all(|(_, value)| value.chars().all(plain));
+    let length: usize = values.iter().map(|(_, value)| value.len()).sum();
+    if !fits || length > LONGEST_MESSAGE - 250 || cwd.is_empty() {
+        let why = "it runs in screen, which cannot be told to start it again here";
+        return Err(OpError::new("unsupported", why));
+    }
+    Ok(values)
 }
 
 /// `claude`, with options or without, and nothing after it.
@@ -381,10 +454,26 @@ fn is_shell_at_prompt(command: &str) -> bool {
     let shell = words
         .next()
         .and_then(|word| word.trim_start_matches('-').rsplit('/').next());
-    matches!(
+    if !matches!(
         shell,
         Some("zsh" | "bash" | "fish" | "sh" | "dash" | "ksh" | "nu")
-    ) && words.all(|word| word.starts_with('-') && !word.trim_start_matches('-').contains('c'))
+    ) {
+        return false;
+    }
+    while let Some(word) = words.next() {
+        match word.strip_prefix("--") {
+            // `--norc`, `--login`
+            Some(option) => {
+                if matches!(option, "rcfile" | "init-file") {
+                    words.next();
+                }
+            }
+            // `-c`, also among others: `-ic`
+            None if word.starts_with('-') && !word.contains('c') => {}
+            None => return false,
+        }
+    }
+    true
 }
 
 /// What resumes the conversation `id` with the options its program was started with. An option
@@ -576,6 +665,10 @@ pub(in super::super) async fn restart(
     if wish.one_of_all && record.update.is_none() {
         return Ok(json!({ "version": record.version }));
     }
+    if record.job.is_some() {
+        let why = "Claude Code runs it in the background, and takes it to a new version by itself";
+        return Err(OpError::new("unsupported", why));
+    }
     let before = settings(found).await;
     if wish.one_of_all
         && before
@@ -602,7 +695,12 @@ pub(in super::super) async fn restart(
         .run(script(LOOK, &known), LOOK_TIMEOUT)
         .await
         .ok_or_else(|| OpError::new("unavailable", "the session's computer did not answer"))?;
-    let stands = Stands::read(&printed).ok_or_else(gone)?;
+    let mut stands = Stands::read(&printed).ok_or_else(gone)?;
+    if matches!(machine, Machine::Here(_)) {
+        let pid = record.pid;
+        let window = tokio::task::spawn_blocking(move || window_of(pid, &Look::here()?));
+        stands.window = window.await.ok().flatten();
+    }
     if stands.other.is_some() {
         return Err(OpError::new(
             "unsupported",
@@ -613,7 +711,14 @@ pub(in super::super) async fn restart(
         .map_err(|why| OpError::new("unsupported", why))?;
     let (root, parent) = (stands.root.to_string(), stands.parent.to_string());
     let (binary, socket) = stands.tmux.clone().unwrap_or_default();
+    let window = match &way {
+        Way::InWindow(command, window) => Some(message_for(command, window, &record.cwd)?),
+        _ => None,
+    };
     let mut values = known.to_vec();
+    if let Some(window) = &window {
+        values.extend(window.iter().map(|(key, value)| (*key, value.as_str())));
+    }
     values.extend([
         ("@TMUX@", binary.as_str()),
         ("@SOCKET@", socket.as_str()),
@@ -623,19 +728,23 @@ pub(in super::super) async fn restart(
     ]);
 
     // A pane that closes with its program would take the session's place along.
-    let hold = |on: &str| script(&HOLD.replace("@HOLD@", on), &values);
-    let in_tmux = !matches!(way, Way::Typed(_));
-    if in_tmux {
+    let in_screen = window.is_some();
+    let template = if in_screen { HOLD_WINDOW } else { HOLD };
+    let hold = |on: &str| script(&template.replace("@HOLD@", on), &values);
+    let in_tmux = matches!(way, Way::Own | Way::Command(_));
+    let is_held = in_tmux || in_screen;
+    if is_held {
         let held = machine.run(hold("on"), LOOK_TIMEOUT).await;
         if held.is_none_or(|held| held.trim() != "held") {
-            return Err(OpError::new(
-                "unsupported",
-                "its tmux does not keep a pane whose program ends (3.0 or newer does)",
-            ));
+            let why = match in_screen {
+                true => "its screen does not answer",
+                false => "its tmux does not keep a pane whose program ends (3.0 or newer does)",
+            };
+            return Err(OpError::new("unsupported", why));
         }
     }
     let left_alone = async |err: OpError| {
-        if in_tmux {
+        if is_held {
             let _ = machine.run(hold("off"), LOOK_TIMEOUT).await;
         }
         err
@@ -658,10 +767,12 @@ pub(in super::super) async fn restart(
             let command = command.replace('\\', "\\\\");
             format!(r#"mux respawn-pane -k -t "$t" "{command}""#)
         }
-        Way::Typed(_) => String::new(),
+        Way::InWindow(..) | Way::Typed(_) => String::new(),
     };
     let first = if in_tmux {
         IN_TMUX.replace("@RESPAWN@", &respawn)
+    } else if in_screen {
+        IN_SCREEN.to_owned()
     } else {
         TO_PROMPT.to_owned()
     };

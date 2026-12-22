@@ -48,7 +48,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::sessions::{self, Processes, Record};
+use super::keeper::{Look, Place, Seen};
+use super::sessions::{self, Record};
 use super::transcript;
 
 const SSH: &str = "/usr/bin/ssh";
@@ -185,61 +186,21 @@ impl Drop for Feed {
 }
 
 /// Where the pane whose shell is `shell` is connected to, if `ssh` or `mosh`
-/// runs in it. `args_of` answers the command line of a process.
-pub(super) fn route(
-    shell: u32,
-    processes: &Processes,
-    args_of: impl Fn(u32) -> Option<String>,
-) -> Option<Route> {
-    let mut inside: Vec<u32> = sessions::descendants(shell, processes)
-        .into_iter()
-        .collect();
-    inside.sort_unstable();
-    let named = |wanted: &str| {
-        inside.iter().copied().find(|pid| {
-            processes.get(pid).is_some_and(|(_, command)| {
-                Path::new(command)
-                    .file_name()
-                    .is_some_and(|name| name == wanted)
-            })
-        })
-    };
+/// runs in what it shows.
+pub(super) fn route(look: &Look, shell: u32, seen: &Seen) -> Option<Route> {
+    let find = |place: &Place| route_in(place, look);
+    look.find(shell, seen, find, |_| false)
+        .map(|(route, _)| route)
+}
+
+fn route_in(place: &Place, look: &Look) -> Option<Route> {
+    let named = |wanted: &str| look.program_in(place, |pid| look.is_program(pid, &[wanted]));
     // mosh first: its own ssh is gone once the connection stands, and an ssh
     // next to it would be something else.
     if let Some(pid) = named("mosh-client") {
-        return mosh_route(&args_of(pid)?);
+        return mosh_route(look.args(pid)?);
     }
-    ssh_route(&args_of(named("ssh")?)?)
-}
-
-/// How long the command line of a process is taken as known. Looked up for
-/// every far pane with every look (every few seconds, for some hundred panes),
-/// while the command line of an `ssh` or `mosh-client` does not change.
-const ARGS_KNOWN: Duration = Duration::from_secs(120);
-
-/// The command line of a process, as `ps` shows it. Kept a while by process id.
-pub(super) fn args_of(pid: u32) -> Option<String> {
-    static KNOWN: Mutex<Vec<(u32, Instant, String)>> = Mutex::new(Vec::new());
-    if let Ok(mut known) = KNOWN.lock() {
-        known.retain(|(_, at, _)| at.elapsed() < ARGS_KNOWN);
-        if let Some((_, _, args)) = known.iter().find(|(known, _, _)| *known == pid) {
-            return Some(args.clone());
-        }
-    }
-    let args = args_now(pid)?;
-    if let Ok(mut known) = KNOWN.lock() {
-        known.push((pid, Instant::now(), args.clone()));
-    }
-    Some(args)
-}
-
-fn args_now(pid: u32) -> Option<String> {
-    let output = Command::new("/bin/ps")
-        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let args = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!args.is_empty()).then_some(args)
+    ssh_route(look.args(named("ssh")?)?)
 }
 
 /// `ssh` options that take a value.
@@ -507,7 +468,8 @@ fn running(listing: &str) -> Vec<Record> {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|value| sessions::record(&value))
-        .filter(|record: &Record| running.contains(&record.pid))
+        // A conversation that went on in the background has another record, of the same name.
+        .filter(|record: &Record| running.contains(&record.pid) && record.is_live())
         .map(|mut record| {
             record.update = sessions::newer(&record.version, &installed);
             record
@@ -1227,20 +1189,37 @@ mod tests {
 
     #[test]
     fn the_process_in_the_pane_gives_the_route() {
-        let processes = sessions::parse_processes(
-            "  200   100 -zsh\n  210   200 /opt/homebrew/bin/mosh-client\n  300   100 -zsh\n  310   300 /usr/bin/ssh\n  400   100 -zsh\n  410   400 vim\n",
+        let look = Look::written(
+            "200 100 Ss ttys001 -zsh
+            210 200 S+ ttys001 /opt/homebrew/bin/mosh-client
+            300 100 Ss ttys002 -zsh
+            310 300 S+ ttys002 /usr/bin/ssh
+            400 100 Ss ttys003 -zsh
+            410 400 S+ ttys003 vim",
+            Vec::new(),
+        )
+        .with_args(&[
+            (
+                210,
+                "mosh-client -# me@mini -- tmux attach | 10.0.0.2 60001",
+            ),
+            (310, "ssh -p 2222 other"),
+        ]);
+        let route = |shell| route(&look, shell, &Seen::default());
+        assert_eq!(route(200), route_of(&["me@mini"]));
+        assert_eq!(route(300), route_of(&["-p", "2222", "other"]));
+        assert_eq!(route(400), None);
+    }
+
+    #[test]
+    fn a_far_conversation_that_went_to_the_background_is_found() {
+        let id = "0cf8fd38-3e6b-49d2-a58f-d901af602c29";
+        let listing = format!(
+            "{{\"pid\":10,\"sessionId\":\"old\",\"name\":\"WORK\",\"parkedJobId\":\"4371551c\"}}\n\
+             {{\"pid\":11,\"sessionId\":\"{id}\",\"name\":\"WORK\",\"kind\":\"bg\",\"jobId\":\"4371551c\"}}\n\
+             {RUNNING}\n10\n11\n"
         );
-        let args = |pid: u32| match pid {
-            210 => Some("mosh-client -# me@mini -- tmux attach | 10.0.0.2 60001".to_owned()),
-            310 => Some("ssh -p 2222 other".to_owned()),
-            _ => None,
-        };
-        assert_eq!(route(200, &processes, args), route_of(&["me@mini"]));
-        assert_eq!(
-            route(300, &processes, args),
-            route_of(&["-p", "2222", "other"])
-        );
-        assert_eq!(route(400, &processes, args), None);
+        assert_eq!(named_sessions(&listing, "WORK"), [id]);
     }
 
     #[test]

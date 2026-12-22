@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::agent::{codex, live};
+use super::keeper::{self, Look};
 use super::ops::PaneRef;
 use super::transcript::{self, History, Lines, Places};
 use super::{BridgeSpawner, OpError, OpResult, far, mirror, pictures, sessions};
@@ -60,6 +61,13 @@ pub(super) struct Seen {
     pub title: String,
 }
 
+impl Seen {
+    /// What of it helps to tell what the pane shows.
+    pub(super) fn on_screen(&self) -> keeper::Seen {
+        keeper::Seen::on(&self.title, &self.rows)
+    }
+}
+
 pub(super) async fn seen(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Seen, OpError> {
     let pane = pane.clone();
     spawner
@@ -88,24 +96,26 @@ pub(super) async fn open(
         Target::Session(_) => None,
         Target::Pane(pane) => Some(seen(pane, &spawner).await?),
     };
+    let unseen = || OpError::new("unavailable", "the pane could not be looked at");
     let seen = match seen {
         Some(seen) => {
-            let (seen, running, report) = tokio::task::spawn_blocking(move || {
-                let tmux = sessions::TmuxClients::default();
-                let tmux = |pid, command: &str| tmux.pane(pid, command);
-                let processes = sessions::processes();
+            let (look, on_screen, running, report) = tokio::task::spawn_blocking(move || {
+                let look = Look::here()?;
+                let on_screen = seen.on_screen();
                 let reports = dirs::home_dir()
-                    .map(|home| live::reports(&home, &processes))
+                    .map(|home| live::reports(&home, &look.processes))
                     .unwrap_or_default();
-                let report = live::in_pane(seen.shell, &reports, &processes, tmux);
+                let report = live::in_pane(&look, seen.shell, &on_screen, &reports);
                 let running = match report {
                     Some(_) => None,
-                    None => codex::running(seen.shell, &seen.title, &processes, tmux),
+                    None => codex::running(&look, seen.shell, &on_screen),
                 };
-                (seen, running, report)
+                Some((look, (seen.shell, on_screen), running, report))
             })
             .await
-            .map_err(|_| OpError::new("unavailable", "the pane could not be looked at"))?;
+            .ok()
+            .flatten()
+            .ok_or_else(unseen)?;
             if let Some(report) = report {
                 let file = report.chat().ok_or_else(|| {
                     OpError::not_found("the agent in this pane gives no conversation")
@@ -119,7 +129,7 @@ pub(super) async fn open(
                 let (answer, task, past) = codex::open_chat(thread, key, out_tx).await?;
                 return Ok((answer, task, Source::Codex(past)));
             }
-            Some((seen.shell, seen.rows))
+            Some((look, on_screen))
         }
         None => None,
     };
@@ -133,25 +143,17 @@ pub(super) async fn open(
         };
         let id = match (target, seen) {
             (Target::Session(id), _) => id,
-            (Target::Pane(_), Some((shell, rows))) => {
-                let processes = sessions::processes();
-                let here = sessions::resolve(
-                    shell,
-                    &rows,
-                    &sessions::records(&home, &processes),
-                    &processes,
-                    sessions::tmux_location,
-                );
-                match here {
-                    Some(id) => id,
+            (Target::Pane(_), Some((look, (shell, on_screen)))) => {
+                match sessions::resolve(&look, shell, &on_screen) {
+                    Some(record) => record.session,
                     None => {
                         // Not a session of this Mac. The pane may show one of
                         // the machine it is connected to.
-                        let name = sessions::name_on_screen(&rows).ok_or_else(|| {
+                        let name = on_screen.named.clone().ok_or_else(|| {
                             OpError::not_found("no Claude Code session was found in this pane")
                         })?;
                         let route = shell
-                            .and_then(|shell| far::route(shell, &processes, far::args_of))
+                            .and_then(|shell| far::route(&look, shell, &on_screen))
                             .ok_or_else(|| {
                                 OpError::not_found(format!(
                                     "the session {name} does not run on this Mac, and the pane \
