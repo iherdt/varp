@@ -687,7 +687,7 @@ fn fresh_for(answered: bool) -> Duration {
 }
 
 /// What a call prints. `None` when it fails or takes longer than `timeout`.
-fn printed(mut command: Command, timeout: Duration) -> Option<String> {
+pub(super) fn printed(mut command: Command, timeout: Duration) -> Option<String> {
     let (file, path) = temporary_file("out").ok()?;
     let printed = (|| {
         let mut child = command.stdout(file).spawn().ok()?;
@@ -737,6 +737,15 @@ pub(super) fn put(route: &Route, path: &Path) -> Option<String> {
     let mut command = ssh(route, &script);
     command.stdin(file);
     put_path(&printed(command, PUT_TIMEOUT)?, bytes)
+}
+
+/// What a script prints on the far machine. It may be run a second time when the first answer was
+/// lost on the way: that is the script's to notice.
+pub(super) fn script(route: &Route, script: &str, timeout: Duration) -> Option<String> {
+    reach(route, false, |options, _| {
+        printed(ssh_with(route, script, options), timeout).ok_or(Missing::Machine)
+    })
+    .ok()
 }
 
 fn page_script(id: &str, from: u64, before: u64) -> String {

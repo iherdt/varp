@@ -315,6 +315,7 @@ impl Report {
     /// The report in the words of the tab list.
     pub(in super::super) fn listed(&self) -> super::codex::Listed {
         let snapshot = self.snapshot();
+        let restarts = snapshot.can.contains(&"restart");
         super::codex::Listed {
             agent: snapshot.agent,
             id: snapshot.session.id,
@@ -330,6 +331,7 @@ impl Report {
                 .state
                 .and_then(|state| state.since)
                 .unwrap_or(self.at),
+            restarts,
         }
     }
 
@@ -381,6 +383,10 @@ impl Report {
                 offered("effort")?;
                 one_of(&snapshot.choices.efforts, &id)?;
                 json!({ "do": "effort", "id": id })
+            }
+            Task::Restart { .. } => {
+                offered("restart")?;
+                json!({ "do": "restart" })
             }
             Task::Connectors
             | Task::MenuPick { .. }
