@@ -362,7 +362,9 @@ pub(super) fn twins(window: &Value) -> Vec<(String, String)> {
     tabs.iter()
         .filter_map(|tab| {
             let pane = only(tab).filter(|pane| pane["busy"] != true)?;
-            if let Some(left) = which(&pane["left"]) {
+            // One that only has the session's name may have had something else to do since.
+            let line = pane["last_line"].as_str().unwrap_or_default();
+            if let (Some(left), true) = (which(&pane["left"]), layouts::left_session(line)) {
                 let (_, live) = shown.iter().find(|(session, _)| *session == left)?;
                 return Some((id(tab)?, live.clone()));
             }
@@ -558,6 +560,14 @@ mod tests {
             shows("4", "tmux attach -t 2", session("2")),
         ]});
         assert_eq!(twins(&window), [("3".to_owned(), "4".to_owned())]);
+
+        // It has the name of that session, and something else ran in it.
+        let other = named(
+            "5",
+            json!({"last_command": "make", "last_line": "done", "left": session("2")}),
+        );
+        let window = json!({"tabs": [other, shows("4", "tmux attach -t 2", session("2"))]});
+        assert!(twins(&window).is_empty());
     }
 
     #[test]
