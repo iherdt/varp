@@ -2923,6 +2923,10 @@ pub struct TerminalView {
 
     /// The title of the terminal view to show when there is no selected conversation.
     terminal_title: String,
+    /// Fork: the title while the last command ran, and the name the tab keeps from the session
+    /// it left (`local_control::remote::layouts::left_name`).
+    title_while_running: String,
+    name_left_behind: Option<String>,
 
     // If there is a selected conversation in the view before bootstrapping (from loading a conversation into a new pane),
     // we want to keep the title as the conversation title, so we should ignore the model event setting the title after bootstrapping finishes
@@ -4539,6 +4543,8 @@ impl TerminalView {
             conversation_completed_callbacks: Default::default(),
             current_repo_path: None,
             terminal_title: Default::default(),
+            title_while_running: Default::default(),
+            name_left_behind: None,
             ignore_next_set_title_event: false,
             cli_subagent_views: Default::default(),
             cli_subagent_controller,
@@ -6907,7 +6913,7 @@ impl TerminalView {
                 }
                 // When the active conversation is invalidated, fall back to the original pane title
                 self.pane_configuration.update(ctx, |pane_config, ctx| {
-                    pane_config.set_title(self.terminal_title.clone(), ctx);
+                    pane_config.set_title(self.own_title(), ctx);
                 });
                 self.is_using_conversation_for_pane_header_title = false;
             }
@@ -12598,6 +12604,9 @@ impl TerminalView {
             }
             ModelEvent::Title(title) => {
                 self.terminal_title = title.to_owned();
+                if !title.trim().is_empty() && self.is_long_running() {
+                    self.title_while_running = title.to_owned();
+                }
                 if self.ignore_next_set_title_event {
                     self.ignore_next_set_title_event = false;
                 } else {
@@ -13061,6 +13070,7 @@ impl TerminalView {
                 cloud_workflow_id,
                 cloud_env_var_collection_id,
             }) => {
+                self.look_what_was_left_behind(ctx);
                 // To automatically warpify a subshell, we run the relevant command to open the
                 // subshell and create a future to delay bootstrapping the subshell long enough for
                 // the command to complete. We receive AfterBlockCompleted if the subshell command
