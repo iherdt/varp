@@ -109,36 +109,18 @@ fn helpers_and_unloaded_conversations_are_no_terminals() {
 
 #[test]
 fn the_codex_of_a_pane() {
-    let mut processes: Processes = [
-        (10, (1, "-zsh")),
-        (11, (10, "node")),
-        (12, (11, "/opt/lib/bin/codex")),
-        // The server it started for everybody.
-        (13, (12, "/Users/me/.codex/packages/bin/codex")),
-        (20, (1, "-zsh")),
-        (21, (20, "tmux")),
-        (30, (1, "/usr/bin/zsh")),
-        (31, (30, "codex")),
-        (40, (1, "-zsh")),
-        (41, (40, "claude")),
-        (42, (41, "codex")),
-    ]
-    .into_iter()
-    .map(|(pid, (parent, command))| (pid, (parent, command.to_owned())))
-    .collect();
-    let tmux = |pid: u32, _: &str| {
-        (pid == 21).then(|| TmuxPane {
-            location: "A:@1.%1".to_owned(),
-            pid: Some(30),
-            title: "Fix it | shop".to_owned(),
-        })
-    };
-    let find = |shell, processes: &Processes| process(shell, "own", processes, tmux);
-    assert_eq!(find(10, &processes), Some((12, "own".to_owned())));
-    assert_eq!(find(20, &processes), Some((31, "Fix it | shop".to_owned())));
-    assert_eq!(find(40, &processes), None);
-    processes.retain(|_, (_, command)| !command.ends_with("codex"));
-    assert_eq!(find(20, &processes), None);
+    let listing = "10 1 Ss ttys001 -zsh
+        11 10 S+ ttys001 node
+        12 11 S+ ttys001 /opt/lib/bin/codex
+        13 12 S ?? /Users/me/.codex/packages/bin/codex
+        40 1 Ss ttys002 -zsh
+        41 40 S+ ttys002 claude
+        42 41 S+ ttys002 codex";
+    let find = |look: &Look, shell| process(look, shell, &Seen::on("own", &[]));
+    // Not the server it started for everybody, and not one that Claude runs.
+    let look = Look::written(listing, Vec::new());
+    assert_eq!(find(&look, 10), Some((12, "own".to_owned())));
+    assert_eq!(find(&look, 40), None);
 }
 
 fn asked(said: &mut Said, method: &str, params: Value) {
@@ -465,7 +447,8 @@ async fn live() {
     server::live_on(tokio::runtime::Handle::current());
     let look = || async {
         let (pid, title) = pane();
-        let running = super::running(Some(pid), &title, &sessions::processes(), |_, _| None);
+        let look = Look::here().expect("a list of what runs");
+        let running = super::running(&look, Some(pid), &Seen::on(&title, &[]));
         find(running.expect("a Codex in the pane")).await
     };
     async fn until(found: &mut Found, what: &str, is: impl Fn(&Snapshot) -> bool) -> Snapshot {

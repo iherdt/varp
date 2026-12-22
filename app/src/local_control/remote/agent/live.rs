@@ -4,8 +4,7 @@
 //! what. Every other agent can say it itself: it, a plugin or a hook of it
 //! writes one JSON file into `~/.varp/agents/live/` and replaces it whenever
 //! something changes. The file says which process it is about, and that is
-//! how the pane is found: the process runs below the pane's shell, or below
-//! what a tmux client there shows.
+//! how the pane is found: the process runs in what the pane shows (`keeper`).
 //!
 //! The fields are those of a [`Snapshot`], with these instead of `screen`:
 //!
@@ -33,7 +32,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::UnixStream;
 
 use super::super::OpError;
-use super::super::sessions::{self, Processes, TmuxPane};
+use super::super::keeper::{Look, Place, Seen};
+use super::super::sessions::{self, Processes};
 use super::screen::{About, Answer, AnswerKind, Question, Screen, Task, stale};
 use super::{
     Choice, Choices, Doing, FORMAT_VERSION, Kind, Meter, Model, Session, Snapshot, Source, State,
@@ -495,40 +495,30 @@ fn remove(folder: &Path, report: &Report) {
     let _ = std::fs::remove_file(&report.file);
 }
 
-/// The agent below `root` that reports itself, the outermost. One that an
-/// agent with an adapter runs is that agent's business.
-fn below<'a>(root: u32, reports: &'a [Report], processes: &Processes) -> Option<&'a Report> {
-    let mut inside = sessions::descendants(root, processes);
-    inside.insert(root);
-    let report = reports
-        .iter()
-        .filter(|report| inside.contains(&report.pid))
-        .min_by_key(|report| {
-            let depth = sessions::depth(report.pid, root, processes);
-            (depth, std::cmp::Reverse(report.at))
-        })?;
-    let mut at = report.pid;
-    while at != root {
-        at = processes.get(&at)?.0;
-        if sessions::is_named(at, &["claude", "codex"], processes) {
-            return None;
-        }
-    }
-    Some(report)
+/// The agent there that reports itself, the outermost. One that an agent with an adapter runs is
+/// that agent's business.
+fn in_place<'a>(place: &Place, reports: &'a [Report], look: &Look) -> Option<&'a Report> {
+    let inside = reports.iter().filter(|report| place.has(report.pid));
+    let report = inside.min_by_key(|report| {
+        let (behind, depth, _) = look.first(report.pid, place);
+        (behind, depth, std::cmp::Reverse(report.at))
+    })?;
+    (!look.is_of(report.pid, &["claude", "codex"], place)).then_some(report)
 }
 
 /// The agent in a pane with this shell that reports itself.
 pub(in super::super) fn in_pane(
+    look: &Look,
     shell: Option<u32>,
+    seen: &Seen,
     reports: &[Report],
-    processes: &Processes,
-    tmux: impl Fn(u32, &str) -> Option<TmuxPane>,
 ) -> Option<Report> {
     if reports.is_empty() {
         return None;
     }
-    let look = |root| below(root, reports, processes).cloned();
-    sessions::in_pane(shell?, processes, tmux, look).map(|(report, _)| report)
+    let find = |place: &Place| in_place(place, reports, look);
+    let found = look.find(shell?, seen, find, |_| false);
+    found.map(|(report, _)| report.clone())
 }
 
 #[cfg(test)]
