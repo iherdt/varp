@@ -384,6 +384,27 @@ impl Pane for InPane {
             .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
     }
 
+    async fn run(&self, command: &str) -> Result<(), OpError> {
+        // The pane's own shell takes a command as Varp gives it one. It may still be told that
+        // the last one has ended.
+        for _ in 0..50 {
+            let (pane, command) = (self.pane.clone(), command.to_owned());
+            let taken = self
+                .spawner
+                .spawn(move |_, ctx| ops::run_at_prompt(&pane, &command, ctx))
+                .await
+                .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))??;
+            if taken {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The shell of another program that runs there: tmux, or a connection.
+        self.press(command.as_bytes()).await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.press(b"\r").await
+    }
+
     async fn press(&self, keys: &[u8]) -> Result<(), OpError> {
         let (pane, keys) = (self.pane.clone(), keys.to_vec());
         self.spawner
@@ -427,6 +448,20 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
     match find(&pane, &spawner).await? {
         Some(InTab::Codex(mut found)) => found.run(task).await?,
         Some(InTab::Live(report)) => report.run(task).await?,
+        Some(InTab::Claude(found)) if matches!(task, screen::Task::Restart { .. }) => {
+            let screen::Task::Restart {
+                stop_tasks,
+                one_of_all,
+            } = task
+            else {
+                unreachable!()
+            };
+            let wish = claude::restart::Wish {
+                stop_tasks,
+                one_of_all,
+            };
+            return claude::restart::restart(found, &InPane::new(&pane, &spawner), wish).await;
+        }
         // Also one whose session was not found: its screen says the rest.
         _ => {
             let in_pane = InPane::new(&pane, &spawner);

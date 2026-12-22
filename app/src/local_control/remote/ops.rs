@@ -38,6 +38,8 @@ const OPERATIONS: &[&str] = &[
     "agent.do",
     // Not called by itself: `agent.do` takes `confirm` with a model.
     "agent.do.confirm",
+    // Nor this: `agent.do` takes "restart" (see `agent::claude::restart`).
+    "agent.restart",
     "agent.addon",
     "chat.open",
     "chat.close",
@@ -321,6 +323,18 @@ pub(super) fn pane_resize(pane: &PaneRef, size: Option<(usize, usize)>, ctx: &mu
     Ok(json!({ "rows": rows, "cols": cols, "resized": size.is_some() }))
 }
 
+/// Runs a command in a pane whose own shell waits. False while a program runs there.
+pub(super) fn run_at_prompt(pane: &PaneRef, command: &str, ctx: &mut Ctx) -> Result<bool, OpError> {
+    let terminal_view = pane.terminal_view(ctx)?;
+    Ok(terminal_view.update(ctx, |terminal_view, ctx| {
+        let waits = !terminal_view.is_long_running();
+        if waits {
+            terminal_view.execute_command_or_set_pending(command, ctx);
+        }
+        waits
+    }))
+}
+
 fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
     let command = required_str(args, "command")?.to_owned();
     if command.trim().is_empty() {
@@ -478,6 +492,12 @@ fn layout_open(args: &Value, ctx: &mut Ctx) -> OpResult {
         .windows
         .first()
         .map_or(0, |window| window.tabs.len());
+    if let Some(room) = super::layouts::room_for_tabs().filter(|room| *room < count) {
+        return Err(OpError::new(
+            "no_room",
+            format!("this computer has terminals left for {room} more tabs, not for {count}"),
+        ));
+    }
     super::layouts::open_in_new_window(launch_config, ctx);
     Ok(json!({ "opened": count }))
 }
