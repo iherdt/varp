@@ -10,17 +10,8 @@ use warpui::{AppContext, SingletonEntity};
 
 use crate::terminal::general_settings::GeneralSettings;
 
-pub(super) fn maybe_register_app_as_login_item(ctx: &mut AppContext) {
-    GeneralSettings::handle(ctx).update(ctx, |settings, ctx| {
-        let add_app_as_login_item = *settings.add_app_as_login_item;
-        if add_app_as_login_item && *settings.app_added_as_login_item {
-            // App has already been added as a login item, so we don't need to do anything.
-            // We don't want to re-run the adding logic because it breaks the case where
-            // a user manually unregisters the app as a login item in System Preferences >
-            // Users & Groups > Login Items by causing it to re-register.
-            return;
-        }
-
+pub(super) fn register_app_as_login_item(add_app_as_login_item: bool, ctx: &mut AppContext) {
+    GeneralSettings::handle(ctx).update(ctx, |_, ctx| {
         // This can be slow, so we run it in a background thread.
         ctx.spawn(
             async move {
