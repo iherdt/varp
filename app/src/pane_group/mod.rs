@@ -2550,7 +2550,7 @@ impl PaneGroup {
         app: &'a AppContext,
     ) -> impl Iterator<Item = SessionNavigationData> + 'a {
         // The tab's custom name lives on the pane group, so it is added here.
-        let tab_name = self.custom_title(app);
+        let tab_name = self.given_name(app);
         self.panes_of::<TerminalPane>().map(move |pane| {
             let mut session = pane.session_navigation_data(pane_group_id, window_id, app);
             session.set_tab_name(tab_name.clone());
@@ -5251,7 +5251,44 @@ impl PaneGroup {
     /// The resolved display title for this pane group —
     /// custom title if set, otherwise the focused pane's title.
     pub fn display_title(&self, ctx: &AppContext) -> String {
-        self.custom_title(ctx).unwrap_or_else(|| self.title(ctx))
+        self.custom_title(ctx)
+            // Fork: or the name that pane was given in the list of tabs.
+            .or_else(|| self.pane_name(self.focused_pane_id(ctx), ctx))
+            .unwrap_or_else(|| self.title(ctx))
+    }
+
+    fn pane_name(&self, pane_id: PaneId, ctx: &AppContext) -> Option<String> {
+        let configuration = self.pane_by_id(pane_id)?.pane_configuration();
+        let name = configuration.as_ref(ctx).custom_vertical_tabs_title()?;
+        Some(name.to_owned())
+    }
+
+    /// Fork: a tab of one pane has one name, whether the tab or the pane was given it (that is
+    /// up to the view of the list): wherever it shows, and on a phone.
+    pub(crate) fn is_one_pane(&self) -> bool {
+        self.visible_pane_ids().len() == 1
+    }
+
+    /// Fork: the name somebody gave this tab (see `is_one_pane`).
+    pub(crate) fn given_name(&self, ctx: &AppContext) -> Option<String> {
+        self.custom_title.clone().or_else(|| {
+            let pane_id = self.visible_pane_ids().into_iter().next()?;
+            self.is_one_pane().then(|| self.pane_name(pane_id, ctx))?
+        })
+    }
+
+    /// Fork: renaming the tab takes the name of its only pane away, which would come back once
+    /// the tab has none of its own.
+    fn forget_pane_name(&self, ctx: &mut ViewContext<Self>) {
+        let [only] = self.visible_pane_ids()[..] else {
+            return;
+        };
+        let configuration = self.pane_by_id(only).map(|pane| pane.pane_configuration());
+        if let Some(configuration) = configuration {
+            configuration.update(ctx, |configuration, ctx| {
+                configuration.clear_custom_vertical_tabs_title(ctx);
+            });
+        }
     }
 
     /// The tab-level custom title, if one has been set via the rename-tab flow.
@@ -5273,6 +5310,12 @@ impl PaneGroup {
     }
 
     pub fn set_title(&mut self, title: &str, ctx: &mut ViewContext<Self>) {
+        self.forget_pane_name(ctx);
+        self.restore_title(title, ctx);
+    }
+
+    /// Fork: the name a tab had, when it opens again: its panes keep theirs.
+    pub(crate) fn restore_title(&mut self, title: &str, ctx: &mut ViewContext<Self>) {
         self.custom_title = Some(title.to_string()).filter(|t| !t.is_empty());
 
         // refocus on the focused pane
@@ -5284,11 +5327,17 @@ impl PaneGroup {
     /// Fork (remote bridge): the name alone, `None` for no name of its own.
     /// `set_title` and `clear_title` also hand the keyboard to this tab's pane,
     /// which is wrong when the tab is renamed from a phone and is not in front.
-    pub(crate) fn set_custom_title_only(&mut self, title: Option<String>) {
+    pub(crate) fn set_custom_title_only(
+        &mut self,
+        title: Option<String>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.forget_pane_name(ctx);
         self.custom_title = title.filter(|title| !title.is_empty());
     }
 
     pub fn clear_title(&mut self, ctx: &mut ViewContext<Self>) {
+        self.forget_pane_name(ctx);
         self.custom_title = None;
 
         // refocus on the focused pane
