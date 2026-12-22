@@ -8,15 +8,14 @@ pub const PRIVACY_POLICY_URL: &str = "https://www.warp.dev/privacy";
 
 /// Varp's own source, and where its issues go.
 pub const VARP_SOURCE_URL: &str = "https://github.com/iherdt/varp";
-const VARP_ISSUES_URL: &str = "https://github.com/iherdt/varp/issues";
-const VARP_NEW_ISSUE_URL: &str = "https://github.com/iherdt/varp/issues/new";
+const VARP_FEEDBACK_URL: &str = "https://getvarp.app/docs/help/feedback/";
 
 /// The issue tracker: Warp's, or Varp's in a build without Warp's servers.
 pub fn issues_url() -> &'static str {
     if ChannelState::has_warp_server() {
         GITHUB_ISSUES_URL
     } else {
-        VARP_ISSUES_URL
+        VARP_FEEDBACK_URL
     }
 }
 
@@ -25,11 +24,15 @@ pub fn new_issue_url() -> &'static str {
     if ChannelState::has_warp_server() {
         "https://github.com/warpdotdev/Warp/issues/new/choose"
     } else {
-        VARP_NEW_ISSUE_URL
+        VARP_FEEDBACK_URL
     }
 }
 
 pub fn feedback_form_url() -> String {
+    // The page says what to write and where to; a website is not told what somebody uses.
+    if !ChannelState::has_warp_server() {
+        return VARP_FEEDBACK_URL.to_owned();
+    }
     let mut url = url::Url::parse(new_issue_url()).expect("Should not fail to parse");
     if let Some(version) = ChannelState::app_version() {
         url.query_pairs_mut().append_pair("warp-version", version);
