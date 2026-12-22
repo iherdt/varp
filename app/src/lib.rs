@@ -3299,12 +3299,15 @@ fn launch(ctx: &mut warpui::AppContext, app_state: Option<AppState>, launch_mode
                 .urls
                 .iter()
                 .any(is_cloud_agent_web_home_launch_url);
-            // Fork: the tabs as they were left, in place of the restored windows and of
-            // the empty one the app starts with otherwise.
+            // Fork: a new tab, the tabs as they were left or a saved layout, as chosen in
+            // the settings, in place of the restored windows.
             #[cfg(unix)]
             let should_skip_restore = should_skip_restore
-                || matches!(launch_mode, LaunchMode::App { .. })
-                    && local_control::remote::kept::reopen(ctx);
+                || (matches!(launch_mode, LaunchMode::App { .. })
+                    && matches!(
+                        local_control::remote::kept::start(ctx),
+                        local_control::remote::kept::Started::Done
+                    ));
             let app_state = if should_skip_restore { None } else { app_state };
             // Attempt to restore windows from the persisted application state.
             let arg = OpenFromRestoredArg { app_state };

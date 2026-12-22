@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Not as _;
+#[cfg(unix)]
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +28,10 @@ use warpui::platform::{Cursor, GraphicsBackend};
 use warpui::rendering::GPUPowerPreference;
 use warpui::ui_components::button::ButtonVariant;
 use warpui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
+#[cfg(unix)]
+use warpui::ui_components::radio_buttons::{
+    RadioButtonItem, RadioButtonLayout, RadioButtonStateHandle,
+};
 use warpui::ui_components::switch::SwitchStateHandle;
 use warpui::{
     Action, AppContext, DisplayIdx, Entity, EventContext, ModelHandle, SingletonEntity, Tracked,
@@ -58,6 +64,8 @@ use crate::editor::{
     SingleLineEditorOptions, TextOptions,
 };
 use crate::gpu_state::{GPUState, GPUStateEvent};
+#[cfg(unix)]
+use crate::local_control::remote::kept::OnStartup;
 use crate::root_view::QuakeModePinPosition;
 use crate::search::command_search::settings::{
     CommandSearchSettings, ShowGlobalWorkflowsInUniversalSearch,
@@ -85,7 +93,7 @@ use crate::terminal::alt_screen_reporting::{
     AltScreenReporting, FocusReportingEnabled, MouseReportingEnabled, ScrollReportingEnabled,
 };
 use crate::terminal::general_settings::{
-    GeneralSettings, LinkTooltip, LoginItem, QuitOnLastWindowClosed, ReopenTabs, RestoreSession,
+    GeneralSettings, LinkTooltip, LoginItem, QuitOnLastWindowClosed, RestoreSession,
     ShowWarningBeforeQuitting,
 };
 use crate::terminal::input::OPEN_COMPLETIONS_KEYBINDING_NAME;
@@ -752,6 +760,9 @@ pub enum FeaturesPageAction {
     ToggleNotifications,
     ToggleRestoreSession,
     ToggleReopenTabs,
+    #[cfg(unix)]
+    SetOnStartup(OnStartup),
+    SetStartupLayout(String),
     ToggleAutocompleteSymbols,
     ToggleLinuxClipboardSelection,
     ToggleOpenLinksInDesktopApp,
@@ -942,6 +953,15 @@ impl FeaturesPageAction {
             Self::ToggleRestoreSession => {
                 TelemetryEvent::ToggleRestoreSession(*GeneralSettings::as_ref(ctx).restore_session)
             }
+            #[cfg(unix)]
+            Self::SetOnStartup(choice) => TelemetryEvent::FeaturesPageAction {
+                action: "SetOnStartup".to_string(),
+                value: choice.name().to_string(),
+            },
+            Self::SetStartupLayout(_) => TelemetryEvent::FeaturesPageAction {
+                action: "SetStartupLayout".to_string(),
+                value: String::new(),
+            },
             Self::ToggleReopenTabs => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleReopenTabs".to_string(),
                 value: to_string(*GeneralSettings::as_ref(ctx).reopen_tabs),
@@ -1453,6 +1473,7 @@ pub struct FeaturesPageView {
     tab_behavior_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
     graphics_backend_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
     new_tab_placement_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
+    startup_layout_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
     osc52_clipboard_access_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
     default_session_mode_dropdown: ViewHandle<FilterableDropdown<FeaturesPageAction>>,
     tab_behavior: Tracked<TabBehavior>,
@@ -1565,7 +1586,30 @@ impl TypedActionView for FeaturesPageView {
             ToggleReopenTabs => {
                 GeneralSettings::handle(ctx).update(ctx, |general_settings, ctx| {
                     report_if_error!(general_settings.reopen_tabs.toggle_and_save_value(ctx))
-                })
+                });
+                #[cfg(unix)]
+                Self::restore_as_chosen(ctx);
+                ctx.notify();
+            }
+            #[cfg(unix)]
+            SetOnStartup(choice) => {
+                let choice = *choice;
+                GeneralSettings::handle(ctx).update(ctx, |general_settings, ctx| {
+                    report_if_error!(
+                        general_settings
+                            .on_startup
+                            .set_value(choice.name().to_owned(), ctx)
+                    )
+                });
+                Self::restore_as_chosen(ctx);
+                Self::update_startup_layout_dropdown(self.startup_layout_dropdown.clone(), ctx);
+                ctx.notify();
+            }
+            SetStartupLayout(name) => {
+                GeneralSettings::handle(ctx).update(ctx, |general_settings, ctx| {
+                    report_if_error!(general_settings.startup_layout.set_value(name.clone(), ctx))
+                });
+                ctx.notify();
             }
             ToggleAutocompleteSymbols => {
                 AppEditorSettings::handle(ctx).update(ctx, |editor_settings, ctx| {
@@ -2477,6 +2521,15 @@ impl FeaturesPageView {
         let new_tab_placement_dropdown = ctx.add_typed_action_view(Dropdown::new);
         Self::update_new_tab_placement_dropdown(new_tab_placement_dropdown.clone(), ctx);
 
+        let startup_layout_dropdown = ctx.add_typed_action_view(Dropdown::new);
+        Self::update_startup_layout_dropdown(startup_layout_dropdown.clone(), ctx);
+        ctx.subscribe_to_model(&WarpConfig::handle(ctx), |me, _, event, ctx| {
+            if matches!(event, WarpConfigUpdateEvent::LaunchConfigs) {
+                Self::update_startup_layout_dropdown(me.startup_layout_dropdown.clone(), ctx);
+                ctx.notify();
+            }
+        });
+
         let osc52_clipboard_access_dropdown = ctx.add_typed_action_view(Dropdown::new);
         Self::update_osc52_clipboard_access_dropdown(osc52_clipboard_access_dropdown.clone(), ctx);
 
@@ -2763,6 +2816,7 @@ impl FeaturesPageView {
             right_click_behavior_dropdown,
             graphics_backend_dropdown,
             new_tab_placement_dropdown,
+            startup_layout_dropdown,
             osc52_clipboard_access_dropdown,
             default_session_mode_dropdown,
             tab_behavior: Default::default(),
@@ -2801,9 +2855,10 @@ impl FeaturesPageView {
             .restore_session
             .is_supported_on_current_platform()
         {
+            #[cfg(not(unix))]
             general_widgets.push(Box::new(SessionRestorationWidget::default()));
             #[cfg(unix)]
-            general_widgets.push(Box::new(ReopenTabsWidget::default()));
+            general_widgets.push(Box::new(OnStartupWidget::default()));
         }
 
         general_widgets.push(Box::new(SnackbarHeaderWidget::default()));
@@ -3190,6 +3245,55 @@ impl FeaturesPageView {
                 ctx,
             );
             dropdown.set_selected_by_index(selected_index, ctx);
+        });
+    }
+
+    /// The app's own restoring keeps its records only while its switch is on: it is on
+    /// exactly when it is what continues.
+    #[cfg(unix)]
+    fn restore_as_chosen(ctx: &mut ViewContext<Self>) {
+        let restores = OnStartup::chosen(ctx).restores(*GeneralSettings::as_ref(ctx).reopen_tabs);
+        GeneralSettings::handle(ctx).update(ctx, |general_settings, ctx| {
+            if *general_settings.restore_session != restores {
+                report_if_error!(general_settings.restore_session.set_value(restores, ctx))
+            }
+        });
+    }
+
+    /// The saved layouts by name. One that was chosen and is gone stays in the list, so that
+    /// the settings show what the app looks for.
+    fn update_startup_layout_dropdown(
+        dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let chosen = GeneralSettings::as_ref(ctx).startup_layout.to_string();
+        let mut names: Vec<String> = WarpConfig::as_ref(ctx)
+            .launch_configs()
+            .iter()
+            .map(|layout| layout.name.clone())
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        if !names.contains(&chosen) {
+            names.insert(0, chosen.clone());
+        }
+        let selected = names.iter().position(|name| *name == chosen).unwrap_or(0);
+        dropdown.update(ctx, |dropdown, ctx| {
+            dropdown.set_items(
+                names
+                    .into_iter()
+                    .map(|name| {
+                        let label = if name.is_empty() {
+                            "Choose a layout".to_owned()
+                        } else {
+                            name.clone()
+                        };
+                        DropdownItem::new(label, FeaturesPageAction::SetStartupLayout(name))
+                    })
+                    .collect(),
+                ctx,
+            );
+            dropdown.set_selected_by_index(selected, ctx);
         });
     }
 
@@ -4646,6 +4750,7 @@ impl SettingsWidget for NativeRedirectWidget {
     }
 }
 
+#[cfg_attr(unix, allow(dead_code))] // `OnStartupWidget` stands in its place there.
 #[derive(Default)]
 struct SessionRestorationWidget {
     switch_state: SwitchStateHandle,
@@ -4742,17 +4847,21 @@ impl SettingsWidget for SessionRestorationWidget {
     }
 }
 
-/// Fork: `local_control::remote::kept`.
+/// Fork: what the app opens when it starts (`local_control::remote::kept`).
+#[cfg(unix)]
 #[derive(Default)]
-struct ReopenTabsWidget {
-    switch_state: SwitchStateHandle,
+struct OnStartupWidget {
+    choice: RadioButtonStateHandle,
+    choice_mouse_states: [MouseStateHandle; 3],
+    run_again: SwitchStateHandle,
 }
 
-impl SettingsWidget for ReopenTabsWidget {
+#[cfg(unix)]
+impl SettingsWidget for OnStartupWidget {
     type View = FeaturesPageView;
 
     fn search_terms(&self) -> &str {
-        "reopen tabs programs sessions layout startup restart"
+        "on startup new tab continue where you left off restore session windows panes reopen tabs programs layout restart"
     }
 
     fn render(
@@ -4761,32 +4870,82 @@ impl SettingsWidget for ReopenTabsWidget {
         appearance: &Appearance,
         app: &AppContext,
     ) -> Box<dyn Element> {
-        let switch = appearance
+        let settings = GeneralSettings::as_ref(app);
+        let chosen = OnStartup::chosen(app);
+        let index = OnStartup::ALL
+            .iter()
+            .position(|choice| *choice == chosen)
+            .unwrap_or_default();
+        self.choice.set_selected_idx(index);
+        let choices = appearance
             .ui_builder()
-            .switch(self.switch_state.clone())
-            .check(*GeneralSettings::as_ref(app).reopen_tabs)
+            .radio_buttons(
+                self.choice_mouse_states.to_vec(),
+                vec![
+                    RadioButtonItem::text("Open a new tab"),
+                    RadioButtonItem::text("Continue where you left off"),
+                    RadioButtonItem::text("Open a saved layout"),
+                ],
+                self.choice.clone(),
+                Some(index),
+                appearance.ui_font_size(),
+                RadioButtonLayout::Column,
+            )
+            .on_change(Rc::new(move |ctx, _, index| {
+                if let Some(choice) = index.and_then(|index| OnStartup::ALL.get(index)) {
+                    ctx.dispatch_typed_action(FeaturesPageAction::SetOnStartup(*choice));
+                }
+            }))
             .build()
-            .on_click(move |ctx, _, _| {
-                ctx.dispatch_typed_action(FeaturesPageAction::ToggleReopenTabs);
-            })
             .finish();
-        render_body_item::<FeaturesPageAction>(
-            "Reopen my tabs on startup and run again what ran in them".into(),
+        let mut rows = vec![render_body_item::<FeaturesPageAction>(
+            "On startup".into(),
             None,
-            LocalOnlyIconState::for_setting(
-                ReopenTabs::storage_key(),
-                ReopenTabs::sync_to_cloud(),
-                &mut view
-                    .button_mouse_states
-                    .local_only_icon_tooltip_states
-                    .borrow_mut(),
-                app,
-            ),
+            LocalOnlyIconState::Hidden,
             ToggleState::Enabled,
             appearance,
-            switch,
+            choices,
             None,
-        )
+        )];
+        match chosen {
+            OnStartup::NewTab => {}
+            OnStartup::Continue => {
+                let switch = appearance
+                    .ui_builder()
+                    .switch(self.run_again.clone())
+                    .check(*settings.reopen_tabs)
+                    .build()
+                    .on_click(move |ctx, _, _| {
+                        ctx.dispatch_typed_action(FeaturesPageAction::ToggleReopenTabs);
+                    })
+                    .finish();
+                rows.push(render_body_item::<FeaturesPageAction>(
+                    "Run again what ran in each tab".into(),
+                    None,
+                    LocalOnlyIconState::Hidden,
+                    ToggleState::Enabled,
+                    appearance,
+                    switch,
+                    Some(
+                        "On: tabs, groups and their commands come back. Off: the panes and their text come back, and nothing is started."
+                            .into(),
+                    ),
+                ));
+            }
+            OnStartup::Layout => rows.push(render_dropdown_item(
+                appearance,
+                "Layout",
+                Some("Saved with the Layouts button in the tab panel."),
+                None,
+                LocalOnlyIconState::Hidden,
+                None,
+                &view.startup_layout_dropdown,
+            )),
+        }
+        Flex::column()
+            .with_children(rows)
+            .with_main_axis_size(MainAxisSize::Min)
+            .finish()
     }
 }
 
