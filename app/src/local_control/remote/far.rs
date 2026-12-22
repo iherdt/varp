@@ -117,10 +117,14 @@ const PUT_TIMEOUT: Duration = Duration::from_secs(180);
 /// and the line after them.
 const RUNNING: &str = "==running==";
 const LISTED: &str = "==listed==";
+/// In front of where `claude` leads there.
+const INSTALLED: &str = "==claude==";
 
 /// Every record of a running session, one per line, then the ids of the
 /// running processes. (No single quote in here: it is sent inside a pair.)
-const LIST: &str = r#"for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && cat "$f" && echo; done; echo ==running==; ps -axo pid="#;
+/// First the version of Claude Code installed there: its native installer links
+/// `claude` to a file named by the version.
+const LIST: &str = r#"echo "==claude==$(readlink "$HOME/.local/bin/claude" 2>/dev/null)"; for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && cat "$f" && echo; done; echo ==running==; ps -axo pid="#;
 
 /// Stores what comes in as the file `NAME` in `~/.varp/uploads` (under a free
 /// name), removes files there that are older than 14 days, and prints the
@@ -129,9 +133,10 @@ const PUT: &str = r#"umask 077; d="$HOME/.varp/uploads"; mkdir -p "$d" && chmod 
 
 /// What is known there about the session `@ID@` beyond its record: the report
 /// of the add-on (see `agent::addon`), and from Claude Code's own file the
-/// numbers it keeps about the account's limits and which account it is.
+/// numbers it keeps about the account's limits, which account it is, and the
+/// names of the models there are.
 /// Nothing else of that file is sent: it also holds what is secret.
-const NUMBERS: &str = r#"cat "$HOME/.varp/agents/claude/@ID@.json" 2>/dev/null; echo; echo ==usage==; f="$HOME/.claude.json"; sed -n "/^  \"cachedUsageUtilization\": {/,/^  }/p" "$f" 2>/dev/null; echo ==account==; sed -n "/^  \"oauthAccount\": {/,/^  }/p" "$f" 2>/dev/null | grep "^    \"accountUuid\": "; echo ==end=="#;
+const NUMBERS: &str = r#"cat "$HOME/.varp/agents/claude/@ID@.json" 2>/dev/null; echo; echo ==usage==; f="$HOME/.claude.json"; sed -n "/^  \"cachedUsageUtilization\": {/,/^  }/p" "$f" 2>/dev/null; echo ==account==; sed -n "/^  \"oauthAccount\": {/,/^  }/p" "$f" 2>/dev/null | grep "^    \"accountUuid\": "; echo ==models==; sed -n "/^  \"additionalModelCostsCache\": {/,/^  }/p" "$f" 2>/dev/null | grep -o "^    \"claude-[a-z0-9-]*\"" | tr -d " \""; echo ==end=="#;
 
 /// The road to the machine a pane is connected to: the arguments for `ssh`
 /// up to and including the destination.
@@ -487,6 +492,12 @@ fn temporary_file(kind: &str) -> std::io::Result<(File, PathBuf)> {
 /// to [`LIST`].
 fn running(listing: &str) -> Vec<Record> {
     let (records, running) = listing.split_once(RUNNING).unwrap_or((listing, ""));
+    let installed = records
+        .lines()
+        .find_map(|line| line.strip_prefix(INSTALLED))
+        .and_then(|path| path.rsplit('/').next())
+        .unwrap_or_default()
+        .to_owned();
     let running: HashSet<u32> = running
         .split_whitespace()
         .filter_map(|pid| pid.parse().ok())
@@ -496,6 +507,10 @@ fn running(listing: &str) -> Vec<Record> {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|value| sessions::record(&value))
         .filter(|record: &Record| running.contains(&record.pid))
+        .map(|mut record| {
+            record.update = sessions::newer(&record.version, &installed);
+            record
+        })
         .collect()
 }
 
@@ -766,12 +781,44 @@ pub(super) fn lines_between(
     page_lines(&printed)
 }
 
+/// The records of the session `@ID@` that may hold a picture of the item
+/// `@ITEM@`: looked for from the end of its file, then in all of it.
+const PICTURE: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; for n in 64000000 4000000000; do tail -c $n "$f" | LC_ALL=C grep -F "@ITEM@" | LC_ALL=C grep -F "\"base64\"" | LC_ALL=C grep -v "^{\"type\":\"api-request" | tail -n 3 | grep . && exit 0; done; exit 0"#;
+
+fn picture_script(id: &str, item: &str) -> Option<String> {
+    (transcript::valid_id(id) && super::pictures::valid(item))
+        .then(|| PICTURE.replace("@ID@", id).replace("@ITEM@", item))
+}
+
+/// The records of the session `id` on the far machine that may hold a picture
+/// of `item`. None when the machine does not answer.
+pub(super) fn lines_with(route: &Route, id: &str, item: &str) -> Vec<Vec<u8>> {
+    let Some(script) = picture_script(id, item) else {
+        return Vec::new();
+    };
+    reach(route, false, |options, _| {
+        printed(ssh_with(route, &script, options), HISTORY_TIMEOUT).ok_or(Missing::Machine)
+    })
+    .map(|printed| {
+        printed
+            .lines()
+            .map(|line| line.as_bytes().to_vec())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// What [`NUMBERS`] printed: the report as it stands, and the account's
 /// numbers in the form of Claude Code's own file.
-fn numbers_found(printed: &str) -> Option<(Option<String>, Option<Value>)> {
+fn numbers_found(printed: &str) -> Option<(Option<String>, Option<Value>, Vec<String>)> {
     let (report, rest) = printed.split_once("\n==usage==\n")?;
     let (usage, rest) = rest.split_once("==account==\n")?;
-    let account = rest.strip_suffix("==end==\n")?;
+    let (account, rest) = rest.split_once("==models==\n")?;
+    let models = rest
+        .strip_suffix("==end==\n")?
+        .lines()
+        .map(str::to_owned)
+        .collect();
     let object = |members: &str| {
         let members = members.trim().trim_end_matches(',');
         serde_json::from_str::<Value>(&format!("{{{members}}}"))
@@ -785,12 +832,19 @@ fn numbers_found(printed: &str) -> Option<(Option<String>, Option<Value>)> {
         config
     });
     let report = report.trim();
-    Some(((!report.is_empty()).then(|| report.to_owned()), usage))
+    Some((
+        (!report.is_empty()).then(|| report.to_owned()),
+        usage,
+        models,
+    ))
 }
 
 /// The report of the add-on for the session `id` on the far machine, and the
-/// account's numbers there. `None` when the machine does not answer.
-pub(super) fn numbers(route: &Route, id: &str) -> Option<(Option<String>, Option<Value>)> {
+/// account's numbers and the models there. `None` when the machine does not answer.
+pub(super) fn numbers(
+    route: &Route,
+    id: &str,
+) -> Option<(Option<String>, Option<Value>, Vec<String>)> {
     if !transcript::valid_id(id) {
         return None;
     }
@@ -1115,7 +1169,9 @@ mod tests {
         );
         // Options that would run a program here, or a config from elsewhere, are not kept.
         assert_eq!(
-            ssh_route("ssh -o ProxyCommand=nc%20evil -oLocalCommand=x -F /tmp/cfg -o Port=22 me@mini"),
+            ssh_route(
+                "ssh -o ProxyCommand=nc%20evil -oLocalCommand=x -F /tmp/cfg -o Port=22 me@mini"
+            ),
             route_of(&["-o", "Port=22", "me@mini"])
         );
         assert_eq!(
@@ -1235,6 +1291,45 @@ mod tests {
         assert!(!feed_script().contains('\''));
         assert!(!page_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29", 1, 2).contains('\''));
         assert!(!origin_script("0cf8fd38-3e6b-49d2-a58f-d901af602c29").contains('\''));
+        let session = "0cf8fd38-3e6b-49d2-a58f-d901af602c29";
+        assert!(
+            !picture_script(session, "toolu_01ABC")
+                .unwrap()
+                .contains('\'')
+        );
+        assert_eq!(picture_script(session, "toolu_01$(id)"), None);
+    }
+
+    #[test]
+    fn the_records_with_a_far_picture() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".claude/projects/-x");
+        std::fs::create_dir_all(&folder).unwrap();
+        let session = "0cf8fd38-3e6b-49d2-a58f-d901af602c29";
+        let wanted = r#"{"type":"user","x":"toolu_01ABC","source":{"type":"base64","data":"AA"}}"#;
+        let others = concat!(
+            r#"{"type":"api-request-blob","x":"toolu_01ABC","source":{"type":"base64"}}"#,
+            "\n",
+            r#"{"type":"assistant","x":"toolu_01ABC"}"#,
+            "\n",
+            r#"{"type":"user","x":"toolu_01XYZ","source":{"type":"base64"}}"#,
+        );
+        std::fs::write(
+            folder.join(format!("{session}.jsonl")),
+            format!("{wanted}\n{others}\n"),
+        )
+        .unwrap();
+        let run = |item: &str| {
+            let output = Command::new("/bin/sh")
+                .args(["-c", &picture_script(session, item).unwrap()])
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run("toolu_01ABC"), format!("{wanted}\n"));
+        assert_eq!(run("toolu_01None"), "");
     }
 
     /// The script itself, run by this machine's own shell.
@@ -1249,9 +1344,10 @@ mod tests {
                 .unwrap();
             String::from_utf8(output.stdout).unwrap()
         };
-        assert_eq!(numbers_found(&run()), Some((None, None)));
+        assert_eq!(numbers_found(&run()), Some((None, None, Vec::new())));
 
         let config = serde_json::json!({
+            "additionalModelCostsCache": {"claude-opus-5-6": {"inputTokens": 5}, "claude-haiku-4-5-20251001": {}, "secret": {}},
             "apiKey": "secret",
             "cachedUsageUtilization": {"fetchedAtMs": 5, "utilization": {"limits": [{"percent": 3}]}},
             "oauthAccount": {"accountUuid": "u-1", "emailAddress": "secret"},
@@ -1264,7 +1360,8 @@ mod tests {
         std::fs::write(reports.join("0cf8fd38.json"), "{\"at\":1,\"status\":{}}\n").unwrap();
         let printed = run();
         assert!(!printed.contains("secret"));
-        let (report, usage) = numbers_found(&printed).unwrap();
+        let (report, usage, models) = numbers_found(&printed).unwrap();
+        assert_eq!(models, ["claude-haiku-4-5-20251001", "claude-opus-5-6"]);
         assert_eq!(report.as_deref(), Some("{\"at\":1,\"status\":{}}"));
         let usage = usage.unwrap();
         assert_eq!(
