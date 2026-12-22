@@ -26,6 +26,38 @@ const MAX_LAYOUT_COMMAND: usize = 4096;
 /// not on this Mac is looked for under this Mac's home (`/Users/other/code` → `~/code`), else
 /// the tab opens in the home folder.
 pub(crate) fn launch_config_from_args(args: &Value) -> Result<LaunchConfig, String> {
+    if args["tabs"]
+        .as_array()
+        .is_some_and(|tabs| tabs.len() > MAX_LAYOUT_TABS)
+    {
+        return Err(format!("between 1 and {MAX_LAYOUT_TABS} tabs"));
+    }
+    launch_config_of_any_size(args)
+}
+
+/// A window of this computer as it was (`state::workspace_state`), however many tabs it had,
+/// with the tab in front that was in front.
+pub(super) fn launch_config_to_reopen(window: &Value) -> Result<LaunchConfig, String> {
+    let (args, _, _) = args_from_window_state(window, "Open tabs");
+    let mut config = launch_config_of_any_size(&args)?;
+    // Tabs without a terminal are not opened again: counted without them.
+    let terminal = |tab: &&Value| {
+        tab["panes"]
+            .as_array()
+            .is_some_and(|panes| panes.iter().any(|pane| pane["terminal"] == true))
+    };
+    let front = window["tabs"].as_array().and_then(|tabs| {
+        tabs.iter()
+            .filter(terminal)
+            .position(|tab| tab["active"] == true)
+    });
+    for window in &mut config.windows {
+        window.active_tab_index = Some(front.unwrap_or(0));
+    }
+    Ok(config)
+}
+
+fn launch_config_of_any_size(args: &Value) -> Result<LaunchConfig, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -37,12 +69,14 @@ fn launch_config_from_args_in(args: &Value, home: &Path) -> Result<LaunchConfig,
         .get("tabs")
         .and_then(Value::as_array)
         .ok_or("tabs is required")?;
-    if tabs.is_empty() || tabs.len() > MAX_LAYOUT_TABS {
-        return Err(format!("between 1 and {MAX_LAYOUT_TABS} tabs"));
+    if tabs.is_empty() {
+        return Err("no tabs".to_owned());
     }
     let groups = match args.get("groups") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(groups)) if groups.len() <= MAX_LAYOUT_TABS => groups.clone(),
+        Some(Value::Array(groups)) if groups.len() <= tabs.len().max(MAX_LAYOUT_TABS) => {
+            groups.clone()
+        }
         Some(_) => return Err("groups must be a list".to_owned()),
     };
     let text = |value: &Value, key: &str| {
@@ -419,7 +453,9 @@ mod tests {
         assert!(!left_session("[exited]"));
         assert!(!left_session("done"));
         assert!(left_session("client_loop: send disconnect: Broken pipe"));
-        assert!(!left_session("deploy.sh: line 3: echo: write error: Broken pipe"));
+        assert!(!left_session(
+            "deploy.sh: line 3: echo: write error: Broken pipe"
+        ));
         assert!(!left_session(""));
     }
 
