@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use parking_lot::FairMutex;
+use warp_core::channel::ChannelState;
 use warp_core::ui::icons::Icon;
 use warpui::elements::{
     ChildView, Container, CrossAxisAlignment, Expanded, Flex, MainAxisSize, ParentElement,
@@ -126,7 +127,11 @@ impl View for WarpifyFooterView {
             .with_main_axis_size(MainAxisSize::Max)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_child(ChildView::new(&self.warpify_button).finish())
-            .with_child(ChildView::new(&self.use_agent_button).finish())
+            // Varp has no agent of its own.
+            .with_children(
+                ChannelState::has_warp_server()
+                    .then(|| ChildView::new(&self.use_agent_button).finish()),
+            )
             .with_child(Expanded::new(1., Empty::new().finish()).finish())
             .with_child(ChildView::new(&self.dismiss_button).finish());
 
