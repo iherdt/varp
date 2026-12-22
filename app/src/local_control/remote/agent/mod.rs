@@ -423,8 +423,12 @@ struct AtWork(String);
 
 impl AtWork {
     fn begin(key: String) -> Option<Self> {
-        let mut all = AT_WORK.lock().unwrap_or_else(PoisonError::into_inner);
-        all.insert(key.clone()).then_some(Self(key))
+        let first = AT_WORK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone());
+        // Made only for the first: one that is dropped takes the key out, and waits for the lock.
+        first.then(|| Self(key))
     }
 }
 
@@ -543,4 +547,27 @@ pub(super) async fn addon_op(args: Value) -> OpResult {
     })
     .await
     .map_err(|_| OpError::new("unavailable", "the settings could not be read"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AtWork;
+
+    /// The second is refused at once, without letting go of what the first holds. (It waited for
+    /// ever, and with it everything a phone asked for.)
+    #[test]
+    fn one_at_a_time() {
+        let (told, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let key = || "test:one-at-a-time".to_owned();
+            let first = AtWork::begin(key());
+            let second = AtWork::begin(key());
+            let third = AtWork::begin(key());
+            let was = (first.is_some(), second.is_some(), third.is_some());
+            drop(first);
+            let _ = told.send((was, AtWork::begin(key()).is_some()));
+        });
+        let said = heard.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(said, Ok(((true, false, false), true)));
+    }
 }
