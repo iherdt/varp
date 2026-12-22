@@ -26,7 +26,8 @@ mod read;
 pub(super) mod restart;
 
 use super::super::far::{self, Route};
-use super::super::sessions::{self, Processes, Record};
+use super::super::keeper::{Look, Seen};
+use super::super::sessions::{self, Record};
 use super::super::transcript;
 use super::{
     Choice, Choices, Doing, FORMAT_VERSION, Kind, Meter, Model, Session, Snapshot, Source, State,
@@ -164,10 +165,9 @@ pub(super) fn seen(snapshot: &mut Snapshot, rows: &[String], cols: usize) {
 }
 
 /// The session in a pane, here or on the machine the pane is connected to.
-pub(super) fn find(shell: Option<u32>, rows: &[String], processes: &Processes) -> Option<Found> {
+pub(super) fn find(look: &Look, shell: Option<u32>, seen: &Seen) -> Option<Found> {
     let home = dirs::home_dir()?;
-    let records = sessions::records(&home, processes);
-    let here = sessions::resolve_record(shell, rows, &records, processes, sessions::tmux_location);
+    let here = sessions::resolve(look, shell, seen);
     let (record, place) = match here {
         Some(record) => {
             let file = transcript::session_file(&home, &record.session);
@@ -175,10 +175,10 @@ pub(super) fn find(shell: Option<u32>, rows: &[String], processes: &Processes) -
             (record, Place::Here { home, file, seen })
         }
         None => {
-            let name = sessions::name_on_screen(rows)?;
-            let route = far::route(shell?, processes, far::args_of)?;
+            let name = seen.named.as_ref()?;
+            let route = far::route(look, shell?, seen)?;
             let records = far::sessions(&route)?;
-            let mut named = records.into_iter().filter(|record| record.name == name);
+            let mut named = records.into_iter().filter(|record| record.name == *name);
             let record = match (named.next(), named.next()) {
                 (Some(record), None) => record,
                 _ => return None,
@@ -586,6 +586,10 @@ fn snapshot(
         "effort",
         "restart",
     ];
+    // Its supervisor keeps such a session running, and takes it to a new version by itself.
+    if record.job.is_some() {
+        can.retain(|word| *word != "restart");
+    }
     if anthropic {
         can.push("model");
         can.push("ultracode");
@@ -813,8 +817,9 @@ mod tests {
     #[ignore = "reads this Mac's own sessions"]
     fn running_sessions() {
         let home = dirs::home_dir().unwrap();
-        let processes = sessions::processes();
-        for record in sessions::records(&home, &processes) {
+        let look = Look::here().unwrap();
+        let processes = &look.processes;
+        for record in look.records.iter().cloned() {
             if !processes.contains_key(&record.pid) {
                 continue;
             }
