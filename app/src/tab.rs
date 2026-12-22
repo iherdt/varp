@@ -404,6 +404,7 @@ impl TabData {
     /// tab-level rename/reset should not be possible.
     pub fn tab_name_hidden_in_grouped_pane_view(&self, ctx: &AppContext) -> bool {
         self.group_id.is_some()
+            && !self.pane_group.as_ref(ctx).is_one_pane()
             && uses_vertical_tabs(ctx)
             && matches!(
                 *TabSettings::as_ref(ctx)
@@ -694,7 +695,7 @@ impl TabData {
             ]);
             // Group together with rename option (note, resetting doesn't make
             // sense unless you're able to rename a tab).
-            let title = self.pane_group.as_ref(ctx).custom_title(ctx);
+            let title = self.pane_group.as_ref(ctx).given_name(ctx);
             if title.is_some() {
                 menu_items.push(
                     MenuItemFields::new("Reset tab name")
@@ -703,7 +704,9 @@ impl TabData {
                 );
             }
         }
-        if let Some(pane_name_target) = pane_name_target {
+        if let Some(pane_name_target) =
+            pane_name_target.filter(|_| !self.pane_group.as_ref(ctx).is_one_pane())
+        {
             menu_items.extend(self.pane_name_menu_items(pane_name_target, ctx));
         }
         // `can_move_left` / `can_move_right` come from `Workspace::can_move_tab`
