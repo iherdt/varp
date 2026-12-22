@@ -16,9 +16,9 @@
 //!    line that is added (`tail -f`), into a file in the temporary folder
 //!    here. `transcript` and `chat` read that copy as they read a session
 //!    file of this Mac. The copy and the `ssh` process go away with the
-//!    [`Feed`]. The end of the file is sent without the pictures and other
-//!    encoded data in it, which nothing here reads and which are most of its
-//!    bytes, and the connection is compressed: a conversation opens in the
+//!    [`Feed`]. The end of the file is sent without the pictures (but for
+//!    their start) and other encoded data in it, which nothing here reads and
+//!    which are most of its bytes, and the connection is compressed: a conversation opens in the
 //!    time of a few hundred kilobytes, not of several megabytes.
 //!
 //! Logging in is what takes longest then, so the connection such a call makes
@@ -68,7 +68,8 @@ const HISTORY_END: &[u8] = b"\n{\"varp\":\"history\"}\n";
 /// records that have a `uuid` (the conversation; the others are bookkeeping
 /// that `transcript` passes over), without the long runs of encoded data in
 /// them (pictures, signatures; `perl` does that ten times faster than `sed`,
-/// so it is used where there is one). Where there is a `perl`, every one of
+/// so it is used where there is one). Of a PNG or JPEG the start stays, which
+/// says how large it is (see `pictures::sizes`). Where there is a `perl`, every one of
 /// these lines has its place in the file in front of it, as a number and a
 /// tab, and a line `{"varp":"start"}` with the place the look began at comes
 /// first: with that, the part before can be asked for later ([`PAGE`]).
@@ -77,7 +78,7 @@ const HISTORY_END: &[u8] = b"\n{\"varp\":\"history\"}\n";
 /// that is being written at that moment is waited for, for a second at most.
 /// Ends with status 43 when no id comes and 44 when the session has no file
 /// there. (No single quote in here: it is sent inside a pair.)
-const FEED: &str = r#"bare() { if command -v perl >/dev/null 2>&1; then perl -pe "s/[A-Za-z0-9+\/=]{200,}//g"; elif echo aaa | sed -E "s/a{2,}//" >/dev/null 2>&1; then LC_ALL=C sed -E "s/[A-Za-z0-9+\/=]{200,}//g"; else cat; fi; }; { @LIST@; echo; echo ==listed==; } >&2; read id || exit 43; [ -n "$id" ] || exit 43; f=$(ls -t "$HOME"/.claude/projects/*/"$id".jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; s=$(wc -c < "$f" | tr -d " "); i=0; while [ "$s" -gt 0 ] && [ $i -lt 20 ] && [ "$(tail -c +$s "$f" | head -c 1 | wc -l | tr -d " ")" != 1 ]; do sleep 0.05; i=$((i+1)); s=$(wc -c < "$f" | tr -d " "); done; start=1; if [ "$s" -gt @LIMIT@ ]; then l=$(tail -c +$((s - @LIMIT@ + 1)) "$f" | head -n 1 | wc -c | tr -d " "); start=$((s - @LIMIT@ + l + 1)); fi; n=$((s - start + 1)); if command -v perl >/dev/null 2>&1; then if [ "$n" -gt 0 ]; then tail -c +$start "$f" | head -c $n; fi | perl -ne "BEGIN{\$o=$((start - 1)); print \$o,qq(\\t{\"varp\":\"start\"}\\n)} \$l=length(\$_); if(index(\$_,q(\"uuid\":\"))>=0){s/[A-Za-z0-9+\/=]{200,}//g; print \$o,qq(\\t),\$_} \$o+=\$l"; elif [ "$n" -gt 0 ]; then tail -c +$start "$f" | head -c $n | LC_ALL=C grep -F "\"uuid\":\"" | bare; fi; echo; echo "{\"varp\":\"history\"}"; exec tail -c +$((s + 1)) -f "$f""#;
+const FEED: &str = r#"bare() { if command -v perl >/dev/null 2>&1; then perl -pe "s/[A-Za-z0-9+\/=]{200,}//g"; elif echo aaa | sed -E "s/a{2,}//" >/dev/null 2>&1; then LC_ALL=C sed -E "s/[A-Za-z0-9+\/=]{200,}//g"; else cat; fi; }; { @LIST@; echo; echo ==listed==; } >&2; read id || exit 43; [ -n "$id" ] || exit 43; f=$(ls -t "$HOME"/.claude/projects/*/"$id".jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; s=$(wc -c < "$f" | tr -d " "); i=0; while [ "$s" -gt 0 ] && [ $i -lt 20 ] && [ "$(tail -c +$s "$f" | head -c 1 | wc -l | tr -d " ")" != 1 ]; do sleep 0.05; i=$((i+1)); s=$(wc -c < "$f" | tr -d " "); done; start=1; if [ "$s" -gt @LIMIT@ ]; then l=$(tail -c +$((s - @LIMIT@ + 1)) "$f" | head -n 1 | wc -c | tr -d " "); start=$((s - @LIMIT@ + l + 1)); fi; n=$((s - start + 1)); if command -v perl >/dev/null 2>&1; then if [ "$n" -gt 0 ]; then tail -c +$start "$f" | head -c $n; fi | perl -ne "BEGIN{\$o=$((start - 1)); print \$o,qq(\\t{\"varp\":\"start\"}\\n)} \$l=length(\$_); if(index(\$_,q(\"uuid\":\"))>=0){s/(?:(?=iVBOR|\/9j\/)([A-Za-z0-9+\/]{6144}))?[A-Za-z0-9+\/=]{200,}/\$1/g; print \$o,qq(\\t),\$_} \$o+=\$l"; elif [ "$n" -gt 0 ]; then tail -c +$start "$f" | head -c $n | LC_ALL=C grep -F "\"uuid\":\"" | bare; fi; echo; echo "{\"varp\":\"history\"}"; exec tail -c +$((s + 1)) -f "$f""#;
 
 /// The lines of the session `@ID@` that begin at the place `@FROM@` or later
 /// and before `@BEFORE@`, as [`FEED`] sends its history: the records of the
@@ -85,7 +86,7 @@ const FEED: &str = r#"bare() { if command -v perl >/dev/null 2>&1; then perl -pe
 /// The first line is the place of the first line looked at, the last one
 /// [`PAGE_END`]. Status 44 when the session has no file there, 47 without a
 /// `perl`. (No single quote in here: it is sent inside a pair.)
-const PAGE: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; command -v perl >/dev/null 2>&1 || exit 47; exec perl -e "open(F,q(<),\$ARGV[0]) or exit 44; binmode(F); \$o=@FROM@; if(\$o>0){seek(F,\$o-1,0); \$_=<F>; \$o+=length(\$_)-1 if defined(\$_)} print \$o,qq(\\n); while(\$o<@BEFORE@ and defined(\$_=<F>)){\$l=length(\$_); last unless /\\n\\z/; if(index(\$_,q(\"uuid\":\"))>=0){s/[A-Za-z0-9+\/=]{200,}//g; print \$o,qq(\\t),\$_} \$o+=\$l} print qq(==page==\\n)" "$f""#;
+const PAGE: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; command -v perl >/dev/null 2>&1 || exit 47; exec perl -e "open(F,q(<),\$ARGV[0]) or exit 44; binmode(F); \$o=@FROM@; if(\$o>0){seek(F,\$o-1,0); \$_=<F>; \$o+=length(\$_)-1 if defined(\$_)} print \$o,qq(\\n); while(\$o<@BEFORE@ and defined(\$_=<F>)){\$l=length(\$_); last unless /\\n\\z/; if(index(\$_,q(\"uuid\":\"))>=0){s/(?:(?=iVBOR|\/9j\/)([A-Za-z0-9+\/]{6144}))?[A-Za-z0-9+\/=]{200,}/\$1/g; print \$o,qq(\\t),\$_} \$o+=\$l} print qq(==page==\\n)" "$f""#;
 const PAGE_END: &str = "==page==";
 
 /// What is before the start of the session `@ID@`, for one that continues
@@ -1583,6 +1584,66 @@ mod tests {
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Of a picture so much comes along that its size can be told, in the
+    /// history and in a part from before.
+    #[test]
+    fn a_picture_from_far_says_how_large_it_is() {
+        use base64::Engine as _;
+
+        let home = std::env::temp_dir().join(format!("varp-far-picture-{}", std::process::id()));
+        let project = home.join(".claude").join("projects").join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let id = "1cf8fd38-3e6b-49d2-a58f-d901af602c29";
+        let mut noise = 7u32;
+        let picture = image::RgbImage::from_fn(200, 90, |_, _| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgb([(noise >> 24) as u8, (noise >> 16) as u8, (noise >> 8) as u8])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        assert!(data.len() > 50_000);
+        let line = serde_json::json!({"type": "user", "uuid": "u-picture", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+                {"type": "text", "text": "x".repeat(300)}]}]}});
+        std::fs::write(project.join(format!("{id}.jsonl")), format!("{line}\n")).unwrap();
+
+        let (mut child, path, _input) = started(&home, id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = 0;
+        while !history_here(&path, &mut seen) {
+            assert!(Instant::now() < deadline, "the history did not arrive");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let copy = std::fs::read(&path).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&path);
+        let mut call = Command::new("/bin/sh");
+        call.args(["-c", &page_script(id, 0, 10)])
+            .env("HOME", &home)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let (_, page) = page_lines(&printed(call, Duration::from_secs(10)).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert!(copy.len() < 10_000, "{}", copy.len());
+        let history = String::from_utf8(copy).unwrap();
+        let first = history
+            .lines()
+            .find(|line| line.contains("toolu_1"))
+            .unwrap();
+        let first = first.split_once('\t').unwrap().1.as_bytes().to_vec();
+        for line in [first, page[0].1.clone()] {
+            let record: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(
+                super::super::pictures::sizes(&record["message"]["content"][0]["content"]),
+                [serde_json::json!([200, 90])]
+            );
+        }
     }
 
     /// An empty session file, and one whose last line is still being written.
