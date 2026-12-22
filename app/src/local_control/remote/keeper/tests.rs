@@ -401,7 +401,6 @@ fn what_is_typed_to_come_back() {
         "tmux attach -r -t x",
         "cr x",
         "byobu",
-        "tmux new -d -s x; tmux attach -t x",
     ] {
         assert_eq!(way_back(own, &tmux), own);
     }
@@ -416,6 +415,24 @@ fn what_is_typed_to_come_back() {
     );
     // Without a name it would take whichever was used last.
     assert_eq!(way_back("tmux attach -r", &tmux), "tmux attach -t=x -r");
+    // Only the session is gone back into, not what stood next to it.
+    for several in [
+        "cd api && tmux",
+        "tmux new -d -s x; tmux attach -t x",
+        "git pull && command tmux new -s x",
+    ] {
+        let first = way_back(several, &tmux);
+        assert_eq!(
+            first == "tmux attach -t=x",
+            !several.contains("command"),
+            "{several}"
+        );
+    }
+    assert_eq!(way_back("command tmux", &tmux), "command tmux attach -t=x");
+    assert_eq!(
+        way_back("work x || tail -f tmux", &tmux),
+        "work x || tail -f tmux"
+    );
     assert!(leads_elsewhere("tmux") && leads_elsewhere("screen -S api"));
     assert!(!leads_elsewhere("tmux attach -t x") && !leads_elsewhere("cr x"));
     // A value that is hidden is not typed with its asterisks.
