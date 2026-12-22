@@ -311,3 +311,41 @@ async fn a_real_restart() {
         started.elapsed().as_secs_f32()
     );
 }
+
+/// By hand: how each session that runs here would come back. Only looks: nothing is ended.
+#[tokio::test]
+#[ignore = "looks at the sessions that run on this computer"]
+async fn how_the_sessions_here_would_come_back() {
+    let home = dirs::home_dir().unwrap();
+    let processes = super::super::super::super::sessions::processes();
+    let machine = match std::env::var("AGENT_SSH") {
+        Ok(host) => Machine::Far(far::Route(vec![host])),
+        Err(_) => Machine::Here(None),
+    };
+    for record in super::super::super::super::sessions::records(&home, &processes) {
+        if !processes.contains_key(&record.pid) {
+            continue;
+        }
+        let pid = record.pid.to_string();
+        let values = [
+            ("@PID@", &*pid),
+            ("@PANE@", pane_of(&record)),
+            ("@ID@", &*record.session),
+        ];
+        let printed = machine.run(script(LOOK, &values), LOOK_TIMEOUT).await;
+        let stands = printed.as_deref().and_then(Stands::read);
+        let way = stands
+            .as_ref()
+            .map(|stands| way(stands, &record.session, &record.name, &Settings::default()));
+        println!(
+            "WAY {} {} -> {:?} | second {:?} | {way:?} | path {}",
+            record.name,
+            record.version,
+            record.update,
+            stands.as_ref().and_then(|stands| stands.other),
+            stands
+                .as_ref()
+                .map_or(0, |stands| stands.path.split(':').count()),
+        );
+    }
+}
