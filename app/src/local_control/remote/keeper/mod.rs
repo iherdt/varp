@@ -19,6 +19,7 @@ pub(super) mod screen;
 mod single;
 mod system;
 mod tmux;
+mod zellij;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -138,6 +139,7 @@ trait Keeper: Sync {
 static KEEPERS: &[&dyn Keeper] = &[
     &tmux::Tmux,
     &screen::Screen,
+    &zellij::Zellij,
     &jobs::Jobs,
     &single::DTACH,
     &single::ABDUCO,

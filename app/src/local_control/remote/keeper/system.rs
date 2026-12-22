@@ -63,6 +63,8 @@ pub(super) trait System: Send {
     fn program(&self, pid: u32) -> Option<PathBuf>;
     /// Where a program is that was started by its name alone.
     fn installed(&self, name: &str) -> Option<PathBuf>;
+    /// A small text file.
+    fn read(&self, file: &Path) -> Option<String>;
     /// What is in a folder.
     fn names(&self, folder: &Path) -> Vec<String>;
     /// The value of a variable in the environment of a process. Empty when it is not told: a Mac
@@ -204,6 +206,10 @@ impl System for Here {
             .iter()
             .map(|place| Path::new(place).join(name))
             .find(|path| path.is_file())
+    }
+
+    fn read(&self, file: &Path) -> Option<String> {
+        std::fs::read_to_string(file).ok()
     }
 
     fn names(&self, folder: &Path) -> Vec<String> {
