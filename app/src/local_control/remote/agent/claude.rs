@@ -595,6 +595,7 @@ fn snapshot(
             name: record.name.clone(),
             cwd: record.cwd.clone(),
             far,
+            run: Some(record.pid),
         },
         state: is.map(|is| State {
             is,
