@@ -946,7 +946,7 @@ fn starts_with_tag(text: &str) -> bool {
     !name.is_empty() && rest[name.len()..].starts_with('>')
 }
 
-fn without_reminders(text: &str) -> String {
+pub(super) fn without_reminders(text: &str) -> String {
     let (open, close) = ("<system-reminder>", "</system-reminder>");
     let mut out = String::new();
     let mut rest = text;
@@ -962,7 +962,7 @@ fn without_reminders(text: &str) -> String {
 }
 
 /// Without the colour codes a command's answer carries.
-fn without_escapes(text: &str) -> String {
+pub(super) fn without_escapes(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1043,7 +1043,7 @@ fn short(text: &str) -> String {
 }
 
 /// `mcp__server__Some_Tool` reads "Some Tool".
-fn pretty(tool: &str) -> String {
+pub(super) fn pretty(tool: &str) -> String {
     let tool = if tool.starts_with("mcp__") {
         tool.rsplit("__").next().unwrap_or(tool)
     } else {
@@ -1053,7 +1053,7 @@ fn pretty(tool: &str) -> String {
 }
 
 /// A step by what it does: the command's description, the file's name, the query.
-fn label(name: &str, input: &Value) -> String {
+pub(super) fn label(name: &str, input: &Value) -> String {
     let text = |key: &str| {
         input[key]
             .as_str()
