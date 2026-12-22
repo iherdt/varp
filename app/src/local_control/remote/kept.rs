@@ -27,6 +27,85 @@ const KEEP_EVERY: Duration = Duration::from_secs(10);
 const SETTLED_AFTER: Duration = Duration::from_secs(120);
 const FILE: &str = "open-tabs.json";
 
+/// What the app opens when it starts (Settings, Features, "On startup").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnStartup {
+    NewTab,
+    Continue,
+    Layout,
+}
+
+impl OnStartup {
+    pub(crate) const ALL: [Self; 3] = [Self::NewTab, Self::Continue, Self::Layout];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::NewTab => "new_tab",
+            Self::Continue => "continue",
+            Self::Layout => "layout",
+        }
+    }
+
+    pub(crate) fn chosen(ctx: &AppContext) -> Self {
+        let settings = GeneralSettings::as_ref(ctx);
+        Self::of(
+            &settings.on_startup,
+            *settings.reopen_tabs || *settings.restore_session,
+        )
+    }
+
+    /// Not chosen yet, it is what the older switches said.
+    fn of(name: &str, continued: bool) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.name() == name)
+            .unwrap_or(if continued {
+                Self::Continue
+            } else {
+                Self::NewTab
+            })
+    }
+
+    /// Whether the app's own restoring (panes and their text, no programs) is what continues.
+    pub(crate) fn restores(self, run_again: bool) -> bool {
+        self == Self::Continue && !run_again
+    }
+}
+
+/// What this start opened, for `launch`.
+pub(crate) enum Started {
+    /// Windows were opened, or a new tab is wanted: nothing is restored.
+    Done,
+    /// The app's own restoring is asked for.
+    Restore,
+}
+
+pub(crate) fn start(ctx: &mut AppContext) -> Started {
+    match OnStartup::chosen(ctx) {
+        OnStartup::NewTab => Started::Done,
+        OnStartup::Layout => {
+            let name = GeneralSettings::as_ref(ctx).startup_layout.to_string();
+            let found =
+                crate::user_config::load_launch_configs(&crate::user_config::launch_configs_dir())
+                    .into_iter()
+                    .find(|layout| layout.name == name);
+            match found {
+                Some(layout) => ctx.dispatch_global_action(
+                    "root_view:open_launch_config",
+                    &layouts::open_arg(layout),
+                ),
+                None => log::warn!("the layout to start with is not there: {name:?}"),
+            }
+            Started::Done
+        }
+        OnStartup::Continue if *GeneralSettings::as_ref(ctx).reopen_tabs => {
+            reopen(ctx);
+            Started::Done
+        }
+        OnStartup::Continue => Started::Restore,
+    }
+}
+
 pub(crate) struct KeptTabs {
     started: Instant,
     /// Tabs were opened from the file at this start, and may still be on their way.
@@ -60,7 +139,8 @@ impl KeptTabs {
     /// Writes down what is open now. Not while the tabs of the last time are still opening,
     /// and never nothing: an app whose last window was closed starts with what was there.
     pub(crate) fn keep(&mut self, ctx: &AppContext) {
-        if !*GeneralSettings::as_ref(ctx).reopen_tabs
+        if OnStartup::chosen(ctx) != OnStartup::Continue
+            || !*GeneralSettings::as_ref(ctx).reopen_tabs
             || (self.reopened && self.started.elapsed() < SETTLED_AFTER)
         {
             return;
@@ -81,17 +161,14 @@ impl KeptTabs {
     }
 }
 
-/// Opens the tabs of the last time, each window as it was. False when there are none (or the
-/// setting is off): then the app starts as it always did.
-pub(crate) fn reopen(ctx: &mut AppContext) -> bool {
-    if !*GeneralSettings::as_ref(ctx).reopen_tabs {
-        return false;
-    }
+/// Opens the tabs of the last time, each window as it was. When there are none the app opens
+/// its new tab.
+fn reopen(ctx: &mut AppContext) {
     let Some(kept) = file()
         .and_then(|file| fs::read(file).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     else {
-        return false;
+        return;
     };
     let windows = kept["windows"].as_array().cloned().unwrap_or_default();
     let mut opened = false;
@@ -109,7 +186,6 @@ pub(crate) fn reopen(ctx: &mut AppContext) -> bool {
     if opened {
         KeptTabs::handle(ctx).update(ctx, |kept, _| kept.reopened = true);
     }
-    opened
 }
 
 fn file() -> Option<PathBuf> {
@@ -252,6 +328,18 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[test]
+    fn what_the_app_starts_with() {
+        // Chosen counts; before that, what the older switches said.
+        assert_eq!(OnStartup::of("layout", true), OnStartup::Layout);
+        assert_eq!(OnStartup::of("new_tab", true), OnStartup::NewTab);
+        assert_eq!(OnStartup::of("", true), OnStartup::Continue);
+        assert_eq!(OnStartup::of("", false), OnStartup::NewTab);
+        assert_eq!(OnStartup::of("something", false), OnStartup::NewTab);
+        assert!(OnStartup::Continue.restores(false) && !OnStartup::Continue.restores(true));
+        assert!(!OnStartup::NewTab.restores(false) && !OnStartup::Layout.restores(false));
     }
 
     #[test]

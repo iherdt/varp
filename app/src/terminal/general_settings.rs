@@ -37,6 +37,28 @@ define_settings_group!(GeneralSettings, settings: [
         toml_path: "general.restore_session",
         description: "Whether to restore the previous session when Warp starts up.",
     },
+    // Fork: what the app starts with, "new_tab", "continue" or "layout"; empty until it was
+    // chosen (`local_control::remote::kept::OnStartup`).
+    on_startup: OnStartupChoice {
+        type: String,
+        default: String::new(),
+        supported_platforms: SupportedPlatforms::DESKTOP,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "general.on_startup",
+        description: "What Varp opens when it starts: \"new_tab\", \"continue\" (where you left off) or \"layout\" (general.startup_layout).",
+    },
+    startup_layout: StartupLayout {
+        type: String,
+        default: String::new(),
+        supported_platforms: SupportedPlatforms::DESKTOP,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "general.startup_layout",
+        description: "The name of the saved layout that Varp opens when general.on_startup is \"layout\".",
+    },
     // Fork: the tabs open now, with what runs in them (`local_control::remote::kept`).
     reopen_tabs: ReopenTabs {
         type: bool,
@@ -46,7 +68,7 @@ define_settings_group!(GeneralSettings, settings: [
         surface: settings::SettingSurfaces::GUI,
         private: false,
         toml_path: "general.reopen_tabs",
-        description: "Whether Varp starts with the tabs that were open when it quit, running again what ran in them.",
+        description: "Whether continuing where you left off runs again what ran in each tab.",
     },
     add_app_as_login_item: LoginItem {
         type: bool,
