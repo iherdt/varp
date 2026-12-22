@@ -756,6 +756,16 @@ impl Reader {
                         found.push(json!({"t": "text", "id": format!("{id}:{index}"), "text": limited(text, TEXT_LIMIT)}));
                     }
                 }
+                // What the agent says between two steps can be filed as a summary
+                // of its thinking: Claude Code shows it like any message, and
+                // marks the record. Without the mark it is the thinking itself
+                // (a local model's, say), which is not shown.
+                Some("thinking") if entry["thinkingDisplay"] == "updates" => {
+                    let text = block["thinking"].as_str().unwrap_or_default();
+                    if !text.trim().is_empty() {
+                        found.push(json!({"t": "text", "id": format!("{id}:{index}"), "text": limited(text, TEXT_LIMIT)}));
+                    }
+                }
                 Some("tool_use") => {
                     let name = block["name"].as_str().unwrap_or("Tool");
                     let step = block["id"]
@@ -1071,6 +1081,22 @@ mod tests {
 
     fn items(reader: &mut Reader, entry: Value) -> Vec<Value> {
         reader.items(entry.to_string().as_bytes())
+    }
+
+    #[test]
+    fn what_is_said_between_steps_is_told_and_thinking_is_not() {
+        let entry = |id: &str, display: Value, thinking: &str| {
+            json!({"type": "assistant", "uuid": id, "thinkingDisplay": display, "message": {
+                "content": [{"type": "thinking", "thinking": thinking, "signature": "s"}]}})
+        };
+        let mut reader = Reader::default();
+        assert_eq!(
+            items(&mut reader, entry("a1", json!("updates"), "Both screens render correctly.")),
+            vec![json!({"t": "text", "id": "a1:0", "text": "Both screens render correctly."})]
+        );
+        assert!(items(&mut reader, entry("a2", json!("updates"), "")).is_empty());
+        assert!(items(&mut reader, entry("a3", Value::Null, "The user wants")).is_empty());
+        assert!(items(&mut reader, entry("a4", json!("full"), "The user wants")).is_empty());
     }
 
     #[test]
