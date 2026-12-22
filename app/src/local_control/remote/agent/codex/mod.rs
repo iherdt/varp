@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 pub(in super::super) use self::chat::{Past, open as open_chat};
+pub(in super::super) use self::items::label;
 use self::server::{Joined, Server};
 use self::state::{State as Said, Thread, Usage};
 use super::super::OpError;

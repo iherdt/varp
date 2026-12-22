@@ -795,15 +795,31 @@ pub(super) fn lines_between(
 /// `@ITEM@`: looked for from the end of its file, then in all of it.
 const PICTURE: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; for n in 64000000 4000000000; do tail -c $n "$f" | LC_ALL=C grep -F "@ITEM@" | LC_ALL=C grep -F "\"base64\"" | LC_ALL=C grep -v "^{\"type\":\"api-request" | tail -n 3 | grep . && exit 0; done; exit 0"#;
 
+/// The same for the step `@ITEM@`: its call and what came back, without the data of pictures.
+const STEP: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; bare() { if command -v perl >/dev/null 2>&1; then perl -pe "s/[A-Za-z0-9+\/=]{4000,}//g"; else cat; fi; }; for n in 64000000 4000000000; do tail -c $n "$f" | LC_ALL=C grep -F "@ITEM@" | LC_ALL=C grep -F "\"message\"" | LC_ALL=C grep -v "^{\"type\":\"api-request" | tail -n 6 | bare | grep . && exit 0; done; exit 0"#;
+
 fn picture_script(id: &str, item: &str) -> Option<String> {
+    item_script(PICTURE, id, item)
+}
+
+fn item_script(script: &str, id: &str, item: &str) -> Option<String> {
     (transcript::valid_id(id) && super::pictures::valid(item))
-        .then(|| PICTURE.replace("@ID@", id).replace("@ITEM@", item))
+        .then(|| script.replace("@ID@", id).replace("@ITEM@", item))
 }
 
 /// The records of the session `id` on the far machine that may hold a picture
 /// of `item`. None when the machine does not answer.
 pub(super) fn lines_with(route: &Route, id: &str, item: &str) -> Vec<Vec<u8>> {
-    let Some(script) = picture_script(id, item) else {
+    lines_of(route, picture_script(id, item))
+}
+
+/// The records of the session `id` on the far machine that name the step `item`.
+pub(super) fn records_with(route: &Route, id: &str, item: &str) -> Vec<Vec<u8>> {
+    lines_of(route, item_script(STEP, id, item))
+}
+
+fn lines_of(route: &Route, script: Option<String>) -> Vec<Vec<u8>> {
+    let Some(script) = script else {
         return Vec::new();
     };
     reach(route, false, |options, _| {
