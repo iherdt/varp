@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use warpui::{ModelContext, ViewHandle};
 
 use super::super::LocalControlBridge;
+use super::keeper::memory;
 use super::{OpError, OpResult, REMOTE_PROTOCOL_VERSION, Request, state};
 use crate::pane_group::{PaneGroup, PaneId};
 use crate::terminal::TerminalView;
@@ -29,6 +30,7 @@ const OPERATIONS: &[&str] = &[
     "pane.write",
     "pane.run",
     "pane.rerun",
+    "pane.detach",
     "pane.subscribe",
     "pane.unsubscribe",
     "pane.resize",
@@ -362,12 +364,21 @@ fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
 /// The command itself stays on this side, so one that holds a secret is run as it
 /// was typed while a viewer only ever sees it the way the pane shows it. With
 /// `expect`, nothing runs when the last command is no longer the one the viewer saw.
+///
+/// A pane that has left a session of tmux, screen and the like is taken back into it, also where
+/// the command itself would make another one. With `left`, that is what is asked for: into that
+/// session or, for a tab with a name, into the one of its name.
 fn pane_rerun(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let into = args
+        .get("left")
+        .and_then(Value::as_bool)
+        .unwrap_or_default();
     let expect = args
         .get("expect")
         .and_then(Value::as_str)
         .map(str::to_owned);
     let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
+    let terminal = terminal_view.id().to_string();
     terminal_view.update(ctx, |terminal_view, ctx| {
         if terminal_view.is_long_running() {
             return Err(OpError::new(
@@ -378,15 +389,26 @@ fn pane_rerun(args: &Value, ctx: &mut Ctx) -> OpResult {
         let last = {
             let model = terminal_view.model.lock();
             state::last_command(&model)
+        };
+        let left = last
+            .as_ref()
+            .and_then(|last| memory::left(&terminal, &last.shown));
+        if into {
+            let session = left
+                .or_else(|| memory::of_its_name(&terminal))
+                .ok_or_else(|| OpError::not_found("that session does not go on"))?;
+            terminal_view.execute_command_or_set_pending(&session.back, ctx);
+            return Ok(json!({ "command": session.back }));
         }
-        .ok_or_else(|| OpError::not_found("no command has run in that pane"))?;
+        let last = last.ok_or_else(|| OpError::not_found("no command has run in that pane"))?;
         if expect.as_deref().is_some_and(|expect| expect != last.shown) {
             return Err(OpError::new(
                 "changed",
                 "another command has run in the pane since",
             ));
         }
-        terminal_view.execute_command_or_set_pending(&last.typed, ctx);
+        let typed = left.map_or(last.typed, |left| left.back);
+        terminal_view.execute_command_or_set_pending(&typed, ctx);
         Ok(json!({ "command": last.shown }))
     })
 }

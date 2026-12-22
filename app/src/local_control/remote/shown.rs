@@ -19,23 +19,46 @@ use warpui::AppContext;
 
 use super::agent::{codex, live};
 use super::far::{self, Route};
+use super::keeper::{self, Look, Seen, memory};
 use super::mirror;
 use super::named;
-use super::sessions::{self, Processes, Record};
+use super::sessions::{self, Record};
+use super::state;
 use crate::workspace::Workspace;
 
 /// A pane in which a program runs: its shell and the rows it shows.
-pub(crate) struct Shown {
+struct Shown {
     tab: String,
     pane: String,
     shell: Option<u32>,
     rows: Vec<String>,
     title: String,
+    /// The id of the terminal, and what started the program, as the pane shows it.
+    terminal: String,
+    command: String,
 }
 
-/// Every pane in which a program runs. Cheap: it reads what the app holds.
-pub(crate) fn panes(ctx: &AppContext) -> Vec<Shown> {
-    let mut found = Vec::new();
+/// The terminals of this computer.
+#[derive(Default)]
+pub(crate) struct Panes {
+    /// In which a program runs.
+    busy: Vec<Shown>,
+    /// At their prompt: the id of the terminal, and the name that somebody gave its tab.
+    free: Vec<(String, Option<String>)>,
+}
+
+impl Panes {
+    /// Whether tmux, screen or the like was started in one of them by its own name.
+    pub(crate) fn have_a_keeper(&self) -> bool {
+        self.busy
+            .iter()
+            .any(|pane| keeper::is_keepers(&pane.command))
+    }
+}
+
+/// Every terminal there is. Cheap: it reads what the app holds.
+pub(crate) fn panes(ctx: &AppContext) -> Panes {
+    let mut found = Panes::default();
     for window_id in ctx.window_ids().collect::<Vec<_>>() {
         let Some(workspace) = ctx
             .views_of_type::<Workspace>(window_id)
@@ -43,8 +66,7 @@ pub(crate) fn panes(ctx: &AppContext) -> Vec<Shown> {
         else {
             continue;
         };
-        found.extend(workspace.read(ctx, |workspace, ctx| {
-            let mut found = Vec::new();
+        workspace.read(ctx, |workspace, ctx| {
             for tab in &workspace.tabs {
                 let pane_group = tab.pane_group.as_ref(ctx);
                 for pane_id in pane_group.visible_pane_ids() {
@@ -52,22 +74,28 @@ pub(crate) fn panes(ctx: &AppContext) -> Vec<Shown> {
                     else {
                         continue;
                     };
+                    let terminal = terminal_view.id().to_string();
                     let terminal_view = terminal_view.as_ref(ctx);
-                    if !terminal_view.is_long_running() {
+                    let busy = terminal_view.is_long_running();
+                    let model = terminal_view.model.lock();
+                    // A shell may start tmux by itself and never come to its prompt.
+                    if !busy && !model.is_alt_screen_active() {
+                        found.free.push((terminal, pane_group.given_name(ctx)));
                         continue;
                     }
-                    let model = terminal_view.model.lock();
-                    found.push(Shown {
+                    let command = state::running_command(&model);
+                    found.busy.push(Shown {
                         tab: tab.pane_group.id().to_string(),
                         pane: pane_id.to_string(),
                         shell: model.shell_process_info().map(|info| info.pid),
                         rows: mirror::screen_rows(&model),
                         title: model.terminal_title().unwrap_or_default(),
+                        terminal,
+                        command: command.map(|(shown, _)| shown).unwrap_or_default(),
                     });
                 }
             }
-            found
-        }));
+        });
     }
     found
 }
@@ -137,12 +165,13 @@ impl Place {
 /// What the panes show, as the answer to a client: the sessions, and for
 /// every tab of `named` (a tab's id and its name) that shows none, when the
 /// session of that name last did something.
-pub(super) fn places(shown: Vec<Shown>, named: Vec<(String, String)>) -> Value {
+/// `None` when it cannot be told what runs: then what was known before stands.
+pub(super) fn places(panes: Panes, named: Vec<(String, String)>) -> Option<Value> {
     let wanted = Wanted {
         far: true,
         named: true,
     };
-    let found = look(shown, wanted);
+    let found = look(panes, wanted)?;
     let resting = resting(&named, &found)
         .into_iter()
         .map(|(tab, updated)| json!({ "tab": tab, "updated": updated }))
@@ -170,7 +199,7 @@ pub(super) fn places(shown: Vec<Shown>, named: Vec<(String, String)>) -> Value {
             said
         })
         .collect::<Vec<_>>();
-    json!({ "sessions": sessions, "named": resting })
+    Some(json!({ "sessions": sessions, "named": resting }))
 }
 
 /// For every named tab that shows no session: when the session of its name
@@ -202,54 +231,41 @@ pub(crate) struct Found {
     /// kept, here and on the machines the panes are connected to. Empty when
     /// it was not asked for.
     pub(crate) named: HashMap<String, u64>,
-    /// What the look went by: the processes that run, Claude Code's records
-    /// of this Mac, and the agents here that report themselves.
-    pub(super) processes: Processes,
-    pub(super) records: Vec<Record>,
+    /// What the look went by, and the agents here that report themselves.
+    pub(super) look: Look,
     pub(super) reports: Vec<live::Report>,
 }
 
-/// The sessions the panes show, as far as `wanted` says.
-pub(crate) fn look(shown: Vec<Shown>, wanted: Wanted) -> Found {
-    let tmux = sessions::TmuxClients::default();
-    let processes = sessions::processes();
-    let records = dirs::home_dir()
-        .map(|home| sessions::records(&home, &processes))
-        .unwrap_or_default();
+/// The sessions the panes show, as far as `wanted` says. `None` when it cannot be told what runs.
+pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
+    let look = Look::here()?;
+    let mut in_sessions = Vec::new();
     let mut machines: Vec<(Route, Option<Vec<Record>>)> = Vec::new();
     let mut found = Vec::new();
     let mut codex = Vec::new();
     let reports = dirs::home_dir()
-        .map(|home| live::reports(&home, &processes))
+        .map(|home| live::reports(&home, &look.processes))
         .unwrap_or_default();
-    for pane in shown {
-        let report = live::in_pane(pane.shell, &reports, &processes, |pid, command| {
-            tmux.pane(pid, command)
-        });
-        if let Some(report) = report {
+    for pane in panes.busy {
+        let seen = Seen::on(&pane.title, &pane.rows);
+        let kept = pane.shell.and_then(|shell| look.kept_in(shell, &seen));
+        let command = pane.command.clone();
+        in_sessions.push((pane.terminal.clone(), memory::Pane::Busy { command, kept }));
+        if let Some(report) = live::in_pane(&look, pane.shell, &seen, &reports) {
             let mut place = place(pane.tab, pane.pane, report.listed());
             place.chat = report.chat();
             found.push(place);
             continue;
         }
-        let running = codex::running(pane.shell, &pane.title, &processes, |pid, command| {
-            tmux.pane(pid, command)
-        });
-        if let Some(running) = running {
+        if let Some(running) = codex::running(&look, pane.shell, &seen) {
             codex.push((pane.tab, pane.pane, running));
             continue;
         }
-        let here = sessions::resolve_record(
-            pane.shell,
-            &pane.rows,
-            &records,
-            &processes,
-            |pid, command| tmux.location(pid, command),
-        );
+        let here = sessions::resolve(&look, pane.shell, &seen);
         let far = here.is_none();
         let looked = match here {
             Some(record) => Some((record, None)),
-            None if wanted.far => far_record(&pane, &processes, &mut machines)
+            None if wanted.far => far_record(&look, &pane, &seen, &mut machines)
                 .map(|(record, route)| (record, Some(route))),
             None => None,
         };
@@ -269,17 +285,21 @@ pub(crate) fn look(shown: Vec<Shown>, wanted: Wanted) -> Found {
             far,
             route,
             version: record.version,
-            update: record.update,
-            restarts: true,
+            // Claude Code takes its own background sessions to a new version by itself.
+            update: record.update.filter(|_| record.job.is_none()),
+            restarts: record.job.is_none(),
         });
     }
+    let free = panes.free.into_iter();
+    in_sessions.extend(free.map(|(pane, name)| (pane, memory::Pane::Free { name })));
+    memory::saw(&look, in_sessions);
     found.extend(codex_places(codex));
     let named = match wanted.named {
         false => HashMap::new(),
         true => {
             let running =
                 |record: &Record| (!record.helper).then(|| (record.name.clone(), record.updated));
-            let mut all: Vec<(String, u64)> = records.iter().filter_map(running).collect();
+            let mut all: Vec<(String, u64)> = look.records.iter().filter_map(running).collect();
             all.extend(reports.iter().map(|report| {
                 let listed = report.listed();
                 (listed.name, listed.updated)
@@ -299,13 +319,12 @@ pub(crate) fn look(shown: Vec<Shown>, wanted: Wanted) -> Found {
             named::newest(all)
         }
     };
-    Found {
+    Some(Found {
         places: found,
         named,
-        processes,
-        records,
+        look,
         reports,
-    }
+    })
 }
 
 /// The conversations of the panes in which Codex runs.
@@ -347,12 +366,13 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
 /// The record of the session a pane shows from the machine it is connected
 /// to. `machines` holds what the machines asked so far have answered.
 fn far_record(
+    look: &Look,
     pane: &Shown,
-    processes: &Processes,
+    seen: &Seen,
     machines: &mut Vec<(Route, Option<Vec<Record>>)>,
 ) -> Option<(Record, Route)> {
-    let name = sessions::name_on_screen(&pane.rows)?;
-    let route = far::route(pane.shell?, processes, far::args_of)?;
+    let name = seen.named.as_ref()?;
+    let route = far::route(look, pane.shell?, seen)?;
     let at = match machines.iter().position(|(known, _)| *known == route) {
         Some(at) => at,
         None => {
@@ -365,7 +385,7 @@ fn far_record(
         .1
         .as_ref()?
         .iter()
-        .filter(|record| record.name == name);
+        .filter(|record| record.name == *name);
     match (named.next(), named.next()) {
         (Some(record), None) => Some((record.clone(), route)),
         _ => None,

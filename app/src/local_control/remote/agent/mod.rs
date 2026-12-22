@@ -42,8 +42,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use self::screen::Pane;
+use super::keeper::Look;
 use super::ops::{self, PaneRef};
-use super::{BridgeSpawner, OpError, OpResult, chat, mirror, sessions};
+use super::{BridgeSpawner, OpError, OpResult, chat, mirror};
 
 /// Version of [`Snapshot`]. New fields may come without a new version;
 /// a client leaves out what it does not know.
@@ -224,28 +225,31 @@ enum Runs {
     Live(Box<live::Report>),
 }
 
+/// The code of an answer that says nothing about the pane: the computer is busy.
+const UNSEEN: &str = "unavailable";
+
 async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError> {
     let seen = chat::seen(pane, spawner).await?;
     let runs = tokio::task::spawn_blocking(move || {
-        let processes = sessions::processes();
-        let tmux = sessions::TmuxClients::default();
-        let tmux = |pid, command: &str| tmux.pane(pid, command);
+        let look = Look::here()?;
+        let on_screen = seen.on_screen();
         let reports = dirs::home_dir()
-            .map(|home| live::reports(&home, &processes))
+            .map(|home| live::reports(&home, &look.processes))
             .unwrap_or_default();
-        if let Some(report) = live::in_pane(seen.shell, &reports, &processes, tmux) {
-            return Some(Runs::Live(Box::new(report)));
+        if let Some(report) = live::in_pane(&look, seen.shell, &on_screen, &reports) {
+            return Some(Some(Runs::Live(Box::new(report))));
         }
-        let codex = codex::running(seen.shell, &seen.title, &processes, tmux);
-        match codex {
+        let codex = codex::running(&look, seen.shell, &on_screen);
+        Some(match codex {
             Some(running) => Some(Runs::Codex(running)),
-            None => claude::find(seen.shell, &seen.rows, &processes)
+            None => claude::find(&look, seen.shell, &on_screen)
                 .map(|found| Runs::Claude(Box::new(found))),
-        }
+        })
     })
     .await
     .ok()
-    .flatten();
+    .flatten()
+    .ok_or_else(|| OpError::new(UNSEEN, "it cannot be told just now what runs on this computer"))?;
     Ok(match runs {
         Some(Runs::Claude(found)) => Some(InTab::Claude(found)),
         Some(Runs::Codex(running)) => codex::find(running)
@@ -324,11 +328,13 @@ async fn follow(
             _ => None,
         };
         if looks % FIND_EVERY == 0 || told == Some(true) {
-            // The pane is gone, or the app closes: nothing more to say.
-            let Ok(now) = find(&pane, &spawner).await else {
-                return;
-            };
-            found = carried_on(found, now);
+            match find(&pane, &spawner).await {
+                Ok(now) => found = carried_on(found, now),
+                // It could not be told what runs: what was found before stands.
+                Err(err) if err.code == UNSEEN => {}
+                // The pane is gone, or the app closes: nothing more to say.
+                Err(_) => return,
+            }
         }
         let read = looks % READ_EVERY == 0 || told.is_some();
         if read {
