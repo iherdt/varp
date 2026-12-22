@@ -454,6 +454,12 @@ fn set_pane_name(
                 "pane metadata mutation cannot resolve the requested pane",
             ));
         };
+        // Fork: the only pane of a tab has the tab's name.
+        if pane_group.is_one_pane() {
+            pane_group.set_custom_title_only(title, ctx);
+            ctx.emit(crate::pane_group::Event::AppStateChanged);
+            return Ok(());
+        }
         pane.pane_configuration().update(ctx, |configuration, ctx| {
             if let Some(title) = title {
                 configuration.set_custom_vertical_tabs_title(title, ctx);
