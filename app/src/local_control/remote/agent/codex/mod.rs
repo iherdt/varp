@@ -337,6 +337,10 @@ impl Found {
                 let params = json!({ "threadId": thread, "input": input });
                 self.server.call("turn/start", params).await.map(drop)
             }
+            Task::Restart { .. } => Err(OpError::new(
+                "unsupported",
+                "Codex cannot be started again from here",
+            )),
             Task::Connectors
             | Task::MenuPick { .. }
             | Task::MenuPage { .. }
@@ -573,6 +577,8 @@ pub(in super::super) struct Listed {
     pub cwd: String,
     pub status: &'static str,
     pub updated: u64,
+    /// It can be started again from a client.
+    pub restarts: bool,
 }
 
 /// The conversations those terminals show, for the tab list.
@@ -603,6 +609,7 @@ pub(in super::super) async fn listed(all: Vec<Running>) -> Vec<Option<Listed>> {
                     None => "",
                 },
                 updated: thread.since.or(thread.updated).unwrap_or_default(),
+                restarts: false,
             })
         })
         .collect()

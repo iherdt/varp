@@ -21,6 +21,41 @@ use crate::workspace::Workspace;
 const MAX_LAYOUT_TABS: usize = 300;
 const MAX_LAYOUT_COMMAND: usize = 4096;
 
+/// Terminals that are left for other programs when a layout opens.
+const ROOM_LEFT: usize = 20;
+
+/// How many more tabs this computer has terminals for. A tab that gets none shows an error and
+/// nothing else, and then no other program gets one either. `None` when the system does not say.
+pub(super) fn room_for_tabs() -> Option<usize> {
+    let number = |text: String| text.trim().parse::<usize>().ok();
+    let (most, used) = if cfg!(target_os = "macos") {
+        let output = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.tty.ptmx_max"])
+            .output()
+            .ok()?;
+        // Each one in use has a device: ttys000, ttys001, ...
+        let used = std::fs::read_dir("/dev")
+            .ok()?
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                name.to_str()
+                    .and_then(|name| name.strip_prefix("ttys"))
+                    .is_some_and(|rest| rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .count();
+        (number(String::from_utf8(output.stdout).ok()?)?, used)
+    } else {
+        let kept = |name: &str| {
+            std::fs::read_to_string(format!("/proc/sys/kernel/pty/{name}"))
+                .ok()
+                .and_then(number)
+        };
+        (kept("max")?, kept("nr")?)
+    };
+    Some(most.saturating_sub(used).saturating_sub(ROOM_LEFT))
+}
+
 /// A layout as `layout.open` takes it: `tabs` [{title?, group? (index into groups), color?,
 /// cwd?, command?}], `groups` [{name?, color?, collapsed?, pinned?}], `name`?. A folder that is
 /// not on this Mac is looked for under this Mac's home (`/Users/other/code` → `~/code`), else
@@ -529,6 +564,12 @@ mod tests {
         // Something else ran since: the tab is named as always.
         assert_eq!(name("done", "USAGE"), None);
         assert_eq!(name("", "USAGE"), None);
+    }
+
+    #[test]
+    fn there_is_room_for_some_tabs() {
+        let room = room_for_tabs().expect("the system says how many terminals it has");
+        assert!(room < 1_000_000);
     }
 
     #[test]

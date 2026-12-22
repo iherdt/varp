@@ -23,6 +23,7 @@ use serde_json::Value;
 
 pub(super) mod act;
 mod read;
+pub(super) mod restart;
 
 use super::super::far::{self, Route};
 use super::super::sessions::{self, Processes, Record};
@@ -579,6 +580,7 @@ fn snapshot(
         "connectors",
         "rewind",
         "effort",
+        "restart",
     ];
     if anthropic {
         can.push("model");
