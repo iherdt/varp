@@ -65,6 +65,7 @@ const OPERATIONS: &[&str] = &[
     "tab.move",
     "layout.open",
     "window.close",
+    "window.merge",
     "watch",
     "unwatch",
 ];
@@ -137,6 +138,7 @@ pub(super) fn handle(
         "tab.move" => tab_move(args, ctx),
         "layout.open" => layout_open(args, ctx),
         "window.close" => window_close(args, ctx),
+        "window.merge" => window_merge(args, ctx),
         other => Err(OpError::new(
             "unknown_op",
             format!("unknown operation {other:?}"),
@@ -417,6 +419,54 @@ fn window_close(args: &Value, ctx: &mut Ctx) -> OpResult {
     ctx.windows()
         .close_window(window_id, warpui::platform::TerminationMode::ForceTerminate);
     Ok(json!({}))
+}
+
+/// Puts the tabs of all windows into one, `into` or the one with the most tabs, and closes the
+/// others. What runs in the tabs goes on. With `tidy`, a tab that only waits for a session that
+/// another tab has gives that one its place (see `kept::twins`).
+fn window_merge(args: &Value, ctx: &mut Ctx) -> OpResult {
+    let all = workspaces(ctx);
+    let into = match optional_str(args, "into")? {
+        Some(wanted) => all
+            .iter()
+            .find(|workspace| workspace.window_id(ctx).to_string() == wanted),
+        None => all
+            .iter()
+            .max_by_key(|workspace| workspace.read(ctx, |workspace, _| workspace.tabs.len())),
+    }
+    .cloned()
+    .ok_or_else(|| OpError::new("not_found", "no such window"))?;
+    let target = into.window_id(ctx);
+    let mut moved = 0;
+    for workspace in all {
+        if workspace.id() == into.id() {
+            continue;
+        }
+        let source = workspace.window_id(ctx);
+        let tabs = workspace.update(ctx, |workspace, ctx| workspace.remote_give_away_tabs(ctx));
+        moved += tabs.len();
+        for tab in &tabs {
+            ctx.transfer_view_tree_to_window(tab.view(), source, target);
+        }
+        into.update(ctx, |workspace, ctx| {
+            workspace.remote_take_over_tabs(tabs, ctx)
+        });
+        workspace.update(ctx, |workspace, ctx| {
+            workspace.close_window_for_content_transfer(ctx)
+        });
+    }
+    let mut closed = 0;
+    if args.get("tidy").and_then(Value::as_bool) == Some(true) {
+        let state = into.read(ctx, |workspace, ctx| {
+            super::state::workspace_state(workspace, ctx)
+        });
+        let twins = super::kept::twins(&state);
+        closed = into.update(ctx, |workspace, ctx| {
+            workspace.remote_replace_waiting_tabs(&twins, ctx)
+        });
+    }
+    let tabs = into.read(ctx, |workspace, _| workspace.tabs.len());
+    Ok(json!({ "moved": moved, "closed": closed, "tabs": tabs, "window": target.to_string() }))
 }
 
 /// Opens tabs a phone sends, taken from another Mac's tab list, in a new window, the way a

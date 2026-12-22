@@ -5,11 +5,28 @@
 //! file wraps them. It lives below `workspace::view` to reach the private
 //! helpers without changing their visibility.
 
-use warp_features::FeatureFlag;
-use warpui::ViewContext;
+use std::collections::HashMap;
 
-use super::{Workspace, group_member_indices};
+use warp_features::FeatureFlag;
+use warpui::elements::DraggableState;
+use warpui::{EntityId, ViewContext};
+
+use super::{TransferredTab, Workspace, group_member_index_range, group_member_indices};
+use crate::tab::{SelectedTabColor, TabData};
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
+
+/// A tab on its way from one window into another, what runs in it included.
+pub(crate) struct TabOnTheWay {
+    tab: TransferredTab,
+    group: Option<TabGroup>,
+    pinned: bool,
+}
+
+impl TabOnTheWay {
+    pub(crate) fn view(&self) -> EntityId {
+        self.tab.pane_group.id()
+    }
+}
 
 /// One tab-group change requested through the remote bridge.
 #[derive(Debug, Clone)]
@@ -42,6 +59,164 @@ pub(crate) enum RemoteGroupOp {
 }
 
 impl Workspace {
+    /// All tabs of this window, to be taken over by another one. The caller moves their views
+    /// there and closes this window with `close_window_for_content_transfer`.
+    pub(crate) fn remote_give_away_tabs(
+        &mut self,
+        ctx: &mut ViewContext<Self>,
+    ) -> Vec<TabOnTheWay> {
+        let tabs: Vec<TabOnTheWay> = (0..self.tabs.len())
+            .filter_map(|index| {
+                let mut tab = self.tab_transfer_info_at_index(index, ctx)?;
+                tab.draggable_state = DraggableState::default();
+                let data = &self.tabs[index];
+                Some(TabOnTheWay {
+                    tab,
+                    group: data
+                        .group_id
+                        .and_then(|group| self.tab_groups.get(&group).cloned()),
+                    pinned: data.pinned,
+                })
+            })
+            .collect();
+        for tab in &tabs {
+            self.prepare_for_transferred_tab_attach(&tab.tab.pane_group, ctx);
+        }
+        tabs
+    }
+
+    /// Puts the tabs of another window behind this one's, in their order. A tab of a group joins
+    /// the group of that name here, or brings its group along. The tab in front stays in front.
+    pub(crate) fn remote_take_over_tabs(
+        &mut self,
+        tabs: Vec<TabOnTheWay>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let front = self
+            .tabs
+            .get(self.active_tab_index)
+            .map(|tab| tab.pane_group.id());
+        let mut groups: HashMap<TabGroupId, TabGroupId> = HashMap::new();
+        for TabOnTheWay { tab, group, pinned } in tabs {
+            let group_id = group.map(|group| {
+                *groups.entry(group.id).or_insert_with(|| {
+                    let same = self
+                        .tab_groups
+                        .values()
+                        .find(|here| here.name.is_some() && here.name == group.name)
+                        .map(|here| here.id);
+                    same.unwrap_or_else(|| {
+                        let mut new = TabGroup::new();
+                        new.name = group.name.clone();
+                        new.color = group.color;
+                        new.collapsed = group.collapsed;
+                        let id = new.id;
+                        self.tab_groups.insert(id, new);
+                        id
+                    })
+                })
+            });
+            // Behind the members of its group, which stand together; a pinned one behind the
+            // pinned; any other at the end.
+            let pinned = pinned && group_id.is_none();
+            let index = group_id
+                .and_then(|group| group_member_index_range(&self.tabs, group))
+                .map(|(_, last)| last + 1)
+                .or_else(|| {
+                    pinned.then(|| {
+                        self.tabs
+                            .iter()
+                            .rposition(|tab| tab.pinned)
+                            .map_or(0, |last| last + 1)
+                    })
+                })
+                .unwrap_or(self.tabs.len());
+            let view = tab.pane_group;
+            ctx.subscribe_to_view(&view, move |me, pane_group, event, ctx| {
+                me.handle_file_tree_event(pane_group, event, ctx)
+            });
+            self.tab_mru_order.push(view.id());
+            let mut data = TabData::new(view);
+            data.selected_color = tab
+                .color
+                .map_or(SelectedTabColor::Unset, SelectedTabColor::Color);
+            data.group_id = group_id;
+            data.pinned = pinned;
+            self.tabs.insert(index, data);
+        }
+        self.remote_bring_to_front(front, ctx);
+    }
+
+    /// Tabs that only wait for a session that is open in another tab of this window: that one
+    /// takes the place, the group, the color and the name of the one that waits, which is
+    /// closed. `pairs`: the tab that waits and the one with the session. When several wait for
+    /// one session, the first has the place.
+    pub(crate) fn remote_replace_waiting_tabs(
+        &mut self,
+        pairs: &[(String, String)],
+        ctx: &mut ViewContext<Self>,
+    ) -> usize {
+        let mut front = self
+            .tabs
+            .get(self.active_tab_index)
+            .map(|tab| tab.pane_group.id());
+        let mut placed: Vec<&str> = Vec::new();
+        let mut closed = 0;
+        for (waiting, live) in pairs {
+            let place = |tabs: &[TabData], id: &str| {
+                tabs.iter()
+                    .position(|tab| tab.pane_group.id().to_string() == id)
+            };
+            let (Some(at), Some(from)) = (place(&self.tabs, waiting), place(&self.tabs, live))
+            else {
+                continue;
+            };
+            if at == from {
+                continue;
+            }
+            let (waits, runs) = (
+                self.tabs[at].pane_group.clone(),
+                self.tabs[from].pane_group.clone(),
+            );
+            if front == Some(waits.id()) {
+                front = Some(runs.id());
+            }
+            if !placed.contains(&live.as_str()) {
+                placed.push(live);
+                let name = waits.as_ref(ctx).custom_title(ctx);
+                if name.is_some() && runs.as_ref(ctx).custom_title(ctx).is_none() {
+                    runs.update(ctx, |tab, _| tab.set_custom_title_only(name));
+                }
+                // The two change places; group, pin and color stay with the place.
+                self.tabs.swap(at, from);
+                let (low, high) = (at.min(from), at.max(from));
+                let (left, right) = self.tabs.split_at_mut(high);
+                let (one, other) = (&mut left[low], &mut right[0]);
+                std::mem::swap(&mut one.group_id, &mut other.group_id);
+                std::mem::swap(&mut one.pinned, &mut other.pinned);
+                std::mem::swap(&mut one.selected_color, &mut other.selected_color);
+            }
+            if let Some(index) = place(&self.tabs, waiting) {
+                self.remove_tab(index, false, true, ctx);
+                closed += 1;
+            }
+        }
+        self.remote_bring_to_front(front, ctx);
+        closed
+    }
+
+    fn remote_bring_to_front(&mut self, tab: Option<EntityId>, ctx: &mut ViewContext<Self>) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|known| Some(known.pane_group.id()) == tab)
+        {
+            self.activate_tab_internal(index, ctx);
+        }
+        ctx.dispatch_global_action("workspace:save_app", ());
+        ctx.notify();
+    }
+
     /// Applies one tab-group change. Returns the id of the group it created, if any.
     pub(crate) fn apply_remote_group_op(
         &mut self,
