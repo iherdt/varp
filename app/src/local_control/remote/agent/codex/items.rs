@@ -135,10 +135,12 @@ pub(super) fn begun(item: &Value, at: Option<u64>) -> Vec<Value> {
     let Some(id) = item["id"].as_str().filter(|_| is_step(item)) else {
         return Vec::new();
     };
-    vec![with_time(
-        json!({ "t": "tool", "id": id, "name": item["type"], "label": label(item) }),
-        at,
-    )]
+    let mut step = json!({ "t": "tool", "id": id, "name": item["type"], "label": label(item) });
+    let files = files(item);
+    if !files.is_empty() {
+        step["files"] = json!(files);
+    }
+    vec![with_time(step, at)]
 }
 
 /// An item that is complete. `announced`: its beginning was told before.

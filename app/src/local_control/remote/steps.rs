@@ -168,7 +168,8 @@ fn came_back(
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|block| block["text"].as_str())
+            // A search for tools comes back with their names.
+            .filter_map(|block| block["text"].as_str().or(block["tool_name"].as_str()))
             .collect::<Vec<_>>()
             .join("\n"),
     };
@@ -469,6 +470,19 @@ mod tests {
                 ("Output", "output", "(nothing)"),
             ]
         );
+
+        // What a search for tools has found.
+        let search = call("ToolSearch", json!({"query": "select:WebFetch,WebSearch"}));
+        let found = json!([
+            {"type": "tool_reference", "tool_name": "WebFetch"},
+            {"type": "tool_reference", "tool_name": "WebSearch"},
+        ]);
+        let step = in_records(
+            &lines(&[search, back(found, false, Value::Null)]),
+            "toolu_01",
+        )
+        .unwrap();
+        assert_eq!(seen(&step)[1], ("Output", "output", "WebFetch\nWebSearch"));
     }
 
     #[test]
