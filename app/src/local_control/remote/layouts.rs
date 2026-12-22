@@ -302,6 +302,39 @@ pub(crate) fn left_session(line: &str) -> bool {
         || line.starts_with("mosh: Last contact")
 }
 
+/// The name a tab keeps after its session went on elsewhere, from the last line of the command
+/// that was in it and the title it had while that ran: the session tmux names, else that title;
+/// for a line that says how to resume, what the command names. The shell has put its folder in
+/// the title by then, which says nothing about the tab.
+pub(crate) fn left_name(line: &str, title: &str) -> Option<String> {
+    let line = line.trim();
+    let title = title.trim();
+    let session = line
+        .strip_prefix("[detached (from session ")
+        .and_then(|rest| rest.strip_suffix(")]"));
+    let name = if let Some(session) = session {
+        // tmux writes some characters of a name as "_": the title has them.
+        let written: String = title
+            .chars()
+            .map(|c| if matches!(c, '.' | ':') { '_' } else { c })
+            .collect();
+        if written == session { title } else { session }
+    } else if left_session(line) {
+        title
+    } else {
+        let at = line.to_ascii_lowercase().find("resume with ")?;
+        line.get(at + "resume with ".len()..)?
+            .trim_end_matches('.')
+            .split_whitespace()
+            .filter(|word| !word.starts_with('-'))
+            .skip(1)
+            .last()?
+    };
+    // A session's bare id is no name.
+    let id = name.len() >= 32 && name.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    (!name.is_empty() && !id).then(|| name.to_owned())
+}
+
 /// Runs the last command again in each of these terminals that sits at its prompt after its
 /// session went on elsewhere (`left_session`). Answers how many.
 pub(crate) fn reattach(
@@ -457,6 +490,45 @@ mod tests {
             "deploy.sh: line 3: echo: write error: Broken pipe"
         ));
         assert!(!left_session(""));
+    }
+
+    #[test]
+    fn a_tab_keeps_the_name_of_the_session_it_left() {
+        let name = |line: &str, title: &str| left_name(line, title);
+        let some = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            name("[detached (from session USAGE)]", "USAGE"),
+            some("USAGE")
+        );
+        assert_eq!(name("[detached (from session USAGE)]", ""), some("USAGE"));
+        assert_eq!(
+            name("[detached (from session 11x_ai)]", "11x.ai"),
+            some("11x.ai")
+        );
+        assert_eq!(
+            name("[detached (from session work)]", "vim notes"),
+            some("work")
+        );
+        assert_eq!(name("[mosh is exiting.]", "RING"), some("RING"));
+        assert_eq!(name("Connection to ilmini closed.", "RING"), some("RING"));
+        assert_eq!(name("Connection to ilmini closed.", ""), None);
+        assert_eq!(name("idle. resume with cr HSBC", "~/Base"), some("HSBC"));
+        assert_eq!(
+            name("idle. resume with cr HSBC -op", "~/Base"),
+            some("HSBC")
+        );
+        assert_eq!(name("Resume with tmux attach -t work.", ""), some("work"));
+        assert_eq!(
+            name(
+                "resume with claude --resume 0cf8fd38-3e6b-49d2-a58f-d901af602c29",
+                ""
+            ),
+            None
+        );
+        assert_eq!(name("resume with claude", ""), None);
+        // Something else ran since: the tab is named as always.
+        assert_eq!(name("done", "USAGE"), None);
+        assert_eq!(name("", "USAGE"), None);
     }
 
     #[test]
