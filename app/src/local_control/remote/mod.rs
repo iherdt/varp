@@ -42,10 +42,10 @@ mod chat;
 mod closing;
 mod far;
 mod files;
-mod mirror;
 pub(crate) mod keeper;
 pub(crate) mod kept;
 pub(crate) mod layouts;
+mod mirror;
 mod named;
 mod ops;
 pub(crate) mod phone;
@@ -224,7 +224,11 @@ impl RemoteBridgeServer {
         let Some(runtime) = self.runtime.as_ref() else {
             return Ok(());
         };
-        if self.socket_task.as_ref().is_some_and(|task| !task.is_finished()) {
+        if self
+            .socket_task
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
             return Ok(());
         }
         let socket_path = socket_path();
@@ -351,7 +355,11 @@ async fn serve_connection(
 /// A paired phone's connection, handed over by the phone server in this process: served
 /// like a client of the socket, with the phone's key, under which what it registers for
 /// notifications is kept (removing the phone removes that too).
-pub(super) async fn serve_phone(stream: tokio::net::UnixStream, spawner: BridgeSpawner, phone: String) {
+pub(super) async fn serve_phone(
+    stream: tokio::net::UnixStream,
+    spawner: BridgeSpawner,
+    phone: String,
+) {
     if let Err(error) = serve_stream(stream, spawner, Some(phone)).await {
         log::debug!("phone connection ended: {error}");
     }
@@ -424,7 +432,10 @@ async fn serve_stream(
             });
             continue;
         }
-        if matches!(request.op.as_str(), "chat.picture" | "chat.file" | "chat.step") {
+        if matches!(
+            request.op.as_str(),
+            "chat.picture" | "chat.file" | "chat.step"
+        ) {
             // Read meanwhile: the conversation it stands in goes on.
             let source = chat::Target::from_args(&request.args)
                 .map(|target| tasks.chats.get(&target.key()).cloned());
@@ -585,18 +596,39 @@ async fn handle_request(
         }
         // Leaves the session of tmux, screen or the like that the pane shows. It goes on.
         "pane.detach" => {
-            let seen = chat::seen(&ops::PaneRef::from_args(&request.args)?, spawner).await?;
-            let left = tokio::task::spawn_blocking(move || {
-                let look = keeper::Look::here()?;
-                Some(look.leave(seen.shell?, &seen.on_screen()))
-            });
-            match left.await.ok().flatten() {
-                Some(true) => Ok(json!({})),
-                _ => Err(OpError::new(
+            let pane = ops::PaneRef::from_args(&request.args)?;
+            let seen = chat::seen(&pane, spawner).await?;
+            let cannot = || {
+                OpError::new(
                     "unsupported",
                     "what runs in this pane cannot be left from here",
-                )),
+                )
+            };
+            let shell = seen.shell.ok_or_else(cannot)?;
+            let on_screen = seen.on_screen();
+            if seen.reads_kitty_keys {
+                let on_screen = on_screen.clone();
+                let first = tokio::task::spawn_blocking(move || {
+                    keeper::Look::here()?.before_leaving(shell, &on_screen)
+                });
+                if let Some(first) = first.await.ok().flatten() {
+                    let written = spawner
+                        .spawn(move |_, ctx| ops::write(&pane, first.as_bytes().to_vec(), ctx))
+                        .await;
+                    written.map_err(|_| cannot())??;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
             }
+            let left = tokio::task::spawn_blocking(move || {
+                let client = keeper::Look::here()?.leave(shell, &on_screen)?;
+                // An answer of the tool alone does not say that it has happened.
+                (0..15).find_map(|_| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    (!keeper::Look::here()?.runs(client)).then_some(())
+                })
+            });
+            left.await.ok().flatten().ok_or_else(cannot)?;
+            Ok(json!({}))
         }
         // Answered at once; what is found follows as an event, since other
         // machines may have to be asked and the client goes on meanwhile.

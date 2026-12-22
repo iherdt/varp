@@ -20,6 +20,7 @@ use super::keeper::{self, Look};
 use super::ops::PaneRef;
 use super::transcript::{self, History, Lines, Places};
 use super::{BridgeSpawner, OpError, OpResult, far, mirror, pictures, sessions};
+use warp_terminal::model::TermMode;
 
 /// How often the session file is looked at for new lines.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
@@ -59,6 +60,8 @@ pub(super) struct Seen {
     pub rows: Vec<String>,
     /// The title the program in it gave.
     pub title: String,
+    /// Whether the program in it has asked for keys in the kitty protocol.
+    pub reads_kitty_keys: bool,
 }
 
 impl Seen {
@@ -80,6 +83,7 @@ pub(super) async fn seen(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Seen
                 shell,
                 rows: mirror::screen_rows(&model),
                 title: model.terminal_title().unwrap_or_default(),
+                reads_kitty_keys: model.is_term_mode_set(TermMode::KEYBOARD_DISAMBIGUATE_ESCAPE),
             })
         })
         .await

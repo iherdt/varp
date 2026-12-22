@@ -203,7 +203,13 @@ impl Keeper for Zellij {
         true
     }
 
-    /// It takes one client off, and does not let it be chosen which.
+    /// It takes off the client that somebody typed into last, and nobody (without a word) when there
+    /// was no key since the client came. The release of the Caps Lock key counts as one.
+    fn before_leaving(&self) -> Option<&'static str> {
+        Some("\u{1b}[57358;1:3u")
+    }
+
+    /// It does not let it be chosen which client is taken off.
     fn leave(&self, _: &Client, view: &View, look: &Look) -> Option<Ask> {
         let server = view.kept.server?;
         let session = Session::of(server, look)?;
