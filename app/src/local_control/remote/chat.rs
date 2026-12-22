@@ -263,6 +263,23 @@ impl Source {
         }
     }
 
+    /// The records of the conversation that name the step `id`: with its call, and with what came
+    /// back (see `steps`).
+    pub(super) fn records_of(&self, id: &str) -> Vec<Vec<u8>> {
+        let Self::File(files) = self else {
+            return Vec::new();
+        };
+        (0..=PICTURES_BACK)
+            .map_while(|back| files.file(back))
+            .map(|file| match file {
+                File::Here(path, _) => pictures::records_with(&path, id, "\"message\""),
+                File::Far(route, session) => far::records_with(&route, &session, id),
+                File::Reported(_) => Vec::new(),
+            })
+            .find(|lines| !lines.is_empty())
+            .unwrap_or_default()
+    }
+
     /// The records of the conversation that may hold a picture of the item
     /// `id` (see `pictures`). Not for the app's own thread.
     pub(super) fn lines_with(&self, id: &str) -> Vec<Vec<u8>> {

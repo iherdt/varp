@@ -15,6 +15,8 @@ use super::{data, items};
 /// Items of the history a client is sent at first, and at a time later.
 const HISTORY_ITEMS: usize = 160;
 const EARLIER_ITEMS: usize = 120;
+/// How many parts of the history are looked through for one item.
+const ITEM_LOOKS: usize = 12;
 
 const CONNECT_AGAIN: Duration = Duration::from_secs(2);
 
@@ -51,6 +53,35 @@ impl Past {
             .ok_or_else(|| OpError::new("unavailable", "Codex's server is not there"))?;
         let (items, next) = part(&server, &self.thread, Some(cursor), EARLIER_ITEMS).await?;
         Ok(json!({ "items": items, "earlier": self.place(&next) }))
+    }
+
+    /// The item `id` as the server has it, looked for from the end.
+    pub async fn item(&self, id: &str) -> Result<Value, OpError> {
+        let server = server::connect()
+            .await
+            .ok_or_else(|| OpError::new("unavailable", "Codex's server is not there"))?;
+        let mut cursor = Value::Null;
+        for _ in 0..ITEM_LOOKS {
+            let mut params = json!({
+                "threadId": self.thread, "limit": HISTORY_ITEMS, "sortDirection": "desc",
+            });
+            if cursor.is_string() {
+                params["cursor"] = cursor;
+            }
+            let page = server.call("thread/items/list", params).await?;
+            let found = data(&page)
+                .iter()
+                .map(|entry| &entry["item"])
+                .find(|item| item["id"] == id);
+            if let Some(item) = found {
+                return Ok(item.clone());
+            }
+            cursor = page["nextCursor"].clone();
+            if !cursor.is_string() {
+                break;
+            }
+        }
+        Err(OpError::not_found("that step is not in the conversation"))
     }
 }
 
