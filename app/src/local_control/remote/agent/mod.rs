@@ -249,7 +249,12 @@ async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError>
     .await
     .ok()
     .flatten()
-    .ok_or_else(|| OpError::new(UNSEEN, "it cannot be told just now what runs on this computer"))?;
+    .ok_or_else(|| {
+        OpError::new(
+            UNSEEN,
+            "it cannot be told just now what runs on this computer",
+        )
+    })?;
     Ok(match runs {
         Some(Runs::Claude(found)) => Some(InTab::Claude(found)),
         Some(Runs::Codex(running)) => codex::find(running)
@@ -447,6 +452,17 @@ impl Drop for AtWork {
     }
 }
 
+/// What stands in front of a pane's key while its agent is started again.
+const STARTS_AGAIN: &str = "again:";
+
+/// Whether the agent in a pane is being started again: the pane is at its prompt for a moment, and
+/// that is not how it is left.
+pub(super) fn starts_again(tab: &str, pane: &str) -> bool {
+    let at_work = AT_WORK.lock().unwrap_or_else(PoisonError::into_inner);
+    at_work.contains(&format!("{STARTS_AGAIN}{tab}"))
+        || at_work.contains(&format!("{STARTS_AGAIN}{tab}/{pane}"))
+}
+
 /// The session in the pane, by the id clients know it by; `None` when there is none, or it is
 /// not known which.
 fn session_of(found: &Found) -> Option<String> {
@@ -473,7 +489,10 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
         match session.as_deref() {
             Some(session) if session == expected => {}
             Some(_) => {
-                return Err(OpError::new("stale", "that session is no longer in this tab"));
+                return Err(OpError::new(
+                    "stale",
+                    "that session is no longer in this tab",
+                ));
             }
             // It ended, or its computer does not answer, or a question stands where its name was.
             None => {
@@ -510,6 +529,7 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
                 stop_tasks,
                 one_of_all,
             };
+            let _told = AtWork::begin(format!("{STARTS_AGAIN}{}", pane.key()));
             return claude::restart::restart(found, &InPane::new(&pane, &spawner), wish).await;
         }
         // Also one whose session was not found: its screen says the rest.

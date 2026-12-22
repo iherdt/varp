@@ -74,7 +74,8 @@ impl Keeper for Single {
         self.kept(&program, server, look).into_iter().collect()
     }
 
-    fn makes_one(&self, words: &[&str]) -> bool {
-        !self.makes.is_empty() && words.first() == Some(&self.makes)
+    fn instead(&self, words: &[&str], kept: &Kept) -> Option<String> {
+        let makes_one = !self.makes.is_empty() && words.first() == Some(&self.makes);
+        makes_one.then(|| kept.back.clone())
     }
 }

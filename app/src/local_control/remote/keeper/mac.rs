@@ -119,14 +119,20 @@ pub(super) const LISTED: &str = "pid=,ppid=,stat=,tdev=,comm=";
 /// The name of a terminal from the number of its device: `16/3` is `ttys003`.
 pub(super) fn terminal(listed: &str) -> Option<String> {
     let (major, minor) = listed.split_once('/')?;
-    let (major, minor): (i32, u32) = (major.parse().ok()?, minor.parse().ok()?);
-    static OF_TABS: std::sync::LazyLock<Option<i32>> = std::sync::LazyLock::new(|| {
+    let (major, minor): (i32, i32) = (major.parse().ok()?, minor.parse().ok()?);
+    // The tabs' kind of terminal is known once one was seen under its name. (It has a file there
+    // only while something has it open: also the first one is not always there.)
+    static OF_TABS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let name = format!("ttys{minor:03}");
+    if OF_TABS.get().is_none() {
         use std::os::unix::fs::MetadataExt as _;
-        let first = std::fs::metadata("/dev/ttys000").ok()?;
-        Some(libc::major(first.rdev() as libc::dev_t))
-    });
-    Some(match *OF_TABS == Some(major) {
-        true => format!("ttys{minor:03}"),
+        let its = std::fs::metadata(std::path::Path::new("/dev").join(&name)).ok();
+        if its.is_some_and(|its| its.rdev() as libc::dev_t == libc::makedev(major, minor)) {
+            let _ = OF_TABS.set(major);
+        }
+    }
+    Some(match OF_TABS.get() == Some(&major) {
+        true => name,
         false => listed.to_owned(),
     })
 }
@@ -146,8 +152,9 @@ pub(super) fn program(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(path)))
 }
 
-/// One variable of a process's environment.
-pub(super) fn variable(pid: u32, name: &str) -> Option<String> {
+/// What a process was started with: how many arguments, the program's path and zeros, the
+/// arguments, the environment. `None` for those of other users.
+fn started_with(pid: u32) -> Option<(usize, Vec<u8>)> {
     let mut what = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as c_int];
     let mut ask = |out: *mut c_void, size: &mut usize| {
         // SAFETY: `size` says how large `out` is; without one only the size is asked for.
@@ -162,15 +169,26 @@ pub(super) fn variable(pid: u32, name: &str) -> Option<String> {
         return None;
     }
     all.truncate(size);
-    // How many arguments, the program's path and zeros, the arguments, the environment.
     let count = i32::from_ne_bytes(all.get(..4)?.try_into().ok()?);
-    let mut words = all.get(4..)?.split(|b| *b == 0);
-    words.next()?;
-    words
-        .skip_while(|word| word.is_empty())
-        .skip(usize::try_from(count).ok()?)
-        .find_map(|word| {
-            let (key, value) = std::str::from_utf8(word).ok()?.split_once('=')?;
-            (key == name).then(|| value.to_owned())
-        })
+    let rest = all.get(4..)?;
+    let path = rest.iter().position(|b| *b == 0)?;
+    let zeros = rest[path..].iter().take_while(|b| **b == 0).count();
+    Some((usize::try_from(count).ok()?, rest[path + zeros..].to_vec()))
+}
+
+/// Its command line.
+pub(super) fn args(pid: u32) -> Option<String> {
+    let (count, words) = started_with(pid)?;
+    let words = words.split(|b| *b == 0).take(count);
+    let words: Vec<_> = words.map(String::from_utf8_lossy).collect();
+    Some(words.join(" "))
+}
+
+/// One variable of a process's environment.
+pub(super) fn variable(pid: u32, name: &str) -> Option<String> {
+    let (count, words) = started_with(pid)?;
+    words.split(|b| *b == 0).skip(count).find_map(|word| {
+        let (key, value) = std::str::from_utf8(word).ok()?.split_once('=')?;
+        (key == name).then(|| value.to_owned())
+    })
 }
