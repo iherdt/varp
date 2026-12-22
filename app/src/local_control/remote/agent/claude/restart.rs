@@ -139,10 +139,11 @@ const HOLD_WINDOW: &str = r##"
 /// the same number takes its place. Meanwhile a third one keeps the session. That goes in one
 /// message, which screen does in one go. The third one is closed by its name, on its own: a `kill`
 /// for whatever is in front would hit the new program when it is not there. The dead window of a
-/// program that does not start stays, and the session with it, until it is given up.
+/// program that does not start stays, and the session with it, until it is given up. (Apple's screen
+/// passes over that setting in the first half second after a window was replaced.)
 const IN_SCREEN: &str = r##"
         say() { SCREENDIR="@SDIR@" "@SCREEN@" -S "@SNAME@" "$@" > /dev/null 2>&1; };
-    as_before() { say -X zombie @ZOMBIE@; };
+    as_before() { sleep 2; say -X zombie @ZOMBIE@; };
     i=0; while kill -0 @ROOT@ 2>/dev/null && [ $i -lt 75 ]; do i=$((i+1)); sleep 0.2; done;
     back && { as_before; exit 0; };
     say -p @N@ -X eval
@@ -392,6 +393,9 @@ fn way(stands: &Stands, id: &str, name: &str, now: &Settings) -> Result<Way, Str
     }
     if stands.crowded {
         return Err("its screen has other windows, or is shown in two places".to_owned());
+    }
+    if stands.window.as_ref().is_some_and(|window| window.given) {
+        return Err("it was started with a variable in front, which Varp cannot repeat".to_owned());
     }
     if let Some(window) = &stands.window {
         // No shell reads it there.
@@ -781,11 +785,6 @@ pub(in super::super) async fn restart(
         .map_err(|why| OpError::new("unsupported", why))?;
     let (root, parent) = (stands.root.to_string(), stands.parent.to_string());
     let (binary, socket) = stands.tmux.clone().unwrap_or_default();
-    // Nothing gives a program in a window of screen the variables that this one had.
-    if matches!(way, Way::InWindow(..)) && record.config.is_some() {
-        let why = "it runs in screen with a configuration folder of its own";
-        return Err(OpError::new("unsupported", why));
-    }
     let window = match &way {
         Way::InWindow(command, window) => Some(message_for(command, window, &record.cwd)?),
         _ => None,

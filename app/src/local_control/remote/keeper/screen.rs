@@ -331,6 +331,9 @@ pub(in super::super) struct Window {
     pub starts_in: String,
     /// The person's own keys for windows that have ended (`zombie`). Empty when there are none.
     pub zombie: String,
+    /// A variable was given to the program on screen's own command line (`screen env A=b claude`).
+    /// All others it has from the server, and so will the next one.
+    pub given: bool,
 }
 
 /// The window in which `pid` was started as its own command, with nothing but the system's `login`
@@ -371,6 +374,10 @@ pub(in super::super) fn window_of(pid: u32, look: &Look) -> Option<Window> {
         root,
         starts_in,
         zombie: setting("zombie", settings.as_deref()),
+        given: look
+            .args(server)?
+            .split_whitespace()
+            .any(|word| word == "env" || word.ends_with("/env")),
     })
 }
 
