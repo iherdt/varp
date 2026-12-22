@@ -6,6 +6,8 @@
 #
 #   script/personal/release VERSION APP OUTDIR
 #
+# OUTDIR is a lasting folder that is backed up, not one for build output.
+#
 # Needs a "Developer ID Application" identity in the keychain and the App
 # Store Connect API key in the environment: ASC_KEY_ID, ASC_ISSUER_ID and
 # ASC_PRIVATE_KEY_PATH (the .p8 file). Nothing of it is kept here.
@@ -67,6 +69,16 @@ git merge-base --is-ancestor "$COMMIT" origin/personal || fail "HEAD is not push
 if TAGGED="$(git rev-parse -q --verify "refs/tags/v$VERSION^{commit}")"; then
   [[ "$TAGGED" == "$COMMIT" ]] || fail "tag v$VERSION is on another commit"
 fi
+
+# The symbols of this very program, to read crash reports with: the next build overwrites them, and
+# they cannot be made again from the source. They are kept beside the disk image, not published.
+uuid_of() { dwarfdump --uuid "$1" 2>/dev/null | awk '{print $2; exit}'; }
+SYMBOLS="$(dirname "$APP")/../../$(basename "$EXE").dSYM"
+[[ -d "$SYMBOLS" && -n "$(uuid_of "$EXE")" && "$(uuid_of "$SYMBOLS")" == "$(uuid_of "$EXE")" ]] || fail "no symbols of this build at $SYMBOLS"
+KEPT="$OUT/Varp-$VERSION-$ARCH.dSYM"
+mkdir -p "$KEPT" && rsync -aL --delete "$SYMBOLS/" "$KEPT/"
+[[ "$(uuid_of "$KEPT")" == "$(uuid_of "$EXE")" ]] || fail "the symbols were not kept at $KEPT"
+echo "Symbols: $KEPT"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/varp-release.XXXXXX")"
 trap '/bin/rm -rf "$WORK"' EXIT
