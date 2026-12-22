@@ -2646,10 +2646,14 @@ fn test_selecting_rename_from_pane_context_menu_preserves_editor_focus() {
 
         let workspace = mock_workspace(&mut app);
         let (menu, locator) = workspace.update(&mut app, |workspace, ctx| {
-            let pane_group = workspace.active_tab_pane_group();
+            let pane_group = workspace.active_tab_pane_group().clone();
+            // Fork: the only pane of a tab has the tab's name, so there are two.
+            pane_group.update(ctx, |pane_group, ctx| {
+                pane_group.add_terminal_pane(Direction::Right, None, ctx)
+            });
             let locator = PaneViewLocator {
                 pane_group_id: pane_group.id(),
-                pane_id: pane_group.as_ref(ctx).pane_id_from_index(0).unwrap(),
+                pane_id: pane_group.as_ref(ctx).focused_pane_id(ctx),
             };
             workspace.toggle_vertical_tabs_pane_context_menu(
                 0,
@@ -6021,6 +6025,82 @@ fn test_vertical_tabs_arranged_by_session_status() {
     });
 }
 
+/// Fork: a name given to the row of a tab while the list was by pane was the pane's. It then stood in
+/// the list for good: a later name of the tab, from here or from a phone, was only seen on the phone.
+#[test]
+fn test_a_tab_of_one_pane_has_one_name() {
+    use VerticalTabsDisplayGranularity::{Panes, Tabs};
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let workspace = mock_workspace(&mut app);
+        // The list by tab, by pane, and what a phone is told.
+        let seen = |app: &App| {
+            workspace.read(app, |workspace, ctx| {
+                let tab = workspace.tabs[0].pane_group.as_ref(ctx);
+                let list = |rows| super::vertical_tabs::titles_in_list(tab, rows, workspace.window_id, ctx);
+                let state = crate::local_control::remote::state::workspace_state(workspace, ctx);
+                let phone = state["tabs"][0]["custom_title"].as_str().map(str::to_owned);
+                (list(Tabs), list(Panes), phone)
+            })
+        };
+        let name_pane = |app: &mut App, at: usize, name: &str| {
+            workspace.update(app, |workspace, ctx| {
+                workspace.tabs[0].pane_group.clone().update(ctx, |tab, ctx| {
+                    let pane = tab.visible_pane_ids()[at];
+                    let configuration = tab.pane_by_id(pane).unwrap().pane_configuration();
+                    configuration.update(ctx, |configuration, ctx| {
+                        configuration.set_custom_vertical_tabs_title(name, ctx)
+                    });
+                })
+            })
+        };
+        let rename = |app: &mut App, name: Option<&str>| {
+            workspace.update(app, |workspace, ctx| {
+                workspace.apply_remote_tab_rename(0, name, ctx).unwrap()
+            })
+        };
+        let all = |name: &str| (vec![name.to_owned()], vec![name.to_owned()], Some(name.to_owned()));
+        let unnamed = seen(&app);
+        assert_eq!(unnamed.2, None);
+
+        name_pane(&mut app, 0, "VMBP");
+        assert_eq!(seen(&app), all("VMBP"), "the phone knows a name given here");
+        rename(&mut app, Some("VHMBP"));
+        assert_eq!(seen(&app), all("VHMBP"), "and the list one given there");
+        // As version 1.0.3 left it, both kept.
+        name_pane(&mut app, 0, "VMBP");
+        assert_eq!(seen(&app), all("VHMBP"));
+
+        // "Rename pane" on it renames the tab.
+        workspace.update(&mut app, |workspace, ctx| {
+            let tab = &workspace.tabs[0].pane_group;
+            let locator = PaneViewLocator {
+                pane_group_id: tab.id(),
+                pane_id: tab.as_ref(ctx).visible_pane_ids()[0],
+            };
+            workspace.rename_pane(locator, ctx);
+            assert!(workspace.current_workspace_state.is_tab_being_renamed());
+            workspace.set_active_tab_name("By hand", ctx);
+        });
+        assert_eq!(seen(&app), all("By hand"));
+        rename(&mut app, None);
+        assert_eq!(seen(&app), unnamed, "nothing of the older names comes back");
+
+        // Two panes have names of their own.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.tabs[0].pane_group.clone().update(ctx, |tab, ctx| {
+                tab.add_terminal_pane(Direction::Right, None, ctx)
+            })
+        });
+        name_pane(&mut app, 0, "api");
+        name_pane(&mut app, 1, "web");
+        rename(&mut app, Some("Work"));
+        let (by_tab, by_pane, phone) = seen(&app);
+        assert_eq!((by_tab, phone.as_deref()), (vec!["Work".to_owned()], Some("Work")));
+        assert_eq!(by_pane, ["api", "web"]);
+    });
+}
+
 /// Fork (remote bridge): `window.merge`.
 #[test]
 fn test_remote_merge_of_windows() {
@@ -6035,8 +6115,8 @@ fn test_remote_merge_of_windows() {
                 }
                 let mut groups: Vec<(String, crate::workspace::tab_group::TabGroupId)> = Vec::new();
                 for (index, (name, group)) in names.iter().enumerate() {
-                    workspace.tabs[index].pane_group.update(ctx, |tab, _| {
-                        tab.set_custom_title_only(Some((*name).to_owned()))
+                    workspace.tabs[index].pane_group.update(ctx, |tab, ctx| {
+                        tab.set_custom_title_only(Some((*name).to_owned()), ctx)
                     });
                     let Some(group) = group else { continue };
                     let known = groups.iter().find(|(known, _)| known == group).map(|(_, id)| *id);

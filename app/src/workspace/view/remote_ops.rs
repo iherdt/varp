@@ -183,9 +183,9 @@ impl Workspace {
             }
             if !placed.contains(&live.as_str()) {
                 placed.push(live);
-                let name = waits.as_ref(ctx).custom_title(ctx);
-                if name.is_some() && runs.as_ref(ctx).custom_title(ctx).is_none() {
-                    runs.update(ctx, |tab, _| tab.set_custom_title_only(name));
+                let name = waits.as_ref(ctx).given_name(ctx);
+                if name.is_some() && runs.as_ref(ctx).given_name(ctx).is_none() {
+                    runs.update(ctx, |tab, ctx| tab.set_custom_title_only(name, ctx));
                 }
                 // The two change places; group, pin and color stay with the place.
                 self.tabs.swap(at, from);
@@ -315,7 +315,7 @@ impl Workspace {
         self.tabs[tab_index]
             .pane_group
             .update(ctx, |pane_group, ctx| {
-                pane_group.set_custom_title_only(title);
+                pane_group.set_custom_title_only(title, ctx);
                 ctx.notify();
             });
         ctx.dispatch_global_action("workspace:save_app", ());

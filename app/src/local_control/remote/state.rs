@@ -31,7 +31,7 @@ pub(super) fn app_state(ctx: &mut ModelContext<LocalControlBridge>) -> Value {
     json!({ "windows": windows })
 }
 
-pub(super) fn workspace_state(workspace: &Workspace, ctx: &AppContext) -> Value {
+pub(crate) fn workspace_state(workspace: &Workspace, ctx: &AppContext) -> Value {
     let active_tab_index = workspace.active_tab_index();
     let tabs = workspace
         .tabs
@@ -195,7 +195,7 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
         "index": index,
         "active": is_active,
         "title": pane_group.display_title(ctx),
-        "custom_title": pane_group.custom_title(ctx),
+        "custom_title": pane_group.given_name(ctx),
         "color": tab.color().map(|color| color.to_string().to_lowercase()),
         "group": tab.group_id.map(|group_id| group_id.0.to_string()),
         "pinned": tab.pinned,
