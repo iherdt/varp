@@ -4,7 +4,6 @@
 //! end) is looked up without any tool, and none can notice. A tool is asked with a limit: one that
 //! hangs holds nothing up.
 
-use std::collections::HashMap;
 use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -51,8 +50,8 @@ pub(super) struct Ask {
 }
 
 pub(super) trait System: Send {
-    /// Every process's command line.
-    fn args(&self) -> HashMap<u32, String>;
+    /// The command line of a process.
+    fn args(&self, pid: u32) -> Option<String>;
     fn open_files(&self, pid: u32) -> Vec<Open>;
     /// The number of a terminal's device.
     fn device(&self, terminal: &str) -> Option<u64>;
@@ -163,15 +162,14 @@ impl Process {
 }
 
 impl System for Here {
-    fn args(&self) -> HashMap<u32, String> {
-        let mut ps = Command::new("/bin/ps");
-        ps.args(["-axwwo", "pid=,args="]);
-        let line = |line: &str| {
-            let (pid, args) = line.trim_start().split_once(char::is_whitespace)?;
-            Some((pid.parse().ok()?, args.trim().to_owned()))
-        };
-        let listing = printed(ps, Duration::from_secs(20)).unwrap_or_default();
-        listing.lines().filter_map(line).collect()
+    fn args(&self, pid: u32) -> Option<String> {
+        own::args(pid).or_else(|| {
+            // Another user's: `ps` may ask for that.
+            let mut ps = Command::new("/bin/ps");
+            ps.args(["-wwo", "args=", "-p", &pid.to_string()]);
+            let line = printed(ps, ANSWERS_WITHIN).ok()?;
+            Some(line.trim().to_owned()).filter(|line| !line.is_empty())
+        })
     }
 
     fn open_files(&self, pid: u32) -> Vec<Open> {

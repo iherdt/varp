@@ -376,7 +376,7 @@ fn history_in_the_items_every_client_knows() {
         found,
         [
             json!({ "t": "user", "id": "u", "text": "Hello", "images": 1, "at": at }),
-            json!({ "t": "tool", "id": "f", "name": "fileChange", "label": "Edit a.txt", "at": at }),
+            json!({ "t": "tool", "id": "f", "name": "fileChange", "label": "Edit a.txt", "files": ["/x/a.txt"], "at": at }),
             json!({ "t": "done", "id": "f", "error": true }),
             json!({ "t": "text", "id": "a", "text": "Done.", "at": at }),
             json!({ "t": "tool", "id": "m", "name": "mcpToolCall", "label": "gmail: list mail", "at": at }),

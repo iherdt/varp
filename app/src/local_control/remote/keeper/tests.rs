@@ -18,9 +18,9 @@ pub(super) struct Written {
 }
 
 impl System for Written {
-    fn args(&self) -> HashMap<u32, String> {
-        let one = |(pid, args): &(u32, &str)| (*pid, (*args).to_owned());
-        self.args.iter().map(one).collect()
+    fn args(&self, pid: u32) -> Option<String> {
+        let its = self.args.iter().find(|(at, _)| *at == pid);
+        its.map(|(_, args)| (*args).to_owned())
     }
     fn open_files(&self, pid: u32) -> Vec<Open> {
         let its = self.open.iter().filter(|(at, _)| *at == pid);
@@ -85,7 +85,7 @@ fn look(listing: &str, system: &Written) -> Look {
 
 fn agent_named(look: &Look, named: Option<&str>) -> Option<u32> {
     let find = |place: &Place| look.program_in(place, |pid| look.is_program(pid, &["agent"]));
-    let is_named = |pid: &u32| named.is_some() && look.args(*pid) == named;
+    let is_named = |pid: &u32| named.is_some() && look.args(*pid).as_deref() == named;
     look.find(20, &Seen::default(), find, is_named)
         .map(|(pid, _)| pid)
 }
@@ -114,7 +114,7 @@ fn a_tmux_client_shows_the_pane_its_terminal_is_on() {
         answers: vec![(
             "list-clients",
             None,
-            "c\t/dev/ttys001\t31\t30\tone-1\tFix it\nc\t\t32\t30\ttwo\tother\nc\t/dev/ttys009\t32\t30\ttwo\tother\n\
+            "c\t/dev/ttys001\t31\t30\t$1\tone-1\tFix it\nc\t\t32\t30\t$2\ttwo\tother\nc\t/dev/ttys009\t32\t30\t$2\ttwo\tother\n\
              p\t31\np\t32\n",
         )],
         ..Written::default()
@@ -140,7 +140,7 @@ fn a_popup_of_tmux_is_what_is_shown_only_when_the_screen_says_so() {
         answers: vec![(
             "list-clients",
             None,
-            "c\t/dev/ttys001\t31\t30\t0\t\np\t31\n",
+            "c\t/dev/ttys001\t31\t30\t$0\t0\t\np\t31\n",
         )],
         ..Written::default()
     };
@@ -243,7 +243,7 @@ fn a_keeper_inside_a_keeper() {
         (
             "list-clients",
             None,
-            "c\t/dev/ttys003\t51\t50\tinner\t\np\t51\n",
+            "c\t/dev/ttys003\t51\t50\t$0\tinner\t\np\t51\n",
         ),
     ];
     let windows = "31 22 Ss ttys002 login\n33 31 S+ ttys002 agent\n32 22 Ss ttys003 login\n41 32 S+ ttys003 tmux\n\
@@ -293,7 +293,7 @@ fn another_terminal_inside_the_pane() {
         answers: vec![(
             "list-clients",
             None,
-            "c\t/dev/ttys040\t31\t30\tw\t\np\t31\n",
+            "c\t/dev/ttys040\t31\t30\t$0\tw\t\np\t31\n",
         )],
         ..Written::default()
     };
@@ -398,7 +398,7 @@ fn what_is_typed_to_come_back() {
     // What the person typed on purpose: taken over, looked at only, a command of their own.
     for own in [
         "tmux attach -d -t x",
-        "tmux attach -r",
+        "tmux attach -r -t x",
         "cr x",
         "byobu",
         "tmux new -d -s x; tmux attach -t x",
@@ -414,7 +414,38 @@ fn what_is_typed_to_come_back() {
         way_back("screen -d -R -S api claude", &screen),
         "screen -d -R -S api claude"
     );
+    // Without a name it would take whichever was used last.
+    assert_eq!(way_back("tmux attach -r", &tmux), "tmux attach -t=x -r");
+    assert!(leads_elsewhere("tmux") && leads_elsewhere("screen -S api"));
+    assert!(!leads_elsewhere("tmux attach -t x") && !leads_elsewhere("cr x"));
+    // A value that is hidden is not typed with its asterisks.
+    assert_eq!(way_back("KEY=**** tmux", &tmux), "tmux attach -t=x");
     // A tmux that was started in a screen, for example: not this one's.
     assert_eq!(way_back("tmux", &screen), "tmux");
+    // What stands in front of the program stays there.
+    assert_eq!(
+        way_back("LANG=C A_1=x/y tmux", &tmux),
+        "LANG=C A_1=x/y tmux attach -t=x"
+    );
+    assert_eq!(way_back("a-b=c tmux", &tmux), "a-b=c tmux");
+    assert!(
+        is_keepers("TERM=xterm-256color tmux new") && !is_keepers("TERM=xterm-256color vim tmux")
+    );
     assert!(is_keepers("screen -S x") && !is_keepers("cr x") && !is_keepers(""));
+}
+
+/// Neovim runs its server part without a terminal, and a terminal of its own below that.
+#[test]
+fn a_program_without_a_terminal_in_between() {
+    let editor =
+        TAB.to_owned() + "21 20 S+ ttys001 nvim\n22 21 Ss ?? nvim\n23 22 Ss+ ttys002 agent\n";
+    let system = Written {
+        args: vec![(23, "agent")],
+        ..Written::default()
+    };
+    assert_eq!(agent(&look(&editor, &system)), Some(23));
+    // A keeper's server is the child of the client that started it, with everybody's sessions.
+    let server =
+        TAB.to_owned() + "21 20 S+ ttys001 tmux\n22 21 Ss ?? tmux\n23 22 Ss+ ttys002 agent\n";
+    assert_eq!(agent(&look(&server, &system)), None);
 }

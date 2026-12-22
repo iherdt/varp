@@ -62,6 +62,12 @@ pub(super) fn program(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(process(pid).join("exe")).ok()
 }
 
+pub(super) fn args(pid: u32) -> Option<String> {
+    let all = std::fs::read(process(pid).join("cmdline")).ok()?;
+    let line = String::from_utf8_lossy(&all).replace('\0', " ");
+    Some(line.trim_end().to_owned())
+}
+
 pub(super) fn variable(pid: u32, name: &str) -> Option<String> {
     let all = std::fs::read(process(pid).join("environ")).ok()?;
     all.split(|b| *b == 0).find_map(|word| {

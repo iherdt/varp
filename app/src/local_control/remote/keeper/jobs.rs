@@ -86,7 +86,7 @@ impl Keeper for Jobs {
         jobs.filter_map(kept).collect()
     }
 
-    fn makes_one(&self, words: &[&str]) -> bool {
+    fn instead(&self, words: &[&str], kept: &Kept) -> Option<String> {
         const GO_ON: [&str; 6] = [
             "attach",
             "-r",
@@ -96,7 +96,7 @@ impl Keeper for Jobs {
             "--session-id",
         ];
         let goes_on = |word: &&str| GO_ON.contains(&word.split('=').next().unwrap_or(word));
-        !words.iter().any(goes_on)
+        (!words.iter().any(goes_on)).then(|| kept.back.clone())
     }
 }
 
