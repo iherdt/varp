@@ -122,22 +122,56 @@ async fn page(pane: &impl Pane, id: &str) -> Result<Menu, OpError> {
         .ok_or_else(stale)
 }
 
-/// After a model was asked for with `confirm` (the phone switching many tabs at once, the
-/// person having said yes to it for all of them there): Claude Code asks first when the
-/// conversation is cached for the old model, and that question is answered yes. When none
-/// comes within a moment, none was needed.
-pub(in super::super) async fn confirm_model_switch(pane: &impl Pane) -> Result<(), OpError> {
-    let asked = wait(pane, Duration::from_secs(3), |screen| {
-        screen
-            .question
-            .filter(|question| matches!(question.about, About::Model))
-            .map(|_| ())
-    })
-    .await?;
-    if asked.is_some() {
-        pane.press(ENTER).await?;
+/// How long the program may take to say what became of a model that was asked
+/// for: a far pane shows it late, and the account may have to be asked.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(8);
+
+/// A model for many agents at once, the person having said yes to it for all
+/// of them on the phone. One that works or asks something is left as it is (the
+/// prompt is there while the program works, but a command typed then waits, and
+/// its question comes up later with nobody to answer it). "Switch model?" is
+/// answered yes, and nothing else is. Done only when the program says so.
+pub(in super::super) async fn switch_model(pane: &impl Pane, value: &str) -> Result<(), OpError> {
+    let now = screen(pane).await?;
+    if !now.ready || now.activity.is_some() {
+        return Err(OpError::new(
+            "busy",
+            "the agent is working or asks something",
+        ));
     }
-    Ok(())
+    let said = format!("/model {value}");
+    let before = read::answers(&pane.look().await?.0, &said).len();
+    command(pane, "model", value).await?;
+    let started = Instant::now();
+    let mut confirmed = false;
+    loop {
+        let (rows, _) = pane.look().await?;
+        if !confirmed && read::asks_to_switch(&rows) {
+            confirmed = true;
+            pane.press(ENTER).await?;
+        }
+        let answers = read::answers(&rows, &said);
+        let late = started.elapsed() >= ANSWERED_WITHIN;
+        // One more than before, or, when an older one has moved off the screen
+        // meanwhile, the last there is.
+        if let Some(answer) = answers.last().filter(|_| answers.len() > before || late) {
+            return if answer.starts_with("Set model to") {
+                Ok(())
+            } else {
+                Err(OpError::new(
+                    "refused",
+                    answer.chars().take(200).collect::<String>(),
+                ))
+            };
+        }
+        if late {
+            return Err(OpError::new(
+                "unconfirmed",
+                "the agent did not say that it switched",
+            ));
+        }
+        tokio::time::sleep(LOOK).await;
+    }
 }
 
 async fn ready(pane: &impl Pane) -> Result<(), OpError> {
