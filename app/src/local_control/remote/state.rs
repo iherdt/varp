@@ -9,6 +9,7 @@ use warpui::{AppContext, ModelContext};
 use super::super::LocalControlBridge;
 use super::keeper::memory;
 use crate::tab::TabData;
+use crate::terminal::TerminalView;
 use crate::terminal::model::TerminalModel;
 use crate::workspace::Workspace;
 
@@ -73,6 +74,44 @@ pub(super) struct LastCommand {
     pub(super) typed: String,
     /// The last line it printed. A tmux client that was detached says so there.
     pub(super) last_line: String,
+}
+
+impl LastCommand {
+    pub(super) fn about_sessions(&self) -> memory::Last {
+        memory::Last {
+            command: self.shown.clone(),
+            says: super::layouts::says(&self.last_line),
+        }
+    }
+
+    /// As it is told to others: a way back into a session that Varp typed is the command which
+    /// that session was begun with.
+    pub(super) fn told(&self, terminal: &str) -> String {
+        memory::first(terminal, &self.shown).map_or_else(|| self.shown.clone(), |(first, _)| first)
+    }
+
+    /// What is typed to run it again: Varp's own way back leads nowhere once the session has
+    /// ended.
+    pub(super) fn again(&self, terminal: &str) -> String {
+        match memory::first(terminal, &self.shown) {
+            Some((first, false)) => first,
+            _ => self.typed.clone(),
+        }
+    }
+
+    /// What is typed to be in that session: a command that is right as it is may hold a secret,
+    /// which is not in what is shown.
+    pub(super) fn way_into(&self, session: memory::Session) -> String {
+        match session.back == self.shown {
+            true => self.typed.clone(),
+            false => session.back,
+        }
+    }
+}
+
+/// Whether a program has the pane. A shell may start tmux by itself and never come to its prompt.
+pub(super) fn is_busy(terminal_view: &TerminalView) -> bool {
+    terminal_view.is_long_running() || terminal_view.model.lock().is_alt_screen_active()
 }
 
 /// Longest command that is offered again.
@@ -159,12 +198,23 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
             });
             if let Some(terminal_view) = pane_group.terminal_view_from_pane_id(pane_id, ctx) {
                 let terminal = terminal_view.id().to_string();
-                let session =
-                    |session: memory::Session| json!({ "by": session.by, "name": session.name });
+                let session = |session: memory::Session| {
+                    let mut said =
+                        json!({ "by": session.by, "name": session.name, "id": session.id });
+                    if session.leaves {
+                        said["leaves"] = json!(true);
+                    }
+                    said
+                };
                 let terminal_view = terminal_view.as_ref(ctx);
                 let size = terminal_view.size_info();
+                let busy = is_busy(terminal_view);
                 pane["terminal"] = json!(true);
-                pane["busy"] = json!(terminal_view.is_long_running());
+                pane["busy"] = json!(busy);
+                let tab = tab.pane_group.id().to_string();
+                if super::agent::starts_again(&tab, &pane_id.to_string()) {
+                    pane["restarting"] = json!(true);
+                }
                 pane["rows"] = json!(size.rows());
                 pane["cols"] = json!(size.columns());
                 pane["cwd"] = json!(terminal_view.pwd());
@@ -172,39 +222,33 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                 pane["resized"] = json!(terminal_view.has_remote_size_override());
                 // At the prompt: what ran last, so a viewer can offer to run it again
                 // (`pane.rerun`), and how it ended.
-                if !terminal_view.is_long_running() {
+                if !busy {
                     let model = terminal_view.model.lock();
                     let last = last_command(&model);
                     // The session that it has left, or the one with the name of its tab: a viewer
-                    // can offer to go (back) into it (`pane.rerun` with `left`). Not where the
-                    // tab says itself how to come back ("resume with work api").
-                    let says_how = |last: &LastCommand| {
-                        last.last_line.to_ascii_lowercase().contains("resume with ")
-                    };
-                    let of_its_name = || match last.as_ref().is_some_and(says_how) {
-                        true => None,
-                        false => memory::of_its_name(&terminal),
-                    };
-                    let left = last
-                        .as_ref()
-                        .and_then(|last| memory::left(&terminal, &last.shown))
-                        .or_else(of_its_name);
+                    // can offer to go (back) into it (`pane.rerun` with `left`).
+                    let about = last.as_ref().map(LastCommand::about_sessions);
+                    let left = memory::left(&terminal, about.as_ref())
+                        .or_else(|| memory::of_its_name(&terminal, about.as_ref()));
                     if let Some(left) = left {
                         pane["left"] = session(left);
                     }
                     if let Some(last) = last {
-                        pane["last_command"] = json!(last.shown);
+                        pane["last_command"] = json!(last.told(&terminal));
                         pane["last_line"] = json!(last.last_line);
                     }
                 } else {
                     // While a program runs: what started it, so a viewer can open the same
                     // tab on another Mac (`layout.open`).
                     let model = terminal_view.model.lock();
-                    if let Some((shown, secret)) = running_command(&model) {
-                        // tmux, screen or another keeper of sessions: which one, and the session.
-                        if let Some(kept) = memory::is_in(&terminal, &shown) {
-                            pane["kept"] = session(kept);
-                        }
+                    let command = running_command(&model);
+                    let shown = command.as_ref().map(|(shown, _)| shown.as_str());
+                    // tmux, screen or another keeper of sessions: which one, and the session.
+                    if let Some(kept) = memory::is_in(&terminal, shown.unwrap_or_default()) {
+                        pane["kept"] = session(kept);
+                    }
+                    if let Some(shown) = command {
+                        let (shown, secret) = memory::first(&terminal, &shown.0).unwrap_or(shown);
                         pane["running_command"] = json!(shown);
                         if secret {
                             pane["running_command_secret"] = json!(true);

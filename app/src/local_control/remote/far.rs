@@ -198,9 +198,9 @@ fn route_in(place: &Place, look: &Look) -> Option<Route> {
     // mosh first: its own ssh is gone once the connection stands, and an ssh
     // next to it would be something else.
     if let Some(pid) = named("mosh-client") {
-        return mosh_route(look.args(pid)?);
+        return mosh_route(&look.args(pid)?);
     }
-    ssh_route(look.args(named("ssh")?)?)
+    ssh_route(&look.args(named("ssh")?)?)
 }
 
 /// `ssh` options that take a value.

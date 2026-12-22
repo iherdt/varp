@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::super::sessions::folder_and_start;
@@ -100,23 +100,42 @@ impl Keeper for Screen {
         kept.into_iter().collect()
     }
 
-    fn makes_one(&self, words: &[&str]) -> bool {
+    fn instead(&self, words: &[&str], kept: &Kept) -> Option<String> {
         const TAKE_A_WORD: &str = "cehpsStT";
-        const ATTACH_OR_ASK: &str = "rRxdDlwXQvi";
-        let mut at = 0;
+        const ATTACH: &str = "rRxdD";
+        const ASK: &str = "lwXQvi";
+        let (mut at, mut attaches, mut takes_away, mut named) = (0, false, false, false);
         while let Some(flags) = words.get(at).and_then(|word| word.strip_prefix('-')) {
             at += 1;
             for (place, flag) in flags.char_indices() {
-                if ATTACH_OR_ASK.contains(flag) {
-                    return false;
+                if ASK.contains(flag) {
+                    return None;
                 }
+                attaches |= ATTACH.contains(flag);
+                takes_away |= matches!(flag, 'd' | 'D');
                 if TAKE_A_WORD.contains(flag) {
+                    named |= flag == 'S';
                     // It is the rest of this word, or the next one.
                     at += usize::from(place + flag.len_utf8() == flags.len());
                     break;
                 }
             }
         }
+        if attaches && (named || at < words.len()) {
+            return None;
+        }
+        // One that attaches takes the session that is free, and by now that may be another one.
+        // It is taken away from another terminal only where that was asked for.
+        Some(match attaches && takes_away {
+            true => {
+                let how = format!(" {} ", words.join(" "));
+                kept.back.replacen(" -x ", &how, 1)
+            }
+            false => kept.back.clone(),
+        })
+    }
+
+    fn can_be_left(&self) -> bool {
         true
     }
 
@@ -280,6 +299,10 @@ impl Screen {
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
             .collect();
+        // The server has one setting for the folder: two who ask at a time would take each
+        // other's answers.
+        let turn = turn(server);
+        let _mine = turn.lock().unwrap_or_else(PoisonError::into_inner);
         look.ask(Ask {
             whom: whom(server),
             program: PathBuf::from("/bin/sh"),
@@ -354,10 +377,8 @@ pub(in super::super) fn window_of(pid: u32, look: &Look) -> Option<Window> {
 /// The file with the person's settings: `-c FILE`, else what a variable says; `None` for the usual
 /// one.
 fn settings(server: u32, look: &Look) -> Option<String> {
-    let mut words = look
-        .args(server)?
-        .split_whitespace()
-        .skip_while(|word| *word != "-c");
+    let args = look.args(server)?;
+    let mut words = args.split_whitespace().skip_while(|word| *word != "-c");
     words.nth(1).map(str::to_owned).or_else(|| {
         let windows = look.children(server).iter();
         let mut inside = windows
@@ -379,6 +400,14 @@ fn setting(name: &str, file: Option<&str>) -> String {
         (said == name).then(|| value.trim().to_owned())
     };
     text.lines().filter_map(line).last().unwrap_or_default()
+}
+
+/// Whoever asks this server for numbers waits for this.
+fn turn(server: u32) -> Arc<Mutex<()>> {
+    static TURNS: Mutex<BTreeMap<u32, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+    turns.entry(server).or_default().clone()
 }
 
 /// While one question to a server waits, no other is asked.
@@ -419,9 +448,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_command_that_makes_a_session_each_time() {
-        let makes =
-            |line: &str| Screen.makes_one(&line.split_whitespace().skip(1).collect::<Vec<_>>());
+    fn what_is_typed_instead() {
+        let kept = Kept {
+            by: "screen",
+            name: "api".to_owned(),
+            back: "SCREENDIR=/s screen -x 22.api".to_owned(),
+            server: Some(22),
+        };
+        let instead = |line: &str| {
+            let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+            Screen.instead(&words, &kept)
+        };
+        // Each of these makes another session the next time, or takes one that is free.
         for line in [
             "screen",
             "screen -S api",
@@ -429,18 +467,22 @@ mod tests {
             "screen -Sdraw",
             "screen -U -t x vim",
             "screen -c rc -S x",
-        ] {
-            assert!(makes(line), "{line}");
-        }
-        for line in [
             "screen -r",
+            "screen -x",
+        ] {
+            assert_eq!(instead(line).as_ref(), Some(&kept.back), "{line}");
+        }
+        let taken = Some("SCREENDIR=/s screen -d -r 22.api");
+        assert_eq!(instead("screen -d -r").as_deref(), taken);
+        for line in [
             "screen -x api",
+            "screen -r 22.api",
             "screen -d -R -S api claude",
             "screen -DRS api",
             "screen -ls",
             "screen -S api -X quit",
         ] {
-            assert!(!makes(line), "{line}");
+            assert_eq!(instead(line), None, "{line}");
         }
     }
 }

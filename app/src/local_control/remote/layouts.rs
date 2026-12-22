@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use warp_core::ui::theme::AnsiColorIdentifier;
 use warpui::AppContext;
 
-use super::keeper::memory;
+use super::keeper::memory::{self, Says};
 use crate::launch_configs::launch_config::{
     CommandTemplate, LaunchConfig, PaneMode, PaneTemplateType, TabGroupTemplate, TabTemplate,
     WindowTemplate,
@@ -321,6 +321,22 @@ pub(crate) fn default_name(
 /// another one it is known what does (`keeper::memory`). The phone reads the same lines
 /// (`Rerun.swift`).
 pub(crate) fn left_session(line: &str) -> bool {
+    left_a_session(line) || connection_ended(line)
+}
+
+/// What a last line says about the session that was in a pane.
+pub(crate) fn says(line: &str) -> Says {
+    if connection_ended(line) || line.to_ascii_lowercase().contains("resume with ") {
+        Says::TheWay
+    } else if left_a_session(line) {
+        Says::Left(session_named(line).map(str::to_owned))
+    } else {
+        Says::Nothing
+    }
+}
+
+/// A keeper's word that its client was detached.
+fn left_a_session(line: &str) -> bool {
     let line = line.trim();
     // screen: "[detached]", "[remote detached from 22.api]", "[power detached]".
     let said = line
@@ -338,12 +354,14 @@ pub(crate) fn left_session(line: &str) -> bool {
     }) {
         return true;
     }
-    if line == "Session detached"
+    line == "Session detached"
         || line.starts_with("Session was detached from this client")
         || line == "herdr: detached from server"
-    {
-        return true;
-    }
+}
+
+/// The way to another computer or to the server of tmux ended.
+fn connection_ended(line: &str) -> bool {
+    let line = line.trim();
     if matches!(line, "[mosh is exiting.]" | "[lost server]" | "[lost tty]") {
         return true;
     }
@@ -364,17 +382,7 @@ pub(crate) fn left_session(line: &str) -> bool {
 pub(crate) fn left_name(line: &str, title: &str) -> Option<String> {
     let line = line.trim();
     let title = title.trim();
-    let session = line
-        .strip_prefix("[detached (from session ")
-        .and_then(|rest| rest.strip_suffix(")]"))
-        .or_else(|| {
-            let (_, said) = line.strip_suffix(']')?.split_once("detached from ")?;
-            // screen puts the number of its process in front.
-            let (number, name) = said.split_once('.').unwrap_or(("", said));
-            let numbered = number.bytes().all(|b| b.is_ascii_digit());
-            Some(if numbered { name } else { said })
-        });
-    let name = if let Some(session) = session {
+    let name = if let Some(session) = session_named(line) {
         // tmux writes some characters of a name as "_": the title has them.
         let written: String = title
             .chars()
@@ -397,6 +405,20 @@ pub(crate) fn left_name(line: &str, title: &str) -> Option<String> {
     (!name.is_empty() && !id).then(|| name.to_owned())
 }
 
+/// The session that such a line names.
+fn session_named(line: &str) -> Option<&str> {
+    let line = line.trim();
+    line.strip_prefix("[detached (from session ")
+        .and_then(|rest| rest.strip_suffix(")]"))
+        .or_else(|| {
+            let (_, said) = line.strip_suffix(']')?.split_once("detached from ")?;
+            // screen puts the number of its process in front.
+            let (number, name) = said.split_once('.').unwrap_or(("", said));
+            let numbered = number.bytes().all(|b| b.is_ascii_digit());
+            Some(if numbered { name } else { said })
+        })
+}
+
 /// Runs the last command again in each of these terminals that sits at its prompt after its
 /// session went on elsewhere (`left_session`). Answers how many.
 pub(crate) fn reattach(
@@ -407,15 +429,15 @@ pub(crate) fn reattach(
     for view in views {
         let typed = {
             let terminal_view = view.as_ref(ctx);
-            if terminal_view.is_long_running() {
+            if super::state::is_busy(terminal_view) {
                 continue;
             }
             let model = terminal_view.model.lock();
             let Some(last) = super::state::last_command(&model) else {
                 continue;
             };
-            match memory::left(&view.id().to_string(), &last.shown) {
-                Some(left) => left.back,
+            match memory::left(&view.id().to_string(), Some(&last.about_sessions())) {
+                Some(left) => last.way_into(left),
                 None if left_session(&last.last_line) => last.typed,
                 None => continue,
             }
