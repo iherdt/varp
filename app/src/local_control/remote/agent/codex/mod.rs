@@ -541,6 +541,7 @@ fn snapshot(said: &Said, thread: &Thread, by: By) -> Snapshot {
             name: thread.name.clone().unwrap_or_default(),
             cwd: thread.cwd.clone(),
             far: false,
+            run: None,
         },
         state: doing.map(|is| State {
             is,
