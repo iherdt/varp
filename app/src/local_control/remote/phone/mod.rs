@@ -108,11 +108,16 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 static RUNTIME: Mutex<Option<(tokio::runtime::Handle, super::BridgeSpawner)>> = Mutex::new(None);
 
 fn runtime() -> Option<(tokio::runtime::Handle, super::BridgeSpawner)> {
-    RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    RUNTIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What Settings > Remote Control shows.
@@ -142,17 +147,18 @@ pub fn snapshot() -> Snapshot {
     Snapshot {
         enabled,
         typed: state.invite.as_ref().and(state.typed.clone()),
-        away: if state.invite.is_some() { state.away.clone() } else { Vec::new() },
+        away: if state.invite.is_some() {
+            state.away.clone()
+        } else {
+            Vec::new()
+        },
         invite: state.invite.clone(),
-        request: state
-            .request
-            .as_ref()
-            .map(|request| Asking {
-                name: request.name.clone(),
-                choices: request.choices.clone(),
-                contested: request.contested,
-                round: request.round,
-            }),
+        request: state.request.as_ref().map(|request| Asking {
+            name: request.name.clone(),
+            choices: request.choices.clone(),
+            contested: request.contested,
+            round: request.round,
+        }),
         listening: state.listening.clone(),
     }
 }
@@ -181,7 +187,11 @@ fn listen() {
         return;
     };
     let mut state = state();
-    if state.server.as_ref().is_some_and(|server| !server.is_finished()) {
+    if state
+        .server
+        .as_ref()
+        .is_some_and(|server| !server.is_finished())
+    {
         return;
     }
     match store::host_key(&folder) {
@@ -209,7 +219,10 @@ fn stop_listening() {
     }
     super::agent::many::stop_all();
     bonjour::withdraw();
-    disconnect(live.into_iter().map(|(_, _, handle)| handle).collect(), "Remote Control is off");
+    disconnect(
+        live.into_iter().map(|(_, _, handle)| handle).collect(),
+        "Remote Control is off",
+    );
 }
 
 /// Ends connections, on the bridge's runtime: called from Settings on the app's main
@@ -218,7 +231,10 @@ fn disconnect(handles: Vec<russh::server::Handle>, why: &'static str) {
     if handles.is_empty() {
         return;
     }
-    let Some(runtime) = tokio::runtime::Handle::try_current().ok().or_else(|| runtime().map(|(runtime, _)| runtime)) else {
+    let Some(runtime) = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| runtime().map(|(runtime, _)| runtime))
+    else {
         return;
     };
     for handle in handles {
@@ -290,7 +306,11 @@ pub fn close_pairing() {
 /// The person turned the waiting phone away (the request `round`).
 pub fn deny(round: u64) {
     let mut state = state();
-    if state.request.as_ref().is_some_and(|request| request.round == round) {
+    if state
+        .request
+        .as_ref()
+        .is_some_and(|request| request.round == round)
+    {
         answer_locked(&mut state, Answer::Deny);
     }
 }
@@ -299,7 +319,11 @@ pub fn deny(round: u64) {
 /// only if it is the one the phone shows.
 pub fn pick(round: u64, choice: &str) {
     let mut state = state();
-    let Some(request) = state.request.as_ref().filter(|request| request.round == round) else {
+    let Some(request) = state
+        .request
+        .as_ref()
+        .filter(|request| request.round == round)
+    else {
         return;
     };
     let answer = if same(choice.as_bytes(), request.code.as_bytes()) {
@@ -385,7 +409,9 @@ pub fn remove_phone(key: &str) -> Result<(), String> {
 /// The bridge stops (its runtime goes, and the server with it): nothing is left that
 /// claims to listen. Whether Remote Control is on stays as chosen.
 pub(super) fn shutdown() {
-    *RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    *RUNTIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     let mut state = state();
     answer_locked(&mut state, Answer::Deny);
     state.invite = None;
@@ -398,7 +424,9 @@ pub(super) fn shutdown() {
 
 pub(super) fn start(runtime: &tokio::runtime::Handle, spawner: super::BridgeSpawner) {
     notice::set(spawner.clone());
-    *RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((runtime.clone(), spawner));
+    *RUNTIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((runtime.clone(), spawner));
     if store::folder().is_some_and(|folder| store::enabled(&folder)) {
         listen();
     }
@@ -430,15 +458,16 @@ async fn pair(
     // network: that one needs no code, the six digits alone decide.
     // A phone where the short code was typed is checked like one with the
     // whole code, and both derive the secret from the digits.
-    let (token, name, nearby, typed) = if let Some((token, name)) = invite::parse_pair_command(command) {
-        (token, name, false, None)
-    } else if let Some(name) = invite::parse_nearby_command(command) {
-        (invite::NEARBY, name, true, None)
-    } else if let Some((digits, name)) = invite::parse_code_command(command) {
-        (invite::typed_token(&digits), name, false, Some(digits))
-    } else {
-        return fail("request");
-    };
+    let (token, name, nearby, typed) =
+        if let Some((token, name)) = invite::parse_pair_command(command) {
+            (token, name, false, None)
+        } else if let Some(name) = invite::parse_nearby_command(command) {
+            (invite::NEARBY, name, true, None)
+        } else if let Some((digits, name)) = invite::parse_code_command(command) {
+            (invite::typed_token(&digits), name, false, Some(digits))
+        } else {
+            return fail("request");
+        };
     let (receiver, expires, round, opened) = {
         let mut state = state();
         let expires = {
@@ -472,14 +501,20 @@ async fn pair(
                 if peer_misses >= TYPED_TRIES_EACH {
                     return fail("closed");
                 }
-                let right = state.typed.as_deref().is_some_and(|code| same(code.as_bytes(), digits.as_bytes()));
+                let right = state
+                    .typed
+                    .as_deref()
+                    .is_some_and(|code| same(code.as_bytes(), digits.as_bytes()));
                 if !right {
                     match state.misses_by.iter_mut().find(|(by, _)| *by == peer) {
                         Some((_, misses)) => *misses += 1,
                         None => state.misses_by.push((peer, 1)),
                     }
                     state.typed_misses += 1;
-                    log::info!("pairing: a wrong short code was typed ({} of {TYPED_TRIES})", state.typed_misses);
+                    log::info!(
+                        "pairing: a wrong short code was typed ({} of {TYPED_TRIES})",
+                        state.typed_misses
+                    );
                     if state.typed_misses >= TYPED_TRIES {
                         answer_locked(&mut state, Answer::Deny);
                         state.invite = None;
@@ -527,7 +562,11 @@ async fn pair(
         // Only this request, and the pairing it came in on: the person may have opened
         // pairing again meanwhile, and another phone may be asking.
         let mut state = state();
-        if state.request.as_ref().is_some_and(|request| request.round == round) {
+        if state
+            .request
+            .as_ref()
+            .is_some_and(|request| request.round == round)
+        {
             state.request = None;
         }
         if state.invite_round == opened {
@@ -553,7 +592,9 @@ async fn pair(
             // Tests never reach real phones.
             #[cfg(not(test))]
             super::push::paired(&name);
-            serde_json::json!({ "ok": true, "mac": mac_name() }).to_string()
+            // One that found this Mac nearby knows only its addresses on this network.
+            serde_json::json!({ "ok": true, "mac": mac_name(), "addresses": addresses() })
+                .to_string()
         }
         Err(error) => {
             log::warn!("could not keep the paired phone: {error}");
@@ -567,17 +608,29 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The Mac's name as Sharing settings show it. Asked of the system at most once a minute:
-/// every `check` answers with it.
+/// The Mac's name as Sharing settings show it.
 pub(crate) fn mac_name() -> String {
-    static NAME: Mutex<Option<(std::time::Instant, String)>> = Mutex::new(None);
-    let mut name = NAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    static NAME: Named = Mutex::new(None);
+    now_and_then(&NAME, "ComputerName").unwrap_or_else(|| "Mac".to_owned())
+}
+
+/// Its name on the network, without `.local`.
+fn local_name() -> Option<String> {
+    static NAME: Named = Mutex::new(None);
+    now_and_then(&NAME, "LocalHostName")
+}
+
+type Named = Mutex<Option<(std::time::Instant, Option<String>)>>;
+
+/// Asked of the system at most once a minute: every `check` answers with it.
+fn now_and_then(name: &Named, key: &str) -> Option<String> {
+    let mut name = name.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((at, known)) = name.as_ref()
         && at.elapsed() < std::time::Duration::from_secs(60)
     {
         return known.clone();
     }
-    let fresh = scutil("ComputerName").unwrap_or_else(|| "Mac".to_owned());
+    let fresh = scutil(key);
     *name = Some((std::time::Instant::now(), fresh.clone()));
     fresh
 }
@@ -594,11 +647,14 @@ fn scutil(key: &str) -> Option<String> {
 /// Where a phone may reach this Mac: the IPv4 addresses of its network
 /// interfaces that are up (Wi-Fi and Ethernet first, then VPNs), then its
 /// `.local` name.
-fn addresses() -> Vec<String> {
-    let mut addresses: Vec<String> = interface_addresses().into_iter().map(|(_, ip)| ip).collect();
+pub(super) fn addresses() -> Vec<String> {
+    let mut addresses: Vec<String> = interface_addresses()
+        .into_iter()
+        .map(|(_, ip)| ip)
+        .collect();
     addresses.dedup();
     addresses.truncate(7);
-    if let Some(name) = scutil("LocalHostName") {
+    if let Some(name) = local_name() {
         addresses.push(format!("{name}.local"));
     }
     addresses
@@ -624,15 +680,19 @@ fn on_own_network(peer: std::net::IpAddr) -> bool {
     if peer.is_loopback() {
         return true;
     }
-    local_networks()
-        .into_iter()
-        .any(|(address, mask)| masked(address, mask) == masked(peer, mask) && masked(peer, mask).is_some())
+    local_networks().into_iter().any(|(address, mask)| {
+        masked(address, mask) == masked(peer, mask) && masked(peer, mask).is_some()
+    })
 }
 
 fn masked(address: std::net::IpAddr, mask: std::net::IpAddr) -> Option<u128> {
     match (address, mask) {
-        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(m)) => Some(u128::from(u32::from(a) & u32::from(m))),
-        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(m)) => Some((u128::from(a) & u128::from(m)) | (1 << 127)),
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(m)) => {
+            Some(u128::from(u32::from(a) & u32::from(m)))
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(m)) => {
+            Some((u128::from(a) & u128::from(m)) | (1 << 127))
+        }
         _ => None,
     }
 }
@@ -651,7 +711,10 @@ fn local_networks() -> Vec<(std::net::IpAddr, std::net::IpAddr)> {
         while !item.is_null() {
             let entry = &*item;
             item = entry.ifa_next;
-            if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() || entry.ifa_flags as i32 & libc::IFF_UP == 0 {
+            if entry.ifa_addr.is_null()
+                || entry.ifa_netmask.is_null()
+                || entry.ifa_flags as i32 & libc::IFF_UP == 0
+            {
                 continue;
             }
             let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy();
@@ -705,7 +768,9 @@ fn reverse_name(ip: &str) -> Option<String> {
         address.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
     }
     address.sin_family = libc::AF_INET as libc::sa_family_t;
-    address.sin_addr = libc::in_addr { s_addr: u32::from(ip).to_be() };
+    address.sin_addr = libc::in_addr {
+        s_addr: u32::from(ip).to_be(),
+    };
     let mut host = [0 as libc::c_char; 256];
     let result = unsafe {
         libc::getnameinfo(
@@ -753,7 +818,13 @@ fn interface_addresses() -> Vec<(u8, String)> {
                     continue;
                 }
                 let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy();
-                let rank = if name.starts_with("en") { 0 } else if name.starts_with("utun") { 1 } else { 2 };
+                let rank = if name.starts_with("en") {
+                    0
+                } else if name.starts_with("utun") {
+                    1
+                } else {
+                    2
+                };
                 found.push((rank, ip.to_string()));
             }
             libc::freeifaddrs(list);
