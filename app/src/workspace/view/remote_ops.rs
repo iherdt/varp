@@ -53,9 +53,6 @@ pub(crate) enum RemoteGroupOp {
     Ungroup {
         group_id: TabGroupId,
     },
-    Close {
-        group_id: TabGroupId,
-    },
 }
 
 impl Workspace {
@@ -266,11 +263,6 @@ impl Workspace {
             RemoteGroupOp::Ungroup { group_id } => {
                 self.remote_group_mut(group_id)?;
                 self.ungroup_tabs(group_id, ctx);
-                Ok(None)
-            }
-            RemoteGroupOp::Close { group_id } => {
-                self.remote_group_mut(group_id)?;
-                self.close_tab_group(group_id, ctx);
                 Ok(None)
             }
         }

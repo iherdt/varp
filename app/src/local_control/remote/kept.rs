@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use warpui::r#async::Timer;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
-use super::keeper::memory;
+use super::keeper::{self, memory};
 use super::{layouts, shown};
 use crate::terminal::general_settings::GeneralSettings;
 use crate::workspace::Workspace;
@@ -240,7 +240,14 @@ fn for_later(window: &mut Value, workspace: &Workspace, ctx: &AppContext) {
             let Some(terminal) = pane_group.terminal_view_from_pane_id(pane_id, ctx) else {
                 continue;
             };
-            let Some(command) = pane["running_command"].as_str() else {
+            // The one it is in, or that it left: the tab says then how to go back.
+            let command = pane["running_command"].as_str();
+            let left = || {
+                pane["left"]
+                    .is_object()
+                    .then(|| pane["last_command"].as_str())?
+            };
+            let Some(command) = command.or_else(left) else {
                 continue;
             };
             if let Some(later) = memory::for_later(&terminal.id().to_string(), command) {
@@ -259,10 +266,10 @@ fn look_at_sessions(ctx: &AppContext) {
     if memory::age() < OFTEN_ENOUGH || LOOKS.load(Ordering::Acquire) {
         return;
     }
-    let panes = shown::panes(ctx);
-    if !panes.have_a_keeper() {
+    if !memory::somebody_is_in() && !shown::somebody_runs_a_keeper(ctx) {
         return;
     }
+    let panes = shown::panes(ctx);
     LOOKS.store(true, Ordering::Release);
     let look = std::thread::Builder::new().name("look-at-sessions".into());
     let begun = look.spawn(move || {
@@ -313,7 +320,8 @@ fn with_ways_back(mut window: Value) -> Value {
                 }
                 continue;
             }
-            if let Some(command) = way_back(pane) {
+            let there = memory::still_there(&pane["later"]);
+            if let Some(command) = there.filter(|way| is_plain(way)).or_else(|| way_back(pane)) {
                 pane["running_command"] = json!(format!("echo \"idle. resume with {command}\""));
             }
         }
@@ -321,9 +329,10 @@ fn with_ways_back(mut window: Value) -> Value {
     window
 }
 
-/// The tabs of a window that only wait for a session which another tab of it runs: the id of
-/// the one that waits, and of the one with the session. A tab that waits is at its prompt and
-/// says how to go back (`way_back`), and nothing else is in it; the other runs that command.
+/// The tabs of a window that only wait for a session which another tab of it shows: the id of
+/// the one that waits, and of the one with the session. A tab that waits is at its prompt, and
+/// nothing else is in it. It has left the very session that the other is in or, where that is not
+/// known, says how to go back (`way_back`), and the other runs that command.
 pub(super) fn twins(window: &Value) -> Vec<(String, String)> {
     let tabs = window["tabs"].as_array().map_or(&[][..], Vec::as_slice);
     let only = |tab: &Value| -> Option<Value> {
@@ -342,9 +351,22 @@ pub(super) fn twins(window: &Value) -> Vec<(String, String)> {
             ))
         })
         .collect();
+    let which = |session: &Value| Some((session["by"].as_str()?.to_owned(), session["id"].clone()));
+    let shown: Vec<((String, Value), String)> = tabs
+        .iter()
+        .filter_map(|tab| {
+            let pane = only(tab).filter(|pane| pane["busy"] == true)?;
+            Some((which(&pane["kept"])?, id(tab)?))
+        })
+        .collect();
     tabs.iter()
         .filter_map(|tab| {
-            let command = way_back(&only(tab).filter(|pane| pane["busy"] != true)?)?;
+            let pane = only(tab).filter(|pane| pane["busy"] != true)?;
+            if let Some(left) = which(&pane["left"]) {
+                let (_, live) = shown.iter().find(|(session, _)| *session == left)?;
+                return Some((id(tab)?, live.clone()));
+            }
+            let command = way_back(&pane)?;
             let (_, live) = running.iter().find(|(runs, _)| *runs == command)?;
             Some((id(tab)?, live.clone()))
         })
@@ -361,10 +383,14 @@ fn way_back(pane: &Value) -> Option<String> {
         line.get(at + HINT.len()..)?.trim_end_matches('.')
     }
     .trim();
-    // It is put between double quotes for a shell: only what means nothing there.
+    // One that makes another session each time is no way back.
+    (is_plain(command) && !keeper::leads_elsewhere(command)).then(|| command.to_owned())
+}
+
+/// It is put between double quotes for a shell: only what means nothing there.
+fn is_plain(command: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || " ._-/:@=+,".contains(c);
-    (!command.is_empty() && command.len() <= 200 && command.chars().all(plain))
-        .then(|| command.to_owned())
+    !command.is_empty() && command.len() <= 200 && command.chars().all(plain)
 }
 
 #[cfg(test)]
@@ -456,6 +482,24 @@ mod tests {
         );
     }
 
+    /// It says how to go into the very session that it left, and nothing that would make another.
+    #[test]
+    fn a_tab_that_left_a_session_says_the_way_back() {
+        let me = std::process::id();
+        let started = super::super::sessions::started(me).unwrap();
+        let left = |server: u32| {
+            let later = json!({"back": "screen -x 22.api", "server": server, "since": started});
+            let line = "[detached from 22.api]";
+            tab(
+                None,
+                json!({"last_command": "screen -S api", "last_line": line, "later": later}),
+            )
+        };
+        let window = json!({"groups": [], "tabs": [left(me), left(4_000_000)]});
+        let way = "echo \"idle. resume with screen -x 22.api\"".to_owned();
+        assert_eq!(commands(window), [Some(way), None]);
+    }
+
     #[test]
     fn what_the_app_starts_with() {
         // Chosen counts; before that, what the older switches said.
@@ -487,6 +531,33 @@ mod tests {
         let pairs: Vec<(&str, &str)> = pairs.iter().map(|(a, b)| (&**a, &**b)).collect();
         // HSBC is open nowhere; what has a second pane is more than a tab that waits.
         assert_eq!(pairs, [("1", "5"), ("2", "6"), ("7", "5")]);
+    }
+
+    /// The sessions are told apart, whatever was typed to be in them.
+    #[test]
+    fn a_tab_gives_way_only_to_one_that_shows_its_session() {
+        let session = |id: &str| json!({"by": "tmux", "name": id, "id": format!("30/{id}")});
+        let named = |id: &str, more: Value| json!({"id": id, "panes": [pane(more)]});
+        let left = |id: &str, session: Value| {
+            let line = "[detached (from session 0)]";
+            named(
+                id,
+                json!({"last_command": "tmux", "last_line": line, "left": session}),
+            )
+        };
+        let shows = |id: &str, command: &str, session: Value| {
+            named(
+                id,
+                json!({"busy": true, "running_command": command, "kept": session}),
+            )
+        };
+        let window = json!({"tabs": [
+            left("1", session("0")),
+            shows("2", "tmux", session("1")),
+            left("3", session("2")),
+            shows("4", "tmux attach -t 2", session("2")),
+        ]});
+        assert_eq!(twins(&window), [("3".to_owned(), "4".to_owned())]);
     }
 
     #[test]

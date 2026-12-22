@@ -20,6 +20,9 @@ use crate::settings::CodeSettings;
 use crate::terminal::general_settings::GeneralSettings;
 use crate::workspace::Workspace;
 
+mod at_stake;
+pub(crate) use at_stake::AtStake;
+
 /// Scope of what's being quit/closed.
 #[derive(Clone)]
 enum QuitScope<'a> {
