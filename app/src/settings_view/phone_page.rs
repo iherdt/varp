@@ -20,8 +20,8 @@ use super::settings_page::{
     MatchData, PageType, SettingsPageEvent, SettingsPageMeta, SettingsPageViewHandle,
     SettingsWidget, render_separator, render_sub_header,
 };
-use crate::editor::{EditorView, Event as EditorEvent, SingleLineEditorOptions, TextOptions};
 use crate::drive::sharing::qr_code::{QUIET_ZONE_MODULES, QrMatrix, qr_matrix_for_url};
+use crate::editor::{EditorView, Event as EditorEvent, SingleLineEditorOptions, TextOptions};
 use crate::local_control::remote::phone;
 
 /// At most.
@@ -137,7 +137,10 @@ impl TypedActionView for PhonePageView {
         match action {
             PhonePageAction::Enable(on) => {
                 self.problem = phone::set_enabled(*on).err().map(|error| {
-                    format!("Remote Control was not turned {}: {error}.", if *on { "on" } else { "off" })
+                    format!(
+                        "Remote Control was not turned {}: {error}.",
+                        if *on { "on" } else { "off" }
+                    )
                 });
             }
             PhonePageAction::Pair => {
@@ -149,7 +152,9 @@ impl TypedActionView for PhonePageView {
             PhonePageAction::Copy => {
                 if let Some(invite) = phone::snapshot().invite {
                     ctx.clipboard()
-                        .write(warpui::clipboard::ClipboardContent::plain_text(invite.text()));
+                        .write(warpui::clipboard::ClipboardContent::plain_text(
+                            invite.text(),
+                        ));
                     *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(invite.text());
                 }
             }
@@ -351,16 +356,21 @@ impl SettingsWidget for PhoneWidget {
         "remote control phone iphone pair pairing qr code nearby mobile companion varp app"
     }
 
-    fn render(&self, view: &PhonePageView, appearance: &Appearance, _app: &AppContext) -> Box<dyn Element> {
+    fn render(
+        &self,
+        view: &PhonePageView,
+        appearance: &Appearance,
+        _app: &AppContext,
+    ) -> Box<dyn Element> {
         let snapshot = phone::snapshot();
         let mut column = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Start);
         column.add_child(Self::text(
             appearance,
             "Use Varp from your iPhone: follow your coding agents and answer them in the Varp \
              app. The phone connects to Varp itself, over your network or VPN; macOS Remote Login \
-             is not needed. On the same Wi-Fi, pick this Mac in the app, then click here the code \
-             the phone shows. Or click Pair a phone and scan the code. Pair only phones you own: \
-             a paired phone can type into your terminals."
+             is not needed. Click Pair a phone, then scan the code in the app. On the same Wi-Fi \
+             you can also pick this Mac there and click here the code the phone shows. Pair only \
+             phones you own: a paired phone can type into your terminals."
                 .to_owned(),
         ));
         let (status, button, turn) = if snapshot.enabled {
@@ -411,9 +421,12 @@ impl SettingsWidget for PhoneWidget {
         }
         if let Some(Err(error)) = &snapshot.listening {
             column.add_child(
-                Container::new(Self::text(appearance, format!("Phones cannot connect right now: {error}.")))
-                    .with_margin_top(8.)
-                    .finish(),
+                Container::new(Self::text(
+                    appearance,
+                    format!("Phones cannot connect right now: {error}."),
+                ))
+                .with_margin_top(8.)
+                .finish(),
             );
         }
 
@@ -461,13 +474,28 @@ impl SettingsWidget for PhoneWidget {
                         .build()
                         .on_click({
                             let (choice, round) = (choice.clone(), asking.round);
-                            move |ctx, _, _| ctx.dispatch_typed_action(PhonePageAction::Pick(round, choice.clone()))
+                            move |ctx, _, _| {
+                                ctx.dispatch_typed_action(PhonePageAction::Pick(
+                                    round,
+                                    choice.clone(),
+                                ))
+                            }
                         })
                         .finish()
                 })
                 .collect();
-            buttons.push(self.button(appearance, ButtonVariant::Secondary, &self.deny, "Deny", PhonePageAction::Deny(asking.round)));
-            block.add_child(Container::new(Self::row(buttons)).with_margin_top(12.).finish());
+            buttons.push(self.button(
+                appearance,
+                ButtonVariant::Secondary,
+                &self.deny,
+                "Deny",
+                PhonePageAction::Deny(asking.round),
+            ));
+            block.add_child(
+                Container::new(Self::row(buttons))
+                    .with_margin_top(12.)
+                    .finish(),
+            );
             block.finish()
         } else if let Some(invite) = &snapshot.invite {
             let left = invite
@@ -478,14 +506,21 @@ impl SettingsWidget for PhoneWidget {
             // Drawn once for each code, not on every look twice a second.
             let text = invite.text();
             let mut cached = self.qr_cache.borrow_mut();
-            if cached.as_ref().is_none_or(|(for_text, _)| *for_text != text) {
-                *cached = qr_matrix_for_url(&text).ok().map(|matrix| (text.clone(), matrix));
+            if cached
+                .as_ref()
+                .is_none_or(|(for_text, _)| *for_text != text)
+            {
+                *cached = qr_matrix_for_url(&text)
+                    .ok()
+                    .map(|matrix| (text.clone(), matrix));
             }
             let qr = cached
                 .as_ref()
                 .map(|(_, matrix)| Self::qr(matrix))
                 .ok_or(())
-                .unwrap_or_else(|_| Self::text(appearance, "The code could not be drawn.".to_owned()));
+                .unwrap_or_else(|_| {
+                    Self::text(appearance, "The code could not be drawn.".to_owned())
+                });
             Flex::column()
                 .with_cross_axis_alignment(CrossAxisAlignment::Start)
                 .with_child(qr)
@@ -579,11 +614,21 @@ impl SettingsWidget for PhoneWidget {
                 })
                 .finish()
         } else {
-            self.button(appearance, ButtonVariant::Accent, &self.pair, "Pair a phone", PhonePageAction::Pair)
+            self.button(
+                appearance,
+                ButtonVariant::Accent,
+                &self.pair,
+                "Pair a phone",
+                PhonePageAction::Pair,
+            )
         };
         column.add_child(Container::new(pairing).with_margin_top(16.).finish());
 
-        column.add_child(Container::new(render_separator(appearance)).with_vertical_margin(20.).finish());
+        column.add_child(
+            Container::new(render_separator(appearance))
+                .with_vertical_margin(20.)
+                .finish(),
+        );
         column.add_child(render_sub_header(appearance, "Paired phones", None));
         let phones = phone::phones();
         if phones.is_empty() {
@@ -600,7 +645,12 @@ impl SettingsWidget for PhoneWidget {
                     .text_input(view.name_editor.clone())
                     .with_style(UiComponentStyles {
                         width: Some(280.),
-                        padding: Some(Coords { top: 6., bottom: 6., left: 10., right: 10. }),
+                        padding: Some(Coords {
+                            top: 6.,
+                            bottom: 6.,
+                            left: 10.,
+                            right: 10.,
+                        }),
                         background: Some(appearance.theme().surface_2().into()),
                         ..Default::default()
                     })
@@ -609,8 +659,20 @@ impl SettingsWidget for PhoneWidget {
                 column.add_child(
                     Container::new(Self::row(vec![
                         field,
-                        self.button(appearance, ButtonVariant::Accent, &self.save_name, "Save", PhonePageAction::SaveName),
-                        self.button(appearance, ButtonVariant::Secondary, &self.cancel_name, "Cancel", PhonePageAction::CancelName),
+                        self.button(
+                            appearance,
+                            ButtonVariant::Accent,
+                            &self.save_name,
+                            "Save",
+                            PhonePageAction::SaveName,
+                        ),
+                        self.button(
+                            appearance,
+                            ButtonVariant::Secondary,
+                            &self.cancel_name,
+                            "Cancel",
+                            PhonePageAction::CancelName,
+                        ),
                     ]))
                     .with_vertical_margin(4.)
                     .finish(),
