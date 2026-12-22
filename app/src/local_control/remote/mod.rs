@@ -51,7 +51,7 @@ mod pictures;
 mod push;
 mod sessions;
 pub(crate) mod shown;
-mod state;
+pub(crate) mod state;
 mod transcript;
 pub(crate) mod update;
 
