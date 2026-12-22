@@ -34,6 +34,10 @@ fi
 
 echo "Compiling .icon bundle for $CHANNEL channel"
 
+# Whole paths: actool hands the work to a process that all Xcode tools share, and while
+# another project builds, a relative path is looked for in that project's folder.
+APP_BUNDLE_PATH="$(cd "$APP_BUNDLE_PATH" && pwd)"
+ICON_BUNDLE_PATH="$(cd "$ICON_BUNDLE_PATH" && pwd)"
 BUNDLED_RESOURCES_DIR="$APP_BUNDLE_PATH/Contents/Resources"
 PARTIAL_INFO_PLIST="$(dirname "$APP_BUNDLE_PATH")/partial-icon-info.plist"
 
