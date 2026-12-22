@@ -185,7 +185,11 @@ fn the_question_before_ending_with_work_running() {
         ]
     );
     assert_eq!(
-        found.choices.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        found
+            .choices
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>(),
         ["Exit and stop tasks", "Move to background and exit", "Stay"]
     );
     assert_eq!(found.choices[2].kind, AnswerKind::No);
@@ -337,9 +341,15 @@ fn the_prompt_and_what_stands_in_it() {
     assert_eq!(now.activity.as_deref(), Some("Pondering… 1m 12s"));
     // Claude Code's own "Warping" is Varping in Varp.
     let warping = rows_of(&text.replace("Pondering", "Warping"));
-    assert_eq!(screen(&warping, 60).activity.as_deref(), Some("Varping… 1m 12s"));
+    assert_eq!(
+        screen(&warping, 60).activity.as_deref(),
+        Some("Varping… 1m 12s")
+    );
     let warped = rows_of(&text.replace("Pondering", "Warped"));
-    assert_eq!(screen(&warped, 60).activity.as_deref(), Some("Varped… 1m 12s"));
+    assert_eq!(
+        screen(&warped, 60).activity.as_deref(),
+        Some("Varped… 1m 12s")
+    );
     assert_eq!(draft(&rows), "half a thought");
     assert_eq!(draft(&rows!("prompt")), "");
 }
@@ -355,9 +365,19 @@ fn a_draft_under_a_long_name() {
 fn a_question_of_the_agents_own() {
     let found = question(&rows!("ask_own"), 46);
     assert_eq!(found.title, "Ask · Banner test");
-    assert_eq!(found.text, "Second banner test: pick either one (in the app is fine).");
-    let choices: Vec<_> = found.choices.iter().map(|choice| (choice.id, choice.text.as_str())).collect();
-    assert_eq!(choices, [(1, "Red · First choice."), (2, "Yellow · Second choice.")]);
+    assert_eq!(
+        found.text,
+        "Second banner test: pick either one (in the app is fine)."
+    );
+    let choices: Vec<_> = found
+        .choices
+        .iter()
+        .map(|choice| (choice.id, choice.text.as_str()))
+        .collect();
+    assert_eq!(
+        choices,
+        [(1, "Red · First choice."), (2, "Yellow · Second choice.")]
+    );
     assert_eq!(found.selected, 1);
 }
 
@@ -369,4 +389,42 @@ fn the_prompt_under_the_word_of_an_update() {
     );
     let screen = screen(&rows, 80);
     assert!(screen.ready && screen.question.is_none() && screen.menu.is_none());
+}
+
+/// One key away from an empty prompt is the list of background sessions. It looks like a prompt,
+/// and every line typed there begins another session. (Claude Code 2.1.355, at the widths of a
+/// whole pane, of half of one and of a phone.)
+#[test]
+fn the_list_of_agents_is_no_prompt() {
+    let rows = |hints: &str| {
+        [
+            "  Working (1)",
+            "❯ describe a task for a new session",
+            "──────────────",
+            hints,
+            "",
+        ]
+        .map(str::to_owned)
+    };
+    for hints in [
+        "  ⏵⏵ auto mode · enter to return · space to reply · ctrl+x to remove · ? for shortcuts",
+        "  enter to open · space to reply · ctrl+x to remove · ? for shortcuts",
+        "  enter to open · space to reply · ? for shortcuts",
+        "  enter to open · ? for shortcuts",
+        "  ⏵⏵ auto mode · enter to return · ? for shortcuts",
+        "  ⏵⏵ auto mode · enter to return",
+    ] {
+        assert!(!at_prompt(&rows(hints)), "{hints}");
+    }
+    for hints in [
+        "  ? for shortcuts",
+        "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+        "  esc to interrupt · ← for agents",
+    ] {
+        assert!(at_prompt(&rows(hints)), "{hints}");
+    }
+    // What somebody writes about it further up is no line of hints.
+    let mut talked_about: Vec<String> = vec!["  enter to open · ? for shortcuts".to_owned()];
+    talked_about.extend(rows("  ? for shortcuts"));
+    assert!(at_prompt(&talked_about));
 }

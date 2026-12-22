@@ -42,6 +42,7 @@ mod chat;
 mod far;
 mod files;
 mod mirror;
+pub(crate) mod keeper;
 pub(crate) mod kept;
 pub(crate) mod layouts;
 mod named;
@@ -581,6 +582,21 @@ async fn handle_request(
             let answer = files::put(&request.args, &mut tasks.uploads)?;
             files::pass_on(answer, &request.args, &spawner).await
         }
+        // Leaves the session of tmux, screen or the like that the pane shows. It goes on.
+        "pane.detach" => {
+            let seen = chat::seen(&ops::PaneRef::from_args(&request.args)?, spawner).await?;
+            let left = tokio::task::spawn_blocking(move || {
+                let look = keeper::Look::here()?;
+                Some(look.leave(seen.shell?, &seen.on_screen()))
+            });
+            match left.await.ok().flatten() {
+                Some(true) => Ok(json!({})),
+                _ => Err(OpError::new(
+                    "unsupported",
+                    "what runs in this pane cannot be left from here",
+                )),
+            }
+        }
         // Answered at once; what is found follows as an event, since other
         // machines may have to be asked and the client goes on meanwhile.
         "sessions" => {
@@ -609,7 +625,8 @@ async fn handle_request(
                     };
                     let looked =
                         tokio::task::spawn_blocking(move || shown::places(panes, named)).await;
-                    let Ok(found) = looked else {
+                    // When it could not be told what runs, what the client knows stands.
+                    let Ok(Some(found)) = looked else {
                         return;
                     };
                     if out_tx

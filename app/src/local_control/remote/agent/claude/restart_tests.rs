@@ -60,6 +60,91 @@ fn a_command_that_brought_the_conversation_back_does_it_again() {
     assert!(way(wrapper, &format!("claude --resume {OTHER}")).is_err());
 }
 
+/// tmux is told to start a shell (`default-command`), or the command of a pane ends in one: run
+/// again it would be the shell alone, and the session would be gone.
+#[test]
+fn a_session_at_a_shell_never_gives_way_to_the_shell() {
+    let resumed = format!("claude --resume {ID}");
+    for start in [
+        "reattach-to-user-namespace -l zsh",
+        r#""exec \\$SHELL""#,
+        "zsh",
+        "byobu-shell",
+        "",
+    ] {
+        for above in [
+            "-zsh",
+            "/bin/zsh --login",
+            "bash --rcfile /tmp/rc -i",
+            "zsh --no-rcs",
+            "fish --no-config",
+        ] {
+            let stands = Stands {
+                above: above.to_owned(),
+                ..in_tmux(start, &resumed)
+            };
+            let way = way(&stands, ID, "x", &Settings::default());
+            assert_eq!(way, Ok(Way::Typed(resumed.clone())), "{start} {above}");
+        }
+    }
+    for running in [
+        "zsh -ic work",
+        "bash -c claude",
+        "bash /tmp/start.sh",
+        "bash --rcfile /tmp/rc start.sh",
+        "node x",
+    ] {
+        assert!(!is_shell_at_prompt(running), "{running}");
+    }
+}
+
+fn window(starts_in: &str) -> Window {
+    Window {
+        program: "/usr/bin/screen".to_owned(),
+        folder: "/var/folders/x/T/.screen".to_owned(),
+        session: "22.api".to_owned(),
+        number: "0".to_owned(),
+        root: 31,
+        starts_in: starts_in.to_owned(),
+        zombie: String::new(),
+    }
+}
+
+/// `screen -d -R -S api claude ...`: no shell is there to type at.
+#[test]
+fn claude_is_started_again_in_its_window_of_screen() {
+    let stands = Stands {
+        args: "claude --dangerously-skip-permissions --name api".to_owned(),
+        above: "login -pflq me /usr/local/bin/claude --name api".to_owned(),
+        window: Some(window("/Users/me")),
+        ..Stands::default()
+    };
+    let now = on("claude-fable-5-2[1m]", "high");
+    let Ok(Way::InWindow(command, _)) = way(&stands, ID, "api", &now) else {
+        panic!("not in its window");
+    };
+    assert_eq!(
+        command,
+        format!(
+            "claude --resume {ID} --dangerously-skip-permissions --model=claude-fable-5-2[1m] --effort=high"
+        )
+    );
+    // What screen or a shell would read as more, or cut off, is not sent.
+    let fits = |cwd: &str, starts: &str| message_for(&command, &window(starts), cwd).is_ok();
+    assert!(fits("/Users/me/My Projects/über", "/Users/me"));
+    for cwd in [
+        "",
+        "/tmp/a\"b",
+        "/tmp/$HOME",
+        "/tmp/a^b",
+        "/tmp/`id`",
+        &"/long".repeat(200),
+    ] {
+        assert!(!fits(cwd, "/Users/me"), "{cwd}");
+        assert!(cwd.is_empty() || !fits("/Users/me", cwd), "{cwd}");
+    }
+}
+
 #[test]
 fn claude_itself_is_started_with_what_it_had() {
     let now = on("claude-fable-5-2[1m]", "max");
@@ -172,7 +257,20 @@ fn the_scripts_fit_between_single_quotes_and_are_shell() {
         ),
     ];
     let respawn = r#"mux respawn-pane -k -e "VARP_RESUME_FLAGS=--model=x --effort=high" -t "$t" || mux respawn-pane -k -t "$t""#;
+    let in_screen = message_for(
+        "claude --resume x",
+        &window("/Users/me"),
+        "/Users/me/My Work",
+    )
+    .unwrap();
+    let in_screen: Vec<(&str, &str)> = in_screen
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .chain([("@PID@", "12"), ("@ID@", ID), ("@HOLD@", "on")])
+        .collect();
     let scripts = [
+        script(HOLD_WINDOW, &in_screen),
+        script(&AGAIN.replace("@THEN@", IN_SCREEN), &in_screen),
         script(LOOK, &values),
         script(HOLD, &values),
         script(
@@ -269,8 +367,8 @@ async fn a_real_restart() {
     let pane = Tmux(std::env::var("AGENT_TMUX").unwrap());
     let pid: u32 = std::env::var("AGENT_PID").unwrap().parse().unwrap();
     let home = dirs::home_dir().unwrap();
-    let processes = super::super::super::super::sessions::processes();
-    let records = super::super::super::super::sessions::records(&home, &processes);
+    let look = super::super::super::super::keeper::Look::here().unwrap();
+    let records = look.records;
     let record = records
         .into_iter()
         .find(|record| record.pid == pid)
@@ -316,13 +414,13 @@ async fn a_real_restart() {
 #[tokio::test]
 #[ignore = "looks at the sessions that run on this computer"]
 async fn how_the_sessions_here_would_come_back() {
-    let home = dirs::home_dir().unwrap();
-    let processes = super::super::super::super::sessions::processes();
+    let look = super::super::super::super::keeper::Look::here().unwrap();
+    let processes = &look.processes;
     let machine = match std::env::var("AGENT_SSH") {
         Ok(host) => Machine::Far(far::Route(vec![host])),
         Err(_) => Machine::Here(None),
     };
-    for record in super::super::super::super::sessions::records(&home, &processes) {
+    for record in look.records.iter().cloned() {
         if !processes.contains_key(&record.pid) {
             continue;
         }
