@@ -19,6 +19,23 @@ use warpui::{AppContext, SingletonEntity as _};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::terminal::general_settings::GeneralSettings;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    AtStart,
+    SwitchTurned,
+}
+
+/// Whether to add the app to the system's list (`true`), take it out (`false`), or leave the list alone.
+///
+/// The switch is off by default in Varp, and the app may be in the list all the same: added there by
+/// hand, or by a version whose switch was on by default. So a start never takes it out.
+fn to_do(is_on: bool, was_added: bool, when: When) -> Option<bool> {
+    match when {
+        When::SwitchTurned => Some(is_on),
+        When::AtStart => (is_on && !was_added).then_some(true),
+    }
+}
+
 /// Reconciles whether Warp is registered to launch at login with the user's
 /// current preference.
 ///
@@ -32,7 +49,7 @@ use crate::terminal::general_settings::GeneralSettings;
 /// non-release-bundle builds (e.g. `cargo run`), so developer machines don't
 /// auto-launch `target/debug/{warp,openwarp,...}` at sign-in.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn maybe_register_app_as_login_item(ctx: &mut AppContext) {
+pub fn maybe_register_app_as_login_item(when: When, ctx: &mut AppContext) {
     if std::env::var("WARP_INTEGRATION").is_ok() {
         log::debug!("Not registering as a login item in integration tests");
         return;
@@ -42,14 +59,39 @@ pub fn maybe_register_app_as_login_item(ctx: &mut AppContext) {
         log::debug!("Not a release bundle, skipping login-item registration");
         return;
     }
-    // Off by default in Varp. Somebody may have added it in the system's own list, which is the same
-    // entry: it is taken out only by whoever turned the switch on before.
     let settings = GeneralSettings::as_ref(ctx);
-    if !*settings.add_app_as_login_item && !*settings.app_added_as_login_item {
+    let Some(add) = to_do(
+        *settings.add_app_as_login_item,
+        *settings.app_added_as_login_item,
+        when,
+    ) else {
         return;
-    }
+    };
     #[cfg(target_os = "macos")]
-    macos::maybe_register_app_as_login_item(ctx);
+    macos::register_app_as_login_item(add, ctx);
     #[cfg(target_os = "windows")]
-    windows::maybe_register_app_as_login_item(ctx);
+    windows::register_app_as_login_item(add, ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_only_ever_adds() {
+        assert_eq!(to_do(true, false, When::AtStart), Some(true));
+        // Taken out of the system's list by hand: it stays out.
+        assert_eq!(to_do(true, true, When::AtStart), None);
+        // In the list, with the switch off: it stays in.
+        assert_eq!(to_do(false, true, When::AtStart), None);
+        assert_eq!(to_do(false, false, When::AtStart), None);
+    }
+
+    #[test]
+    fn the_switch_always_does_what_it_says() {
+        for was_added in [true, false] {
+            assert_eq!(to_do(true, was_added, When::SwitchTurned), Some(true));
+            assert_eq!(to_do(false, was_added, When::SwitchTurned), Some(false));
+        }
+    }
 }
