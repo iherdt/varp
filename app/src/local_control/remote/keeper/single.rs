@@ -35,6 +35,11 @@ impl Single {
         let address = look.address_of(server)?;
         let name = address.file_name()?.to_str()?;
         let name = name.strip_suffix(".sock").unwrap_or(name);
+        // abduco puts the computer's name behind it.
+        let name = match self.names[0] {
+            "abduco" => name.split('@').next().unwrap_or(name),
+            _ => name,
+        };
         let back = match self.back {
             Back::Socket => format!("{program} -a {}", quoted(address.to_str()?)),
             Back::Name => format!("{program} attach {}", quoted(name)),
