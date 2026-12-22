@@ -214,6 +214,10 @@ impl Found {
         matches!(self.place, Place::Far { .. })
     }
 
+    pub(super) fn session(&self) -> &str {
+        &self.record.session
+    }
+
     /// Reads what has changed and puts the snapshot together.
     pub(super) fn snapshot(&mut self) -> Option<Snapshot> {
         let id = self.record.session.clone();
