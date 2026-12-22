@@ -611,13 +611,13 @@ impl Look {
     /// Takes the keeper's client in the pane with this shell off its terminal; the session goes
     /// on. False when that cannot be asked.
     pub(super) fn leave(&self, shell: u32, seen: &Seen) -> bool {
-        let places = self.places(shell);
-        let clients = places.first().map(|own| self.clients_in(own, seen));
-        clients.into_iter().flatten().any(|(keeper, client)| {
-            let step = self.step(keeper, client);
-            let ask = step.and_then(|step| keeper.leave(&step.client, &step.view, self));
-            ask.is_some_and(|ask| self.system.ask(&ask).is_some())
-        })
+        self.clients_of(shell, seen)
+            .into_iter()
+            .any(|(keeper, client)| {
+                let step = self.step(keeper, client);
+                let ask = step.and_then(|step| keeper.leave(&step.client, &step.view, self));
+                ask.is_some_and(|ask| self.system.ask(&ask).is_some())
+            })
     }
 
     /// How long ago somebody typed into a keeper's client that does not run below the process
