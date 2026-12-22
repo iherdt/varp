@@ -2793,6 +2793,8 @@ pub(crate) fn initialize_app(
         // Fork: remote bridge for the phone app.
         #[cfg(unix)]
         ctx.add_singleton_model(local_control::RemoteBridgeServer::new);
+        #[cfg(unix)]
+        ctx.add_singleton_model(local_control::remote::kept::KeptTabs::new);
     }
 
     app_state
@@ -2869,6 +2871,12 @@ pub(crate) fn app_callbacks(
             );
         })),
         on_will_terminate: Some(Box::new(move |ctx| {
+            // Fork: first of all, while every tab and what runs in it is still there.
+            #[cfg(unix)]
+            if ctx.has_singleton_model::<local_control::remote::kept::KeptTabs>() {
+                local_control::remote::kept::KeptTabs::handle(ctx)
+                    .update(ctx, |kept, ctx| kept.keep(ctx));
+            }
             NotebookManager::handle(ctx).update(ctx, |manager, ctx| {
                 // Notebooks are only saved periodically, so ensure that any pending changes have
                 // been sent to the writer thread before terminating.
@@ -3291,6 +3299,12 @@ fn launch(ctx: &mut warpui::AppContext, app_state: Option<AppState>, launch_mode
                 .urls
                 .iter()
                 .any(is_cloud_agent_web_home_launch_url);
+            // Fork: the tabs as they were left, in place of the restored windows and of
+            // the empty one the app starts with otherwise.
+            #[cfg(unix)]
+            let should_skip_restore = should_skip_restore
+                || matches!(launch_mode, LaunchMode::App { .. })
+                    && local_control::remote::kept::reopen(ctx);
             let app_state = if should_skip_restore { None } else { app_state };
             // Attempt to restore windows from the persisted application state.
             let arg = OpenFromRestoredArg { app_state };
