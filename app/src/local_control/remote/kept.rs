@@ -258,6 +258,36 @@ fn with_ways_back(mut window: Value) -> Value {
     window
 }
 
+/// The tabs of a window that only wait for a session which another tab of it runs: the id of
+/// the one that waits, and of the one with the session. A tab that waits is at its prompt and
+/// says how to go back (`way_back`), and nothing else is in it; the other runs that command.
+pub(super) fn twins(window: &Value) -> Vec<(String, String)> {
+    let tabs = window["tabs"].as_array().map_or(&[][..], Vec::as_slice);
+    let only = |tab: &Value| -> Option<Value> {
+        let panes = tab["panes"].as_array()?;
+        (panes.len() == 1).then(|| panes[0].clone())
+    };
+    let id = |tab: &Value| tab["id"].as_str().map(str::to_owned);
+    let running: Vec<(String, String)> = tabs
+        .iter()
+        .filter_map(|tab| {
+            let pane = only(tab)
+                .filter(|pane| pane["busy"] == true && pane["running_command_secret"] != true)?;
+            Some((
+                pane["running_command"].as_str()?.trim().to_owned(),
+                id(tab)?,
+            ))
+        })
+        .collect();
+    tabs.iter()
+        .filter_map(|tab| {
+            let command = way_back(&only(tab).filter(|pane| pane["busy"] != true)?)?;
+            let (_, live) = running.iter().find(|(runs, _)| *runs == command)?;
+            Some((id(tab)?, live.clone()))
+        })
+        .collect()
+}
+
 fn way_back(pane: &Value) -> Option<String> {
     const HINT: &str = "resume with ";
     let line = pane["last_line"].as_str()?.trim();
@@ -340,6 +370,27 @@ mod tests {
         assert_eq!(OnStartup::of("something", false), OnStartup::NewTab);
         assert!(OnStartup::Continue.restores(false) && !OnStartup::Continue.restores(true));
         assert!(!OnStartup::NewTab.restores(false) && !OnStartup::Layout.restores(false));
+    }
+
+    #[test]
+    fn a_tab_that_waits_for_a_session_open_in_another() {
+        let named = |id: &str, more: Value| json!({"id": id, "panes": [pane(more)]});
+        let window = json!({"tabs": [
+            named("1", json!({"last_command": "echo", "last_line": "idle. resume with cr SETUP"})),
+            named("2", json!({"last_command": "cr RING", "last_line": "[detached (from session RING)]"})),
+            named("3", json!({"last_command": "echo", "last_line": "idle. resume with cr HSBC"})),
+            named("4", json!({"last_command": "ls", "last_line": "a.txt"})),
+            named("5", json!({"busy": true, "running_command": "cr SETUP"})),
+            named("6", json!({"busy": true, "running_command": "cr RING"})),
+            named("7", json!({"last_command": "echo", "last_line": "idle. resume with cr SETUP"})),
+            {"id": "8", "panes": [
+                pane(json!({"last_command": "echo", "last_line": "idle. resume with cr SETUP"})),
+                pane(json!({}))]},
+        ]});
+        let pairs = twins(&window);
+        let pairs: Vec<(&str, &str)> = pairs.iter().map(|(a, b)| (&**a, &**b)).collect();
+        // HSBC is open nowhere; what has a second pane is more than a tab that waits.
+        assert_eq!(pairs, [("1", "5"), ("2", "6"), ("7", "5")]);
     }
 
     #[test]
