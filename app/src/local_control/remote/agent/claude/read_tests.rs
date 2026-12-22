@@ -360,3 +360,13 @@ fn a_question_of_the_agents_own() {
     assert_eq!(choices, [(1, "Red · First choice."), (2, "Yellow · Second choice.")]);
     assert_eq!(found.selected, 1);
 }
+
+/// As it stands right after a session was started in a newer version.
+#[test]
+fn the_prompt_under_the_word_of_an_update() {
+    let rows = rows_of(
+        "⏺ ok\n────────────\n❯ \n────────────\n  [ILMINI] Haiku 5.5  Low\n  • updated to 2.1.355 · /changelog · ↓ to see all",
+    );
+    let screen = screen(&rows, 80);
+    assert!(screen.ready && screen.question.is_none() && screen.menu.is_none());
+}
