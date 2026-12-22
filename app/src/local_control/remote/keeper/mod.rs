@@ -133,6 +133,11 @@ trait Keeper: Sync {
     fn leave(&self, _client: &Client, _view: &View, _look: &Look) -> Option<Ask> {
         None
     }
+    /// What has to be written to its client before it can be asked to `leave`, where the client
+    /// reads keys in the kitty protocol. The program inside gets nothing of it.
+    fn before_leaving(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// No program stands twice.
@@ -610,16 +615,27 @@ impl Look {
             .collect()
     }
 
-    /// Takes the keeper's client in the pane with this shell off its terminal; the session goes
-    /// on. False when that cannot be asked.
-    pub(super) fn leave(&self, shell: u32, seen: &Seen) -> bool {
-        self.clients_of(shell, seen)
-            .into_iter()
-            .any(|(keeper, client)| {
-                let step = self.step(keeper, client);
-                let ask = step.and_then(|step| keeper.leave(&step.client, &step.view, self));
-                ask.is_some_and(|ask| self.system.ask(&ask).is_some())
+    /// Asks the keeper to take its client in the pane with this shell off its terminal; the session
+    /// goes on. The client's process, which ends when it has left. `None` when that cannot be asked.
+    pub(super) fn leave(&self, shell: u32, seen: &Seen) -> Option<u32> {
+        let clients = self.clients_of(shell, seen).into_iter();
+        clients
+            .filter_map(|(keeper, client)| {
+                let step = self.step(keeper, client)?;
+                let ask = keeper.leave(&step.client, &step.view, self)?;
+                self.system.ask(&ask).map(|_| step.client.pid)
             })
+            .next()
+    }
+
+    /// See `Keeper::before_leaving`.
+    pub(super) fn before_leaving(&self, shell: u32, seen: &Seen) -> Option<&'static str> {
+        let (keeper, _) = self.clients_of(shell, seen).into_iter().next()?;
+        keeper.before_leaving()
+    }
+
+    pub(super) fn runs(&self, pid: u32) -> bool {
+        self.processes.contains_key(&pid)
     }
 
     /// How long ago somebody typed into a keeper's client that does not run below the process
