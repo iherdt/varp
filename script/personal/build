@@ -127,8 +127,14 @@ with open("script/personal/VERSION") as handle:
 import os
 info["VarpCommit"] = os.environ.get("VARP_COMMIT", "")
 info["VarpClean"] = os.environ.get("VARP_CLEAN", "no") == "yes"
-# Varp for Mac needs macOS 14 or later.
-info["LSMinimumSystemVersion"] = "14.0"
+# Varp for Mac needs macOS 14 or later; on Intel Macs 10.15.
+intel = os.environ.get("VARP_ARCH") == "x86_64"
+info["LSMinimumSystemVersion"] = "10.15" if intel else "14.0"
+# macOS 10.15 crashes in a copy of a program (fork) whose memory is not handled by its own
+# malloc, as long as malloc's zone for small pieces is on: no shell would start. Chrome has the
+# same entry. The shells in the tabs do not inherit it.
+if intel:
+    info["LSEnvironment"] = {"MallocNanoZone": "0"}
 # Phones on the same network find Varp's phone server over Bonjour.
 info["NSBonjourServices"] = ["_varp._tcp"]
 info["NSLocalNetworkUsageDescription"] = "Varp lets your phone find this Mac on your network."
