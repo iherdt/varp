@@ -357,6 +357,7 @@ fn left_a_session(line: &str) -> bool {
     line == "Session detached"
         || line.starts_with("Session was detached from this client")
         || line == "herdr: detached from server"
+        || (line.starts_with("abduco: ") && line.ends_with(": detached"))
 }
 
 /// The way to another computer or to the server of tmux ended.
@@ -410,6 +411,7 @@ fn session_named(line: &str) -> Option<&str> {
     let line = line.trim();
     line.strip_prefix("[detached (from session ")
         .and_then(|rest| rest.strip_suffix(")]"))
+        .or_else(|| line.strip_prefix("abduco: ")?.strip_suffix(": detached"))
         .or_else(|| {
             let (_, said) = line.strip_suffix(']')?.split_once("detached from ")?;
             // screen puts the number of its process in front.
