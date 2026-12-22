@@ -238,6 +238,19 @@ impl Screen {
             let ask = self.question(server, &["-Q", "@echo", "-p", what], from, look)?;
             Some(look.ask(ask)?.trim().to_owned())
         };
+        // Newer ones know the terminal of the window in view. (5.0 answers for that window, whichever
+        // one asks.)
+        let newer = ask("%T %+p", &client.terminal);
+        if let Some((terminal, pid)) = newer.as_deref().and_then(|said| said.split_once(' '))
+            && let Some(terminal) = terminal.strip_prefix("/dev/")
+        {
+            let is_it = |window: &&String| *window == terminal;
+            return windows
+                .iter()
+                .find(is_it)
+                .filter(|_| pid.trim().parse() == Ok(client.pid))
+                .cloned();
+        }
         let said = ask("%n %+p", &client.terminal)?;
         let (number, pid) = said.split_once(' ')?;
         if pid.trim().parse() != Ok(client.pid) {
