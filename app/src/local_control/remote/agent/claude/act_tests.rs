@@ -10,11 +10,18 @@ struct State {
     marker: usize,
     draft: String,
     pressed: Vec<String>,
+    /// The conversation above the prompt, and what "/model" is answered with.
+    above: String,
+    reply: &'static str,
+    asks: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Page {
     Prompt,
+    /// At its prompt, and at work.
+    Working,
+    Switch,
     Question,
     Servers,
     Server,
@@ -32,6 +39,9 @@ impl Fake {
             marker: 0,
             draft: String::new(),
             pressed: Vec::new(),
+            above: String::new(),
+            reply: "Set model to Opus 5.6 and saved as your default for new sessions",
+            asks: false,
         }))
     }
 
@@ -63,9 +73,12 @@ impl State {
         };
         match self.page {
             Page::Prompt => format!(
-                "────────────\n❯ {}\n────────────\n  ⏵⏵ plan mode on (shift+tab to cycle)",
-                self.draft
+                "{}────────────\n❯ {}\n────────────\n  ⏵⏵ plan mode on (shift+tab to cycle)",
+                self.above, self.draft
             ),
+            Page::Working => "✻ Lollygagging… (1m 47s · ↓ 2k tokens)\n────────────\n❯ \n────────────\n  ⏵⏵ plan mode on (shift+tab to cycle) · esc to interrupt".to_owned(),
+            // The conversation above it shows words that stand under a prompt, too.
+            Page::Switch => "● It says esc to interrupt there.\n▔▔▔▔▔▔▔▔▔▔▔▔\n  Switch model?\n  Your next response will be slower and use more tokens\n\n  This conversation is cached for the current model. Switching to Opus 5.6 means the full history gets re-read.\n\n  ❯ 1. Yes, switch to Opus 5.6\n    2. No, go back\n\n  enter to confirm · esc to cancel".to_owned(),
             Page::Question => "────────────\n Bash command\n  ls\n\n Go on?\n ❯ 1. Yes\n   2. No\n".to_owned(),
             Page::Servers => {
                 let servers = SERVERS.map(|name| format!("✔ {name}    3 tools"));
@@ -95,6 +108,17 @@ impl State {
             (Page::Prompt, "\r") => match std::mem::take(&mut self.draft).as_str() {
                 "/mcp" => (self.page, self.marker) = (Page::Servers, 0),
                 "/rewind" => (self.page, self.marker) = (Page::Rewind, SENT.len()),
+                said if said.starts_with("/model") => {
+                    self.above.push_str(&format!("❯ {said}\n"));
+                    if self.asks {
+                        self.page = Page::Switch;
+                    } else if !self.reply.is_empty() {
+                        self.above.push_str(&format!(
+                            "  ⎿  {}\n     settings.json pins Fable\n\n",
+                            self.reply
+                        ));
+                    }
+                }
                 _ => {}
             },
             (Page::Prompt, "\x1b") => self.draft.clear(),
@@ -103,6 +127,10 @@ impl State {
             }
             (Page::Prompt, text) => self.draft.push_str(text),
             (Page::Question, "1" | "2") => self.page = Page::Prompt,
+            (Page::Switch, "\r") => {
+                self.page = Page::Prompt;
+                self.above.push_str(&format!("  ⎿  {}\n\n", self.reply));
+            }
             (Page::Servers, "\r") => (self.page, self.marker) = (Page::Server, 0),
             (Page::Server, "\x1b") => self.page = Page::Servers,
             (Page::Rewind, "\r") => self.page = Page::Confirm,
@@ -330,4 +358,40 @@ async fn a_real_session() {
         read::rewind(&rows),
         read::draft(&rows)
     );
+}
+
+/// Many at once from the phone: one that works, or asks something, is not typed into.
+#[tokio::test]
+async fn a_model_for_many_leaves_a_working_agent_alone() {
+    for page in [Page::Working, Page::Question, Page::Switch] {
+        let pane = Fake::at(page);
+        assert_eq!(switch_model(&pane, "opus").await.unwrap_err().code, "busy");
+        assert!(pane.pressed().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_model_for_many_is_confirmed_and_read_back() {
+    let pane = Fake::at(Page::Prompt);
+    pane.0.lock().unwrap().asks = true;
+    switch_model(&pane, "claude-opus-5-6").await.unwrap();
+    assert_eq!(pane.pressed(), ["/model claude-opus-5-6", "\r", "\r"]);
+    // Not asked: one Return. The answer to the same command before does not count.
+    let pane = Fake::at(Page::Prompt);
+    switch_model(&pane, "opus").await.unwrap();
+    pane.0.lock().unwrap().reply =
+        "Model 'opus' is not available. Your organization restricts model selection.";
+    let refused = switch_model(&pane, "opus").await.unwrap_err();
+    assert_eq!(refused.code, "refused");
+    assert!(refused.message.starts_with("Model 'opus' is not available"));
+    assert_eq!(pane.pressed().len(), 4);
+}
+
+#[tokio::test]
+async fn a_model_nobody_confirms_is_not_called_done() {
+    let pane = Fake::at(Page::Prompt);
+    pane.0.lock().unwrap().reply = "";
+    let silent = tokio::time::timeout(Duration::from_secs(60), switch_model(&pane, "opus"));
+    // The clock of the wait is the real one: it ends by itself.
+    assert_eq!(silent.await.unwrap().unwrap_err().code, "unconfirmed");
 }
