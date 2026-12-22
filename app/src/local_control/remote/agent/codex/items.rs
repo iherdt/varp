@@ -73,7 +73,7 @@ fn is_step(item: &Value) -> bool {
 }
 
 /// A step by what it does.
-pub(super) fn label(item: &Value) -> String {
+pub(in super::super::super) fn label(item: &Value) -> String {
     let words = |key: &str| text(&item[key]).unwrap_or_default().to_owned();
     short(&match item["type"].as_str().unwrap_or_default() {
         "commandExecution" => command(item),

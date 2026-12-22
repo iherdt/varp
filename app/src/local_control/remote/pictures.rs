@@ -172,28 +172,33 @@ fn in_record(line: &[u8], id: &str, index: usize) -> Option<(String, String)> {
 /// The lines of the file at `path` that may hold a picture of the item `id`:
 /// from its end, and only when there is none, from all of it.
 pub(super) fn lines_with(path: &Path, id: &str) -> Vec<Vec<u8>> {
+    records_with(path, id, "\"base64\"")
+}
+
+/// The lines of the file at `path` that name `id`, and have `also` in them.
+pub(super) fn records_with(path: &Path, id: &str, also: &str) -> Vec<Vec<u8>> {
     let size = std::fs::metadata(path).map_or(0, |found| found.len());
     let from = size.saturating_sub(END_BYTES);
-    let found = lines_from(path, id, from).unwrap_or_default();
+    let found = lines_from(path, id, also, from).unwrap_or_default();
     if !found.is_empty() || from == 0 {
         return found;
     }
-    lines_from(path, id, 0).unwrap_or_default()
+    lines_from(path, id, also, 0).unwrap_or_default()
 }
 
-fn lines_from(path: &Path, id: &str, from: u64) -> std::io::Result<Vec<Vec<u8>>> {
+fn lines_from(path: &Path, id: &str, also: &str, from: u64) -> std::io::Result<Vec<Vec<u8>>> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(from))?;
     let mut lines = BufReader::with_capacity(1 << 20, file);
     let id = memchr::memmem::Finder::new(id);
-    let picture = memchr::memmem::Finder::new("\"base64\"");
+    let also = memchr::memmem::Finder::new(also);
     let mut found = Vec::new();
     let mut line = Vec::new();
     while lines.read_until(b'\n', &mut line)? > 0 {
         // The ids stand near the ends of a line, the data between them; a
         // record of what was sent to the model repeats many pictures, and is
         // not the conversation.
-        if picture.find(&line).is_some()
+        if also.find(&line).is_some()
             && id.find(&line).is_some()
             && !line.starts_with(b"{\"type\":\"api-request")
         {
