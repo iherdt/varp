@@ -331,6 +331,8 @@ fn build_host_shell_command(
     // Prevent child processes from inheriting startup notification env.
     // See: https://specifications.freedesktop.org/startup-notification-spec/startup-notification-latest.txt
     builder.env_remove("DESKTOP_STARTUP_ID");
+    // Set for Varp itself on Intel Macs (`LSEnvironment`, see script/personal/build).
+    builder.env_remove("MallocNanoZone");
 
     if let Some(version) = ChannelState::app_version() {
         builder.env("TERM_PROGRAM_VERSION", version);
@@ -869,6 +871,8 @@ fn build_docker_sandbox_command(
     builder.env("TERM_PROGRAM", "WarpTerminal");
     builder.env("COLORTERM", "truecolor");
     builder.env_remove("DESKTOP_STARTUP_ID");
+    // Set for Varp itself on Intel Macs (`LSEnvironment`, see script/personal/build).
+    builder.env_remove("MallocNanoZone");
     if let Some(version) = ChannelState::app_version() {
         builder.env("TERM_PROGRAM_VERSION", version);
         builder.env(WARP_CLIENT_VERSION_ENV, version);
