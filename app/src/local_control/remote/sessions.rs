@@ -43,6 +43,43 @@ pub(super) struct Record {
     pub helper: bool,
     /// Claude Code's folder it belongs to, when it is another one than `~/.claude`.
     pub config: Option<PathBuf>,
+    /// The version of Claude Code it was started with. Empty when the record does not say.
+    pub version: String,
+    /// The newer version that is installed by now: the session gets it when it is started again.
+    pub update: Option<String>,
+}
+
+/// The version `installed` when it is a newer one than `running`.
+pub(super) fn newer(running: &str, installed: &str) -> Option<String> {
+    let parts = |version: &str| -> Option<Vec<u64>> {
+        let parts: Option<Vec<u64>> = version.split('.').map(|part| part.parse().ok()).collect();
+        parts.filter(|parts| parts.len() == 3)
+    };
+    (parts(installed)? > parts(running)?).then(|| installed.to_owned())
+}
+
+/// The version of Claude Code installed on this computer: from where its command leads (the
+/// native installer names the file by the version), or from the package it belongs to.
+fn installed(home: &Path) -> Option<String> {
+    let command = [
+        home.join(".local/bin/claude"),
+        PathBuf::from("/opt/homebrew/bin/claude"),
+        PathBuf::from("/usr/local/bin/claude"),
+    ]
+    .into_iter()
+    .find_map(|command| command.canonicalize().ok())?;
+    let name = command.file_name()?.to_str()?;
+    if newer("0.0.0", name).is_some() {
+        return Some(name.to_owned());
+    }
+    command
+        .ancestors()
+        .skip(1)
+        .take(3)
+        .find_map(|folder| std::fs::read(folder.join("package.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|package| package["name"] == "@anthropic-ai/claude-code")
+        .and_then(|package| package["version"].as_str().map(str::to_owned))
 }
 
 impl Record {
@@ -61,6 +98,11 @@ pub(super) fn records(home: &Path, processes: &Processes) -> Vec<Record> {
     learn_folders(processes, &found);
     for folder in other_folders() {
         found.extend(records_in(&folder, Some(&folder)));
+    }
+    if let Some(installed) = installed(home) {
+        for record in &mut found {
+            record.update = newer(&record.version, &installed);
+        }
     }
     found
 }
@@ -175,6 +217,8 @@ pub(super) fn record(value: &Value) -> Option<Record> {
             .as_str()
             .is_some_and(|kind| kind != "interactive"),
         config: None,
+        version: value["version"].as_str().unwrap_or_default().to_owned(),
+        update: None,
     })
 }
 
@@ -652,7 +696,32 @@ mod tests {
             updated: 0,
             helper: false,
             config: None,
+            version: String::new(),
+            update: None,
         }
+    }
+
+    #[test]
+    fn a_newer_version_is_installed() {
+        let some = |version: &str| Some(version.to_owned());
+        assert_eq!(newer("2.1.99", "2.1.354"), some("2.1.354"));
+        assert_eq!(newer("2.1.354", "2.1.354"), None);
+        assert_eq!(newer("2.1.354", "2.1.353"), None);
+        assert_eq!(newer("", "2.1.354"), None);
+        assert_eq!(newer("2.1.353", ""), None);
+        assert_eq!(newer("2.1.353", "claude"), None);
+
+        let home = tempfile::tempdir().unwrap();
+        let versions = home.path().join(".local/share/claude/versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        std::fs::create_dir_all(home.path().join(".local/bin")).unwrap();
+        std::fs::write(versions.join("2.1.354"), "").unwrap();
+        std::os::unix::fs::symlink(
+            versions.join("2.1.354"),
+            home.path().join(".local/bin/claude"),
+        )
+        .unwrap();
+        assert_eq!(installed(home.path()), some("2.1.354"));
     }
 
     fn table() -> Processes {
@@ -676,8 +745,14 @@ mod tests {
             None
         );
         // Fast mode puts its mark before the name.
-        assert_eq!(name_in_border("──────────────────── ↯  LCCS ─"), Some("LCCS"));
-        assert_eq!(name_in_border("──────── ↯  my session ─"), Some("my session"));
+        assert_eq!(
+            name_in_border("──────────────────── ↯  LCCS ─"),
+            Some("LCCS")
+        );
+        assert_eq!(
+            name_in_border("──────── ↯  my session ─"),
+            Some("my session")
+        );
         assert_eq!(name_in_border("──────── ↯ ─"), Some("↯"));
         assert_eq!(name_in_border("some text ─ more"), None);
         assert_eq!(name_in_border("❯ hello"), None);
