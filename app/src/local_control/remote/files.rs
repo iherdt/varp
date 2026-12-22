@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use super::keeper::Look;
 use super::ops::PaneRef;
 use super::{BridgeSpawner, OpError, OpResult, chat, far, sessions};
 
@@ -111,29 +112,22 @@ pub(super) async fn pass_on(answer: Value, args: &Value, spawner: &BridgeSpawner
     }
     let pane = PaneRef::from_args(args)?;
     // A pane that is gone or is no terminal: the file stays here.
-    let Ok(chat::Seen {
-        shell: Some(shell),
-        rows,
-        ..
-    }) = chat::seen(&pane, spawner).await
-    else {
+    let Ok(seen) = chat::seen(&pane, spawner).await else {
+        return Ok(answer);
+    };
+    let Some(shell) = seen.shell else {
         return Ok(answer);
     };
     tokio::task::spawn_blocking(move || {
-        let processes = sessions::processes();
-        let here = dirs::home_dir().and_then(|home| {
-            sessions::resolve(
-                Some(shell),
-                &rows,
-                &sessions::records(&home, &processes),
-                &processes,
-                sessions::tmux_location,
-            )
-        });
-        if here.is_some() {
+        let on_screen = seen.on_screen();
+        // Not known what runs there: the file is here, whoever is to read it.
+        let Some(look) = Look::here() else {
+            return Ok(answer);
+        };
+        if sessions::resolve(&look, Some(shell), &on_screen).is_some() {
             return Ok(answer);
         }
-        let Some(route) = far::route(shell, &processes, far::args_of) else {
+        let Some(route) = far::route(&look, shell, &on_screen) else {
             return Ok(answer);
         };
         // The file here is removed only once it is there: when passing it on fails, it

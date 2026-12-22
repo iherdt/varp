@@ -106,33 +106,26 @@ fn a_report_belongs_to_the_pane_its_process_is_in() {
         .iter()
         .map(|pid| Report::read(&write(&home, &format!("{pid}.json"), &small(*pid))).unwrap())
         .collect();
-    let processes = table(&[
-        (10, 1, "/bin/zsh"),
-        (20, 10, "shop"),
-        (30, 1, "/bin/zsh"),
-        (31, 35, "shop"),
-        (35, 30, "/opt/claude"),
-        (40, 1, "/bin/zsh"),
-        (42, 40, "/opt/homebrew/bin/tmux"),
-        (41, 43, "shop"),
-        (43, 2, "/bin/zsh"),
-        (50, 1, "/bin/zsh"),
-        (51, 50, "shop"),
-        (52, 51, "shop"),
-    ]);
-    let tmux = |pid, _: &str| {
-        (pid == 42).then(|| TmuxPane {
-            location: "a:@1.%1".to_owned(),
-            pid: Some(43),
-            title: String::new(),
-        })
-    };
-    let found = |shell| in_pane(Some(shell), &reports, &processes, tmux).map(|report| report.pid);
+    let look = Look::written(
+        "10 1 Ss ttys001 /bin/zsh
+        20 10 S+ ttys001 shop
+        30 1 Ss ttys002 /bin/zsh
+        35 30 S+ ttys002 /opt/claude
+        31 35 S+ ttys002 shop
+        40 1 Ss ttys003 /bin/zsh
+        41 2 S+ ttys004 shop
+        50 1 Ss ttys005 /bin/zsh
+        51 50 S+ ttys005 shop
+        52 51 S+ ttys005 shop",
+        Vec::new(),
+    );
+    let seen = Seen::default();
+    let found = |shell| in_pane(&look, Some(shell), &seen, &reports).map(|report| report.pid);
     assert_eq!(found(10), Some(20));
     assert_eq!(found(30), None, "an agent that Claude runs");
-    assert_eq!(found(40), Some(41), "behind a tmux client");
+    assert_eq!(found(40), None);
     assert_eq!(found(50), Some(52));
-    assert_eq!(in_pane(None, &reports, &processes, tmux), None);
+    assert_eq!(in_pane(&look, None, &seen, &reports), None);
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -268,10 +261,11 @@ async fn a_running_reporter() {
     use super::super::super::transcript::{self, Lines, Places};
 
     let home = PathBuf::from(std::env::var("VARP_REPORT_HOME").unwrap());
-    let mut running = reports(&home, &sessions::processes());
+    let look = Look::here().expect("a list of what runs");
+    let mut running = reports(&home, &look.processes);
     let report = running.pop().expect("no agent reports itself");
-    let shell = sessions::processes()[&report.pid].0;
-    let found = in_pane(Some(shell), &[report], &sessions::processes(), |_, _| None);
+    let shell = look.processes[&report.pid].0;
+    let found = in_pane(&look, Some(shell), &Seen::default(), &[report]);
     let report = found.expect("not found from the shell");
     let last = || {
         let chat = report.again().unwrap().chat().unwrap();

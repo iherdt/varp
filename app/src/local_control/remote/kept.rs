@@ -10,13 +10,15 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use warpui::r#async::Timer;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
-use super::layouts;
+use super::keeper::memory;
+use super::{layouts, shown};
 use crate::terminal::general_settings::GeneralSettings;
 use crate::workspace::Workspace;
 
@@ -139,6 +141,7 @@ impl KeptTabs {
     /// Writes down what is open now. Not while the tabs of the last time are still opening,
     /// and never nothing: an app whose last window was closed starts with what was there.
     pub(crate) fn keep(&mut self, ctx: &AppContext) {
+        look_at_sessions(ctx);
         if OnStartup::chosen(ctx) != OnStartup::Continue
             || !*GeneralSettings::as_ref(ctx).reopen_tabs
             || (self.reopened && self.started.elapsed() < SETTLED_AFTER)
@@ -217,8 +220,62 @@ fn windows(ctx: &AppContext) -> Vec<Value> {
     ids.sort_by_key(ToString::to_string);
     ids.into_iter()
         .filter_map(|id| ctx.views_of_type::<Workspace>(id)?.into_iter().next())
-        .map(|workspace| super::state::workspace_state(workspace.as_ref(ctx), ctx))
+        .map(|workspace| {
+            let workspace = workspace.as_ref(ctx);
+            let mut window = super::state::workspace_state(workspace, ctx);
+            for_later(&mut window, workspace, ctx);
+            window
+        })
         .collect()
+}
+
+/// Notes for each tab that is in a session of tmux, screen and the like what leads back into it,
+/// where the command that was typed there would make another one.
+fn for_later(window: &mut Value, workspace: &Workspace, ctx: &AppContext) {
+    let tabs = window["tabs"].as_array_mut().into_iter().flatten();
+    for (tab, kept) in workspace.tabs.iter().zip(tabs) {
+        let pane_group = tab.pane_group.as_ref(ctx);
+        let panes = kept["panes"].as_array_mut().into_iter().flatten();
+        for (pane_id, pane) in pane_group.visible_pane_ids().into_iter().zip(panes) {
+            let Some(terminal) = pane_group.terminal_view_from_pane_id(pane_id, ctx) else {
+                continue;
+            };
+            let Some(command) = pane["running_command"].as_str() else {
+                continue;
+            };
+            if let Some(later) = memory::for_later(&terminal.id().to_string(), command) {
+                pane["later"] = later;
+            }
+        }
+    }
+}
+
+/// Which session such a tab is in is found by a look at what runs. A phone that is connected has
+/// them made all the time; without one, one is made here now and then, off the app's thread, and
+/// only where somebody has started such a program.
+fn look_at_sessions(ctx: &AppContext) {
+    const OFTEN_ENOUGH: Duration = Duration::from_secs(30);
+    static LOOKS: AtomicBool = AtomicBool::new(false);
+    if memory::age() < OFTEN_ENOUGH || LOOKS.load(Ordering::Acquire) {
+        return;
+    }
+    let panes = shown::panes(ctx);
+    if !panes.have_a_keeper() {
+        return;
+    }
+    LOOKS.store(true, Ordering::Release);
+    let look = std::thread::Builder::new().name("look-at-sessions".into());
+    let begun = look.spawn(move || {
+        let wanted = shown::Wanted {
+            far: false,
+            named: false,
+        };
+        shown::look(panes, wanted);
+        LOOKS.store(false, Ordering::Release);
+    });
+    if begun.is_err() {
+        LOOKS.store(false, Ordering::Release);
+    }
 }
 
 /// The windows without those that hold one untouched tab, as the app opens by itself.
@@ -243,11 +300,17 @@ fn worth_keeping(windows: Vec<Value>) -> Vec<Value> {
 }
 
 /// A tab at its prompt opens at its prompt. When its session went on elsewhere, or its last
-/// line said how to come back, it says so again: nothing is started that did not run.
+/// line said how to come back, it says so again: nothing is started that did not run. A tab that
+/// was in a session of tmux, screen and the like is in that very one again while it goes on.
 fn with_ways_back(mut window: Value) -> Value {
     for tab in window["tabs"].as_array_mut().into_iter().flatten() {
         for pane in tab["panes"].as_array_mut().into_iter().flatten() {
             if pane["busy"] == true {
+                if let (Some(command), later @ Value::Object(_)) =
+                    (pane["running_command"].as_str(), &pane["later"])
+                {
+                    pane["running_command"] = json!(memory::after_a_start(command, later));
+                }
                 continue;
             }
             if let Some(command) = way_back(pane) {
@@ -356,6 +419,39 @@ mod tests {
                 None,
                 None,
                 None
+            ]
+        );
+    }
+
+    /// The session that a tab was in, while its server runs; else what was typed, alone. Both, one
+    /// for when the other fails, would bring several tabs into one session after a restart of the
+    /// computer, as tmux counts them from 0 again.
+    #[test]
+    fn a_tab_is_in_its_very_session_again() {
+        let me = std::process::id();
+        let started = super::super::sessions::started(me).unwrap();
+        let later = |server: Value, since: Value| {
+            let later = json!({"back": "screen -x 22.api", "server": server, "since": since});
+            tab(
+                None,
+                json!({"busy": true, "running_command": "screen -S api", "later": later}),
+            )
+        };
+        let window = json!({"groups": [], "tabs": [
+            later(json!(me), json!(started)),
+            // Another process has its number now, or none.
+            later(json!(me), json!(started + 5000)),
+            later(json!(4_000_000), json!(started)),
+            tab(None, json!({"busy": true, "running_command": "cr VARP"})),
+        ]});
+        let found: Vec<String> = commands(window).into_iter().flatten().collect();
+        assert_eq!(
+            found,
+            [
+                "screen -x 22.api",
+                "screen -S api",
+                "screen -S api",
+                "cr VARP"
             ]
         );
     }

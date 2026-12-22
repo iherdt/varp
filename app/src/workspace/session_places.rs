@@ -178,7 +178,7 @@ impl SessionPlaces {
             ctx.spawn(
                 async move { tokio::task::spawn_blocking(move || shown::look(panes, wanted)).await },
                 move |me, found, ctx| {
-                    if let Ok(found) = found {
+                    if let Ok(Some(found)) = found {
                         me.last_active = last_active(&named, &found);
                         me.places = found
                             .places

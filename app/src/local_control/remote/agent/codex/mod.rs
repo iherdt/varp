@@ -24,7 +24,6 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,7 +34,8 @@ pub(in super::super) use self::items::label;
 use self::server::{Joined, Server};
 use self::state::{State as Said, Thread, Usage};
 use super::super::OpError;
-use super::super::sessions::{self, Processes, TmuxPane};
+use super::super::keeper::{self, Look, Place, Seen};
+use super::super::sessions;
 use super::screen::{Screen, Task, stale};
 use super::{
     Choice, Choices, Doing, FORMAT_VERSION, Kind, Meter, Model, Session, Snapshot, Source, State,
@@ -67,57 +67,27 @@ pub(in super::super) struct Running {
     pub title: String,
 }
 
-fn is_codex(command: &str) -> bool {
-    Path::new(command)
-        .file_name()
-        .is_some_and(|name| name == "codex")
+/// The Codex a person types into, the outermost. One that another agent runs is that agent's
+/// business.
+fn in_place(place: &Place, look: &Look) -> Option<u32> {
+    let pid = look.program_in(place, |pid| look.is_program(pid, &["codex"]))?;
+    (!look.is_of(pid, &["claude"], place)).then_some(pid)
 }
 
-/// The Codex a person types into below `root`, the outermost. One that
-/// another agent runs is that agent's business.
-fn below(root: u32, processes: &Processes) -> Option<u32> {
-    let mut inside = sessions::descendants(root, processes);
-    inside.insert(root);
-    let pid = inside
-        .iter()
-        .copied()
-        .filter(|pid| processes.get(pid).is_some_and(|(_, c)| is_codex(c)))
-        .min_by_key(|pid| (sessions::depth(*pid, root, processes), *pid))?;
-    let mut at = pid;
-    while at != root {
-        at = processes.get(&at)?.0;
-        if sessions::is_named(at, &["claude"], processes) {
-            return None;
-        }
-    }
-    Some(pid)
-}
-
-/// The Codex in a pane with this shell and title, also behind a tmux client.
-fn process(
-    shell: u32,
-    title: &str,
-    processes: &Processes,
-    tmux: impl Fn(u32, &str) -> Option<TmuxPane>,
-) -> Option<(u32, String)> {
-    if !processes.values().any(|(_, command)| is_codex(command)) {
+/// The Codex in what a pane with this shell shows, and the title of its terminal.
+fn process(look: &Look, shell: u32, seen: &Seen) -> Option<(u32, String)> {
+    let any = look.processes.keys().any(|pid| look.is_program(*pid, &["codex"]));
+    if !any {
         return None;
     }
-    let (pid, behind) = sessions::in_pane(shell, processes, tmux, |root| below(root, processes))?;
-    Some((
-        pid,
-        behind.map_or_else(|| title.to_owned(), |pane| pane.title),
-    ))
+    let (pid, way) = look.find(shell, seen, |place| in_place(place, look), |_| false)?;
+    let title = keeper::title_on(&way).unwrap_or(&seen.title);
+    Some((pid, title.to_owned()))
 }
 
 /// Looks for a Codex in a pane. Not for the app's own thread.
-pub(in super::super) fn running(
-    shell: Option<u32>,
-    title: &str,
-    processes: &Processes,
-    tmux: impl Fn(u32, &str) -> Option<TmuxPane>,
-) -> Option<Running> {
-    let (pid, title) = process(shell?, title, processes, tmux)?;
+pub(in super::super) fn running(look: &Look, shell: Option<u32>, seen: &Seen) -> Option<Running> {
+    let (pid, title) = process(look, shell?, seen)?;
     let (cwd, started) = sessions::folder_and_start(pid)?;
     Some(Running {
         pid,
