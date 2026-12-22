@@ -207,6 +207,7 @@ fn stop_listening() {
     if let Some(server) = server {
         server.abort();
     }
+    super::agent::many::stop_all();
     bonjour::withdraw();
     disconnect(live.into_iter().map(|(_, _, handle)| handle).collect(), "Remote Control is off");
 }
@@ -372,6 +373,7 @@ pub fn remove_phone(key: &str) -> Result<(), String> {
         ended.into_iter().map(|(_, _, handle)| handle).collect()
     };
     disconnect(ended, "removed");
+    super::agent::many::stop_all();
     // Tests never reach the files of real phones.
     #[cfg(not(test))]
     super::push::forget_phone(key, store::phones(&folder).is_empty());

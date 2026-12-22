@@ -258,6 +258,10 @@ impl Found {
         !self.server.is_open()
     }
 
+    pub(super) fn session(&self) -> Option<&str> {
+        self.thread.as_ref().map(|(thread, _)| thread.as_str())
+    }
+
     async fn join(&mut self) {
         let Some((thread, _)) = &self.thread else {
             return;
