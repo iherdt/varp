@@ -5978,6 +5978,11 @@ impl Workspace {
             log::warn!("Tried to rename pane in a missing tab");
             return;
         };
+        // Fork: the only pane of a tab has the tab's name (`PaneGroup::is_one_pane`).
+        if tab.pane_group.as_ref(ctx).is_one_pane() {
+            self.rename_tab(index, ctx);
+            return;
+        }
 
         let Some(title) = tab
             .pane_group
@@ -13175,7 +13180,7 @@ impl Workspace {
                 ctx,
             );
             if let Some(title) = custom_tab_title {
-                pane_group.set_title(&title, ctx);
+                pane_group.restore_title(&title, ctx);
             }
             pane_group
         });

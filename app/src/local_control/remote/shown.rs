@@ -88,7 +88,7 @@ pub(crate) fn named_tabs(ctx: &AppContext) -> Vec<(String, String)> {
                 .tabs
                 .iter()
                 .filter_map(|tab| {
-                    let name = tab.pane_group.as_ref(ctx).custom_title(ctx)?;
+                    let name = tab.pane_group.as_ref(ctx).given_name(ctx)?;
                     Some((tab.pane_group.id().to_string(), name))
                 })
                 .collect::<Vec<_>>()
