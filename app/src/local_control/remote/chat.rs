@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use super::agent::{codex, live};
 use super::ops::PaneRef;
 use super::transcript::{self, History, Lines, Places};
-use super::{BridgeSpawner, OpError, OpResult, far, mirror, sessions};
+use super::{BridgeSpawner, OpError, OpResult, far, mirror, pictures, sessions};
 
 /// How often the session file is looked at for new lines.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
@@ -250,6 +250,29 @@ pub(super) enum Source {
     Codex(Arc<codex::Past>),
 }
 
+/// How many sessions back a picture is looked for: as far as a reader is
+/// likely to have gone.
+const PICTURES_BACK: usize = 3;
+
+impl Source {
+    /// The records of the conversation that may hold a picture of the item
+    /// `id` (see `pictures`). Not for the app's own thread.
+    pub(super) fn lines_with(&self, id: &str) -> Vec<Vec<u8>> {
+        let Self::File(files) = self else {
+            return Vec::new();
+        };
+        (0..=PICTURES_BACK)
+            .map_while(|back| files.file(back))
+            .map(|file| match file {
+                File::Here(path, _) => pictures::lines_with(&path, id),
+                File::Far(route, session) => far::lines_with(&route, &session, id),
+                File::Reported(_) => Vec::new(),
+            })
+            .find(|lines| !lines.is_empty())
+            .unwrap_or_default()
+    }
+}
+
 /// Where the file of an open conversation is, and the files of the sessions
 /// it continues.
 #[derive(Clone)]
@@ -416,7 +439,9 @@ pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
         // A place a client made up must not walk a long (or circular) chain of sessions,
         // each a read, and over ssh for a session on another machine.
         if back > MOST_SESSIONS_BACK {
-            return Err(OpError::bad_request("before: not a place this conversation gave"));
+            return Err(OpError::bad_request(
+                "before: not a place this conversation gave",
+            ));
         }
         let file = source.file(back).ok_or_else(|| {
             OpError::new(

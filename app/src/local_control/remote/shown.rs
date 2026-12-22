@@ -117,6 +117,9 @@ pub(crate) struct Place {
     pub(super) far: bool,
     /// For a session of another machine: the road the pane took there.
     pub(super) route: Option<Route>,
+    /// The agent's version it runs, and the newer one that is installed there by now.
+    version: String,
+    update: Option<String>,
 }
 
 impl Place {
@@ -146,7 +149,7 @@ pub(super) fn places(shown: Vec<Shown>, named: Vec<(String, String)>) -> Value {
         .places
         .into_iter()
         .map(|place| {
-            json!({
+            let mut said = json!({
                 "tab": place.tab,
                 "pane": place.pane,
                 "name": place.name,
@@ -155,7 +158,12 @@ pub(super) fn places(shown: Vec<Shown>, named: Vec<(String, String)>) -> Value {
                 "status": place.status,
                 "updated": place.updated,
                 "far": place.far,
-            })
+            });
+            if let Some(update) = place.update {
+                said["version"] = json!(place.version);
+                said["update"] = json!(update);
+            }
+            said
         })
         .collect::<Vec<_>>();
     json!({ "sessions": sessions, "named": resting })
@@ -256,6 +264,8 @@ pub(crate) fn look(shown: Vec<Shown>, wanted: Wanted) -> Found {
             updated: record.updated,
             far,
             route,
+            version: record.version,
+            update: record.update,
         });
     }
     found.extend(codex_places(codex));
@@ -323,6 +333,8 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
         updated: listed.updated,
         far: false,
         route: None,
+        version: String::new(),
+        update: None,
     }
 }
 
