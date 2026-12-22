@@ -1,4 +1,4 @@
-use warpui::AppContext;
+use warpui::{AppContext, ViewContext};
 
 use crate::context_chips::display_chip::GitLineChanges;
 use crate::context_chips::{ContextChipKind, git_line_changes_from_chips};
@@ -24,7 +24,38 @@ impl TerminalView {
         Some(warp_util::path::user_friendly_path(&raw, home_dir.as_deref()).to_string())
     }
 
+    /// Fork: the terminal's title, or at the prompt the name of the session it left.
+    pub(super) fn own_title(&self) -> String {
+        self.kept_name()
+            .unwrap_or_else(|| self.terminal_title.clone())
+    }
+
+    fn kept_name(&self) -> Option<String> {
+        self.name_left_behind
+            .clone()
+            .filter(|_| !self.is_long_running())
+    }
+
+    /// Fork: after a command ended, whether it left a session that goes on elsewhere. The next
+    /// command that ends otherwise takes the name away again.
+    pub(super) fn look_what_was_left_behind(&mut self, ctx: &mut ViewContext<Self>) {
+        #[cfg(unix)]
+        let name = crate::local_control::remote::state::name_left_behind(
+            &self.model.lock(),
+            &self.title_while_running,
+        );
+        #[cfg(not(unix))]
+        let name = None;
+        if name != self.name_left_behind {
+            self.name_left_behind = name;
+            self.update_pane_configuration(ctx);
+        }
+    }
+
     pub fn terminal_title_from_shell(&self) -> String {
+        if let Some(name) = self.kept_name() {
+            return name;
+        }
         let model = self.model.lock();
         let fallback_title = model.shell_launch_state().display_name().to_owned();
         model
