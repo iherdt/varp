@@ -37,7 +37,7 @@ fn what_would_be_lost_is_asked_on_the_phone_and_nothing_is_closed_before() {
             }
         });
         let busy = run(&workspace, 1, "claude", &mut app);
-        let mut close = |args: Value, app: &mut App| bridge.update(app, |_, ctx| tab(&args, ctx));
+        let close = |args: Value, app: &mut App| bridge.update(app, |_, ctx| tab(&args, ctx));
 
         let asked = close(json!({ "tab": busy }), &mut app).expect_err("asked first");
         assert_eq!(asked.code, "asks");
