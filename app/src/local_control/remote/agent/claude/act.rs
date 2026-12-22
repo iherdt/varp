@@ -37,6 +37,7 @@ pub(in super::super) async fn run(pane: &impl Pane, task: Task) -> Result<(), Op
             }
             pane.press(ESCAPE).await
         }
+        Task::Restart { .. } => Err(OpError::not_found("the session in this pane is not known")),
         Task::Say(_) => Err(OpError::bad_request(
             "Claude Code takes messages at its prompt: type them",
         )),
@@ -91,7 +92,7 @@ pub(in super::super) async fn run(pane: &impl Pane, task: Task) -> Result<(), Op
     }
 }
 
-async fn screen(pane: &impl Pane) -> Result<Screen, OpError> {
+pub(super) async fn screen(pane: &impl Pane) -> Result<Screen, OpError> {
     let (rows, cols) = pane.look().await?;
     Ok(read::screen(&rows, cols))
 }
@@ -126,19 +127,26 @@ async fn page(pane: &impl Pane, id: &str) -> Result<Menu, OpError> {
 /// for: a far pane shows it late, and the account may have to be asked.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(8);
 
+/// At its prompt, with nothing under way. (The prompt is there while the program works, too.)
+pub(super) async fn at_rest(pane: &impl Pane) -> Result<(), OpError> {
+    let now = screen(pane).await?;
+    if now.ready && now.activity.is_none() {
+        Ok(())
+    } else {
+        Err(OpError::new(
+            "busy",
+            "the agent is working or asks something",
+        ))
+    }
+}
+
 /// A model for many agents at once, the person having said yes to it for all
 /// of them on the phone. One that works or asks something is left as it is (the
 /// prompt is there while the program works, but a command typed then waits, and
 /// its question comes up later with nobody to answer it). "Switch model?" is
 /// answered yes, and nothing else is. Done only when the program says so.
 pub(in super::super) async fn switch_model(pane: &impl Pane, value: &str) -> Result<(), OpError> {
-    let now = screen(pane).await?;
-    if !now.ready || now.activity.is_some() {
-        return Err(OpError::new(
-            "busy",
-            "the agent is working or asks something",
-        ));
-    }
+    at_rest(pane).await?;
     let said = format!("/model {value}");
     let before = read::answers(&pane.look().await?.0, &said).len();
     command(pane, "model", value).await?;
@@ -186,7 +194,7 @@ async fn ready(pane: &impl Pane) -> Result<(), OpError> {
 /// written on the Mac and not sent; a suggestion looks just like it, but goes
 /// as soon as something is typed. So the box is read after typing: Return
 /// follows only when the command stands there alone, else it is taken out.
-async fn enter(pane: &impl Pane, text: &str) -> Result<(), OpError> {
+pub(super) async fn enter(pane: &impl Pane, text: &str) -> Result<(), OpError> {
     pane.press(text.as_bytes()).await?;
     tokio::time::sleep(TYPED).await;
     let started = Instant::now();
@@ -225,7 +233,7 @@ async fn command(pane: &impl Pane, name: &str, value: &str) -> Result<(), OpErro
     enter(pane, &format!("/{name} {value}")).await
 }
 
-async fn answer(pane: &impl Pane, id: &str, choice: u32) -> Result<(), OpError> {
+pub(super) async fn answer(pane: &impl Pane, id: &str, choice: u32) -> Result<(), OpError> {
     let question = screen(pane)
         .await?
         .question
@@ -256,7 +264,7 @@ async fn move_by(pane: &impl Pane, steps: i64) -> Result<(), OpError> {
 /// Escape, page by page, until the program is back at its prompt. At the
 /// prompt Escape would mean something else, so it is pressed only while a
 /// page is there.
-async fn leave(pane: &impl Pane) -> Result<(), OpError> {
+pub(super) async fn leave(pane: &impl Pane) -> Result<(), OpError> {
     let started = Instant::now();
     let mut pressed: Option<(String, Instant)> = None;
     let mut seen = Instant::now();

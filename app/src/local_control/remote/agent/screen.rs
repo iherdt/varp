@@ -139,6 +139,14 @@ pub(super) trait Pane: Sync {
     /// The rows on screen and how wide they are.
     fn look(&self) -> impl Future<Output = Result<(Vec<String>, usize), OpError>> + Send;
     fn press(&self, keys: &[u8]) -> impl Future<Output = Result<(), OpError>> + Send;
+    /// Types a command at the shell that waits in the pane, and Return.
+    fn run(&self, command: &str) -> impl Future<Output = Result<(), OpError>> + Send {
+        async move {
+            self.press(command.as_bytes()).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            self.press(b"\r").await
+        }
+    }
 }
 
 /// What a client can ask for with `agent.do`.
@@ -174,6 +182,13 @@ pub(in super::super) enum Task {
     /// newest first, ending with that message.
     Rewind {
         messages: Vec<String>,
+    },
+    /// Ends the program and resumes the same conversation, in the version that is installed now.
+    Restart {
+        /// Also when something runs in the background, which then stops.
+        stop_tasks: bool,
+        /// One of all the sessions there are, not picked by hand.
+        one_of_all: bool,
     },
 }
 
@@ -214,6 +229,13 @@ impl Task {
                 menu: text("menu")?,
             },
             "menu.leave" => Self::MenuLeave,
+            "restart" => {
+                let flag = |key: &str| args.get(key).and_then(Value::as_bool) == Some(true);
+                Self::Restart {
+                    stop_tasks: flag("stop_tasks"),
+                    one_of_all: flag("one_of_all"),
+                }
+            }
             "rewind" => {
                 let messages: Vec<String> = args
                     .get("messages")
