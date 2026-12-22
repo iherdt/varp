@@ -44,6 +44,9 @@ impl System for Written {
     fn installed(&self, name: &str) -> Option<PathBuf> {
         Some(Path::new("/usr/local/bin").join(name))
     }
+    fn read(&self, _: &Path) -> Option<String> {
+        None
+    }
     fn names(&self, _: &Path) -> Vec<String> {
         self.names.iter().map(|name| (*name).to_owned()).collect()
     }

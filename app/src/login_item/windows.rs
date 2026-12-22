@@ -20,16 +20,8 @@ use crate::terminal::general_settings::GeneralSettings;
 /// The registry subkey Windows scans on sign-in to launch per-user startup apps.
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-pub(super) fn maybe_register_app_as_login_item(ctx: &mut AppContext) {
-    GeneralSettings::handle(ctx).update(ctx, |settings, ctx| {
-        let add_app_as_login_item = *settings.add_app_as_login_item;
-        if add_app_as_login_item && *settings.app_added_as_login_item {
-            // App is already registered as a login item. Don't re-register — the
-            // user may have manually removed us via Settings → Apps → Startup or
-            // Task Manager, and re-adding on every launch would override that.
-            return;
-        }
-
+pub(super) fn register_app_as_login_item(add_app_as_login_item: bool, ctx: &mut AppContext) {
+    GeneralSettings::handle(ctx).update(ctx, |_, ctx| {
         let exe = match current_exe_path() {
             Some(p) => p,
             None => {
