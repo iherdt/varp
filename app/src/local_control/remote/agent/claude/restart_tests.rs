@@ -93,9 +93,13 @@ fn a_session_at_a_shell_never_gives_way_to_the_shell() {
         "bash /tmp/start.sh",
         "bash --rcfile /tmp/rc start.sh",
         "node x",
+        "fish --command=claude",
+        "fish -f no-mark-prompt script.fish",
     ] {
         assert!(!is_shell_at_prompt(running), "{running}");
     }
+    let varps = "fish -f no-mark-prompt --login --init-command set -g x (command -v y)";
+    assert!(is_shell_at_prompt(varps));
 }
 
 fn window(starts_in: &str) -> Window {
@@ -172,6 +176,58 @@ fn claude_itself_is_started_with_what_it_had() {
     // What it is on is not known: nothing is said about it.
     let plain = way(&in_tmux("claude", "claude"), ID, "x", &Settings::default());
     assert_eq!(plain, Ok(Way::Command(format!("claude --resume {ID}"))));
+}
+
+/// Without it, it would look for the conversation in another folder: it ended, and was not back.
+#[test]
+fn a_variable_in_front_is_typed_again() {
+    let typed = |typed: &str, hidden: bool| {
+        let stands = Stands {
+            args: "claude".to_owned(),
+            above: "-zsh".to_owned(),
+            typed: Some((typed.to_owned(), hidden)),
+            ..Stands::default()
+        };
+        way(&stands, ID, "x", &Settings::default())
+    };
+    let plain = format!("claude --resume {ID}");
+    let folder = "CLAUDE_CONFIG_DIR=/Users/me/.claude-work";
+    let with = Ok(Way::Typed(format!("{folder} {plain}")));
+    assert_eq!(typed(&format!("{folder} claude -c"), false), with);
+    assert_eq!(typed("claude -c", false), Ok(Way::Typed(plain.clone())));
+    // Somebody's own command, of which Claude Code is only a part.
+    assert_eq!(typed("work x", false), Ok(Way::Typed(plain.clone())));
+    assert!(typed("KEY=**** claude", true).is_err());
+    let start = format!("{folder} claude");
+    let in_pane = way(&in_tmux(&start, "claude"), ID, "x", &Settings::default());
+    assert_eq!(in_pane, Ok(Way::Command(format!("{folder} {plain}"))));
+}
+
+#[test]
+fn one_that_continues_or_begins_is_resumed() {
+    let start = "claude --continue --name api || claude --name api";
+    let found = way(
+        &in_tmux(start, "claude --name api"),
+        ID,
+        "api",
+        &Settings::default(),
+    );
+    assert_eq!(found, Ok(Way::Command(format!("claude --resume {ID}"))));
+    assert!(!is_claude_itself("claude || work api") && !is_claude_itself("claude | tee x"));
+}
+
+/// To start it again means to close its window: nobody else's may be there.
+#[test]
+fn in_a_screen_with_more_windows_it_is_left_alone() {
+    let stands = Stands {
+        args: "claude".to_owned(),
+        above: "login -pflq me claude".to_owned(),
+        window: Some(window("/Users/me")),
+        crowded: true,
+        ..Stands::default()
+    };
+    let why = way(&stands, ID, "x", &Settings::default()).unwrap_err();
+    assert!(why.contains("other windows"), "{why}");
 }
 
 #[test]
@@ -400,6 +456,7 @@ async fn a_real_restart() {
     let wish = Wish {
         stop_tasks: std::env::var("AGENT_STOP").is_ok(),
         one_of_all: false,
+        typed: None,
     };
     let started = Instant::now();
     let done = restart(found, &pane, wish).await;
