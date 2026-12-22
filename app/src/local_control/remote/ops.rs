@@ -40,6 +40,9 @@ const OPERATIONS: &[&str] = &[
     "agent.do.confirm",
     // Nor this: `agent.do` takes "restart" (see `agent::claude::restart`).
     "agent.restart",
+    "agent.many",
+    "agent.many.state",
+    "agent.many.stop",
     "agent.addon",
     "chat.open",
     "chat.close",

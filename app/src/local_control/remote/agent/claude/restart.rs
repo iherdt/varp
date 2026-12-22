@@ -571,6 +571,11 @@ pub(in super::super) async fn restart(
         Place::Far { route, .. } => Machine::Far(route.clone()),
     };
     let record = found.record.clone();
+    // One of all that had an update: it got it meanwhile, from its own row or another computer
+    // that shows the same session.
+    if wish.one_of_all && record.update.is_none() {
+        return Ok(json!({ "version": record.version }));
+    }
     let before = settings(found).await;
     if wish.one_of_all
         && before
@@ -635,11 +640,6 @@ pub(in super::super) async fn restart(
         }
         err
     };
-    if let Err(err) = act::enter(pane, "/exit").await {
-        return Err(left_alone(err).await);
-    }
-
-    // From here on it is brought back whatever the pane shows, or whether it is still there.
     let respawn = match &way {
         Way::Own => {
             let options = before.options().join(" ");
@@ -666,6 +666,16 @@ pub(in super::super) async fn restart(
         TO_PROMPT.to_owned()
     };
     let first = script(&AGAIN.replace("@THEN@", &first), &values);
+    if let Err(err) = act::enter(pane, "/exit").await {
+        return Err(left_alone(err).await);
+    }
+
+    // From here on it is brought back whatever the pane shows, or whether it is still there: by a
+    // process of its own that is begun at once, and goes on when this app is quit just now.
+    let mut begun = Some(tokio::spawn({
+        let (machine, first) = (machine.clone(), first.clone());
+        async move { machine.run(first, AGAIN_TIMEOUT).await }
+    }));
     let asked = Instant::now();
     let mut result = Went::Runs;
     for _ in 0..ENDS_WITHIN {
@@ -678,18 +688,28 @@ pub(in super::super) async fn restart(
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        result = machine
-            .run(first.clone(), AGAIN_TIMEOUT)
-            .await
-            .map_or(Went::Lost("its computer did not answer"), |printed| {
-                went(&printed)
-            });
+        let printed = match begun.take() {
+            Some(begun) => begun.await.ok().flatten(),
+            None => machine.run(first.clone(), AGAIN_TIMEOUT).await,
+        };
+        result = printed.map_or(Went::Lost("its computer did not answer"), |printed| {
+            went(&printed)
+        });
         if result != Went::Runs {
             break;
         }
     }
     if let (Went::Prompt, Way::Typed(command)) = (&result, &way) {
-        pane.run(command).await?;
+        // The program has ended by now: whoever reads this needs to know how to bring it back.
+        pane.run(command).await.map_err(|err| {
+            OpError::new(
+                "lost",
+                format!(
+                    "{}. To resume it: claude --resume {}",
+                    err.message, record.session
+                ),
+            )
+        })?;
         let then = script(&AGAIN.replace("@THEN@", FROM_PROMPT), &values);
         result = machine
             .run(then, AGAIN_TIMEOUT)

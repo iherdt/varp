@@ -382,8 +382,10 @@ settings::macros::implement_setting_for_enum!(
     rename_all = "snake_case"
 )]
 pub enum VerticalTabsDisplayGranularity {
-    #[default]
     Panes,
+    // Varp: one row per tab, by the tab's own name. By pane, a renamed tab keeps the program's
+    // title in its row, and the name is a small heading above it.
+    #[default]
     Tabs,
 }
 

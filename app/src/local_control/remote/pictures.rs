@@ -9,6 +9,8 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder as _};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -24,6 +26,9 @@ const END_BYTES: u64 = 64_000_000;
 const LARGEST: usize = 12_000_000;
 /// The longest side a client may ask for.
 const LONGEST_SIDE: u32 = 2_000;
+/// How much of a picture's data is read first to know its size, in characters
+/// of base64 (whole groups of four).
+const SIZE_CHARS: usize = 64 * 1024;
 /// A picture that is made smaller may not take more memory than this.
 const MOST_MEMORY: u64 = 256 * 1024 * 1024;
 
@@ -91,6 +96,54 @@ pub(super) fn images(blocks: &Value) -> impl Iterator<Item = &Value> {
         .filter(|block| block["type"] == "image")
 }
 
+/// How wide and how high each of them is shown, `null` where its data does not
+/// say: a client keeps the right room for a picture it does not have yet.
+pub(super) fn sizes(blocks: &Value) -> Vec<Value> {
+    images(blocks)
+        .map(|block| {
+            block["source"]["data"]
+                .as_str()
+                .and_then(size)
+                .map_or(Value::Null, |(width, height)| json!([width, height]))
+        })
+        .collect()
+}
+
+/// From the start of the data where that is enough, else from all of it (a
+/// camera's file can have a preview and a color profile in front).
+fn size(data: &str) -> Option<(u32, u32)> {
+    let read = |data: &str| {
+        let bytes = STANDARD.decode(data.as_bytes()).ok()?;
+        let mut decoder = reader(&bytes)?.into_decoder().ok()?;
+        let turned = decoder.orientation().is_ok_and(|turned| {
+            matches!(
+                turned,
+                Orientation::Rotate90
+                    | Orientation::Rotate270
+                    | Orientation::Rotate90FlipH
+                    | Orientation::Rotate270FlipH
+            )
+        });
+        let (width, height) = decoder.dimensions();
+        (width > 0 && height > 0).then_some(if turned {
+            (height, width)
+        } else {
+            (width, height)
+        })
+    };
+    data.get(..SIZE_CHARS).and_then(read).or_else(|| read(data))
+}
+
+fn reader(bytes: &[u8]) -> Option<image::ImageReader<Cursor<&[u8]>>> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MOST_MEMORY);
+    reader.limits(limits);
+    Some(reader)
+}
+
 /// The picture `index` of the item `id` in a record: its type, and its data
 /// in base64.
 fn in_record(line: &[u8], id: &str, index: usize) -> Option<(String, String)> {
@@ -146,21 +199,29 @@ fn lines_from(path: &Path, id: &str, from: u64) -> std::io::Result<Vec<Vec<u8>>>
     Ok(found)
 }
 
-/// The picture as a JPEG whose longer side is `side` at most.
+/// The picture as a JPEG whose longer side is `side` at most, upright: a JPEG
+/// made here does not say how a camera was held.
 fn smaller(bytes: &[u8], side: u32) -> Result<Vec<u8>, OpError> {
     let unreadable = |_| OpError::new("unavailable", "the picture cannot be read");
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| OpError::new("unavailable", "the picture cannot be read"))?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MOST_MEMORY);
-    reader.limits(limits);
-    let picture = reader.decode().map_err(unreadable)?;
-    let picture = if picture.width().max(picture.height()) > side {
+    let mut decoder = reader(bytes)
+        .ok_or_else(|| OpError::new("unavailable", "the picture cannot be read"))?
+        .into_decoder()
+        .map_err(unreadable)?;
+    // `max_alloc` is about what a decoder needs besides the picture itself.
+    if decoder.total_bytes() > MOST_MEMORY {
+        return Err(OpError::new(
+            "unavailable",
+            "the picture is too large to be made smaller",
+        ));
+    }
+    let held = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let picture = DynamicImage::from_decoder(decoder).map_err(unreadable)?;
+    let mut picture = if picture.width().max(picture.height()) > side {
         picture.thumbnail(side, side)
     } else {
         picture
     };
+    picture.apply_orientation(held);
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
         .encode_image(&picture.to_rgb8())
@@ -226,6 +287,59 @@ mod tests {
         assert_eq!(size(&png(800, 1600), 480), (240, 480));
         assert_eq!(size(&png(100, 50), 480), (100, 50));
         assert!(smaller(b"not a picture", 480).is_err());
+        // 35 bytes that say they are 65535 by 65535.
+        let forged = b"GIF89a\xff\xff\xff\xff\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        assert!(smaller(forged, 480).is_err());
+    }
+
+    /// A camera's file: `more` bytes of other things in front, and how the camera was held.
+    fn photo(width: u32, height: u32, held: u8, more: usize) -> String {
+        let mut plain = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut plain)
+            .encode_image(&DynamicImage::new_rgb8(width, height))
+            .unwrap();
+        let mut bytes = plain[..2].to_vec();
+        let mut segment = |kind: u8, data: &[u8]| {
+            bytes.extend([0xff, kind]);
+            bytes.extend((data.len() as u16 + 2).to_be_bytes());
+            bytes.extend(data);
+        };
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend([held, 0, 0, 0, 0, 0, 0, 0]);
+        segment(0xe1, &exif);
+        for _ in 0..more / 60_000 {
+            segment(0xe5, &[7; 60_000]);
+        }
+        bytes.extend(&plain[2..]);
+        STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn a_picture_says_how_large_it_is_shown() {
+        let of = |blocks: &[Value]| sizes(&json!(blocks));
+        assert_eq!(
+            of(&[
+                json!({"type": "text", "text": "a"}),
+                block(&png(842, 900)),
+                json!({"type": "image"}),
+                block(&photo(400, 300, 1, 0)),
+                block("not a picture"),
+            ]),
+            [
+                json!([842, 900]),
+                Value::Null,
+                json!([400, 300]),
+                Value::Null
+            ]
+        );
+        // Held upright; and one with more in front of it than is read first.
+        assert_eq!(of(&[block(&photo(400, 300, 6, 0))]), [json!([300, 400])]);
+        assert_eq!(of(&[block(&photo(40, 30, 1, 240_000))]), [json!([40, 30])]);
+        assert!(of(&[]).is_empty() && sizes(&json!("text")).is_empty());
+        // The small copy stands the same way.
+        let small = smaller(&STANDARD.decode(photo(400, 300, 6, 0)).unwrap(), 200).unwrap();
+        let small = image::load_from_memory(&small).unwrap();
+        assert_eq!((small.width(), small.height()), (150, 200));
     }
 
     #[test]
