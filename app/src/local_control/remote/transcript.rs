@@ -731,11 +731,20 @@ impl Reader {
                 match block["type"].as_str() {
                     Some("text") => texts.push(block["text"].as_str().unwrap_or_default()),
                     Some("image") => images += 1,
-                    Some("tool_result") => found.push(json!({
-                        "t": "done",
-                        "id": block["tool_use_id"].as_str().unwrap_or_default(),
-                        "error": block["is_error"].as_bool().unwrap_or(false),
-                    })),
+                    Some("tool_result") => {
+                        let mut done = json!({
+                            "t": "done",
+                            "id": block["tool_use_id"].as_str().unwrap_or_default(),
+                            "error": block["is_error"].as_bool().unwrap_or(false),
+                        });
+                        // A file that was read as a picture, or a screenshot:
+                        // `chat.picture` gives them.
+                        let images = super::pictures::images(&block["content"]).count();
+                        if images > 0 {
+                            done["images"] = json!(images);
+                        }
+                        found.push(done);
+                    }
                     _ => {}
                 }
             }
@@ -1091,7 +1100,10 @@ mod tests {
         };
         let mut reader = Reader::default();
         assert_eq!(
-            items(&mut reader, entry("a1", json!("updates"), "Both screens render correctly.")),
+            items(
+                &mut reader,
+                entry("a1", json!("updates"), "Both screens render correctly.")
+            ),
             vec![json!({"t": "text", "id": "a1:0", "text": "Both screens render correctly."})]
         );
         assert!(items(&mut reader, entry("a2", json!("updates"), "")).is_empty());
