@@ -1798,9 +1798,8 @@ impl SettingsWidget for NetworkLogWidget {
             .with_child(
                 ui_builder
                     .paragraph(
-                        "We've built a native console that allows you to view all communications \
-                        from Warp to external servers to ensure you feel comfortable that your \
-                        work is always kept safe."
+                        "Shows the requests that Warp's own network code makes. The look for a new version, \
+                        notifications to your phone and what the tools in your tabs send are not in it."
                             .to_owned(),
                     )
                     .with_style(UiComponentStyles {
