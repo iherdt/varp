@@ -122,6 +122,24 @@ async fn page(pane: &impl Pane, id: &str) -> Result<Menu, OpError> {
         .ok_or_else(stale)
 }
 
+/// After a model was asked for with `confirm` (the phone switching many tabs at once, the
+/// person having said yes to it for all of them there): Claude Code asks first when the
+/// conversation is cached for the old model, and that question is answered yes. When none
+/// comes within a moment, none was needed.
+pub(in super::super) async fn confirm_model_switch(pane: &impl Pane) -> Result<(), OpError> {
+    let asked = wait(pane, Duration::from_secs(3), |screen| {
+        screen
+            .question
+            .filter(|question| matches!(question.about, About::Model))
+            .map(|_| ())
+    })
+    .await?;
+    if asked.is_some() {
+        pane.press(ENTER).await?;
+    }
+    Ok(())
+}
+
 async fn ready(pane: &impl Pane) -> Result<(), OpError> {
     if screen(pane).await?.ready {
         Ok(())
