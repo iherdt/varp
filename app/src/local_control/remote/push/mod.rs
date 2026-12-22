@@ -12,7 +12,7 @@
 //! (`push.register`); the phone's owner turned notifications on there. From
 //! then on the sessions of this Mac are looked at every few seconds:
 //!
-//! - those in a tab of the app, and those in a tmux session of this Mac (they
+//! - those in a tab of the app, and those in a session of tmux, screen and the like (they
 //!   go on when no tab shows them). A session a tab shows from another
 //!   machine is that machine's to tell about;
 //! - `watch` says when something is due; `there` says whether the person is
@@ -41,7 +41,8 @@ use self::devices::{Device, Last};
 use self::watch::{Doing, Due, Watch};
 use self::words::Source;
 use super::agent::now;
-use super::{BridgeSpawner, OpError, OpResult, ops, sessions, shown};
+use super::keeper::Look;
+use super::{BridgeSpawner, OpError, OpResult, ops, shown};
 
 /// How often the sessions are looked at while a phone wants to be told.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -219,11 +220,12 @@ static SPAWNER: std::sync::OnceLock<BridgeSpawner> = std::sync::OnceLock::new();
 async fn shows(session: String) -> bool {
     let panes = match SPAWNER.get() {
         Some(spawner) => spawner.spawn(|_, ctx| shown::panes(ctx)).await.unwrap_or_default(),
-        None => Vec::new(),
+        None => shown::Panes::default(),
     };
     tokio::task::spawn_blocking(move || {
-        let (sessions, _, far) = look(panes, true);
-        sessions.iter().any(|seen| seen.id == session) || far.iter().any(|seen| seen.id == session)
+        look(panes, true).is_some_and(|(sessions, _, far)| {
+            sessions.iter().any(|seen| seen.id == session) || far.iter().any(|seen| seen.id == session)
+        })
     })
     .await
     .unwrap_or(false)
@@ -245,12 +247,14 @@ async fn run(spawner: BridgeSpawner) {
         // The watch goes along and comes back: asking who is there asks tmux.
         let looked = tokio::task::spawn_blocking(move || {
             // Sessions of other machines matter only to an activity.
-            let (sessions, processes, far) = look(panes, activity::any());
+            let Some((sessions, seen_here, far)) = look(panes, activity::any()) else {
+                return (watch, None);
+            };
             let seen: Vec<_> = sessions
                 .iter()
                 .map(|session| (session.key.clone(), session.doing, session.since))
                 .collect();
-            let due = watch.step(now(), &seen, || there::away(&processes));
+            let due = watch.step(now(), &seen, || there::away(&seen_here));
             let ids = sessions.iter().map(|session| session.id.clone()).chain(far.iter().map(|seen| seen.id.clone())).collect();
             activity::saw(ids, now());
             let tells = match activity::any() {
@@ -269,13 +273,17 @@ async fn run(spawner: BridgeSpawner) {
                 }
                 false => Vec::new(),
             };
-            (watch, sessions, due, tells)
+            (watch, Some((sessions, due, tells)))
         });
-        let Ok((kept, sessions, due, tells)) = looked.await else {
+        let Ok((kept, found)) = looked.await else {
             watch = Watch::default();
             continue;
         };
         watch = kept;
+        // It could not be told what runs: nothing has changed for all that is known.
+        let Some((sessions, due, tells)) = found else {
+            continue;
+        };
         for tell in tells {
             activity::send(tell, now()).await;
         }
@@ -292,12 +300,12 @@ async fn run(spawner: BridgeSpawner) {
     }
 }
 
-/// The sessions of this Mac that are watched, and the processes that run.
+/// The sessions of this Mac that are watched, and what runs here.
 /// With `far`, also the sessions panes show from other machines: those are
 /// for activities only, notifications about them come from their own machine.
-fn look(panes: Vec<shown::Shown>, far: bool) -> (Vec<Session>, sessions::Processes, Vec<activity::Seen>) {
+fn look(panes: shown::Panes, far: bool) -> Option<(Vec<Session>, Look, Vec<activity::Seen>)> {
     let wanted = shown::Wanted { far, named: false };
-    let found = shown::look(panes, wanted);
+    let found = shown::look(panes, wanted)?;
     let far_seen: Vec<activity::Seen> = found
         .places
         .iter()
@@ -330,13 +338,15 @@ fn look(panes: Vec<shown::Shown>, far: bool) -> (Vec<Session>, sessions::Process
             },
         })
         .collect();
-    // What runs in tmux and is in no tab.
+    // What a keeper of sessions runs and is in no tab. (Claude Code's own background sessions go on
+    // without the supervisor that started them.)
     let mut known: HashSet<String> = sessions.iter().map(|session| session.key.clone()).collect();
-    let processes = &found.processes;
-    for record in &found.records {
+    let look = &found.look;
+    for record in &found.look.records {
         let key = format!("claude:{}", record.session);
-        let runs = processes.contains_key(&record.pid)
-            && (!record.tmux.is_empty() || sessions::under_tmux(record.pid, processes));
+        let runs = look.processes.contains_key(&record.pid)
+            && record.is_live()
+            && (!record.tmux.is_empty() || record.job.is_some() || look.is_kept(record.pid));
         if record.helper || !runs || !known.insert(key.clone()) {
             continue;
         }
@@ -354,7 +364,7 @@ fn look(panes: Vec<shown::Shown>, far: bool) -> (Vec<Session>, sessions::Process
     for report in &found.reports {
         let listed = report.listed();
         let key = format!("{}:{}", listed.agent.id, listed.id);
-        if !sessions::under_tmux(report.pid(), processes) || !known.insert(key.clone()) {
+        if !look.is_kept(report.pid()) || !known.insert(key.clone()) {
             continue;
         }
         sessions.push(Session {
@@ -368,7 +378,7 @@ fn look(panes: Vec<shown::Shown>, far: bool) -> (Vec<Session>, sessions::Process
             words: report.chat().map_or(Source::Unknown, Source::Items),
         });
     }
-    (sessions, found.processes, far_seen)
+    Some((sessions, found.look, far_seen))
 }
 
 /// Whether `device` wants to hear this about `session`.

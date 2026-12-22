@@ -4,15 +4,15 @@
 //!
 //! - At this Mac: its keyboard or mouse were used a moment ago, by a hand and
 //!   not by a program.
-//! - Elsewhere: a tmux client that does not run inside this app took input a
-//!   moment ago. Somebody who works in sessions of this Mac from another
-//!   computer (`ssh`, `mosh`) is attached with such clients. A client inside
-//!   the app says nothing: what is typed into it comes from this Mac's own
-//!   keyboard, or from the phone.
+//! - Elsewhere: a client of tmux, screen or another keeper of sessions that
+//!   does not run inside this app took input a moment ago. Somebody who works
+//!   in sessions of this Mac from another computer (`ssh`, `mosh`) is attached
+//!   with such clients. A client inside the app says nothing: what is typed
+//!   into it comes from this Mac's own keyboard, or from the phone.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use super::super::sessions::{self, Processes};
+use super::super::keeper::Look;
 
 /// Input this long ago or less means the person is there.
 pub(super) const THERE: Duration = Duration::from_secs(120);
@@ -54,73 +54,30 @@ fn since_input_here() -> Option<Duration> {
     None
 }
 
-/// When each client last took input, from what tmux lists: the client's
-/// process and the time in seconds since 1970.
-fn clients(listing: &str) -> Vec<(u32, u64)> {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let (pid, at) = line.split_once('\t')?;
-            Some((pid.trim().parse().ok()?, at.trim().parse().ok()?))
-        })
-        .collect()
-}
-
-/// How long ago a tmux client outside the app `app` last took input.
-fn since_input_elsewhere(processes: &Processes, app: u32, now: u64) -> Option<Duration> {
-    sessions::tmux_servers(processes)
-        .iter()
-        .filter_map(|server| {
-            sessions::ask_tmux(
-                server,
-                &["list-clients", "-F", "#{client_pid}\t#{client_activity}"],
-            )
-        })
-        .flat_map(|listing| clients(&listing))
-        .filter(|(pid, _)| !sessions::below(*pid, app, processes))
-        .map(|(_, at)| Duration::from_secs(now.saturating_sub(at)))
-        .min()
-}
-
-/// Whether nobody is there. Not for the app's own thread: it asks tmux.
-pub(super) fn away(processes: &Processes) -> bool {
-    if since_input_here().is_some_and(|ago| ago < THERE) {
+/// Whether nobody is there. Not for the app's own thread.
+pub(super) fn away(look: &Look) -> bool {
+    let here = since_input_here();
+    if here.is_some_and(|ago| ago < THERE) {
         return false;
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|now| now.as_secs())
-        .unwrap_or_default();
-    !since_input_elsewhere(processes, std::process::id(), now).is_some_and(|ago| ago < THERE)
+    let elsewhere = look.typed_elsewhere(std::process::id());
+    !elsewhere.is_some_and(|ago| ago < THERE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn what_tmux_lists_is_read() {
-        assert_eq!(
-            clients("412\t1800000000\n\nx\t1\n977\t1800000050\n"),
-            vec![(412, 1_800_000_000), (977, 1_800_000_050)]
-        );
-    }
-
     /// `cargo test -p warp --lib who_is_there -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn who_is_there() {
-        let processes = sessions::processes();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("a time")
-            .as_secs();
+        let look = Look::here().expect("a list of what runs");
         println!("here: {:?}", since_input_here());
-        println!("tmux servers: {:?}", sessions::tmux_servers(&processes));
         println!(
             "elsewhere (every client counts for a test program): {:?}",
-            since_input_elsewhere(&processes, std::process::id(), now)
+            look.typed_elsewhere(std::process::id())
         );
-        println!("away: {}", away(&processes));
+        println!("away: {}", away(&look));
     }
 }

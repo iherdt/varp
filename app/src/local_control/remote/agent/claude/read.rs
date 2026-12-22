@@ -74,16 +74,36 @@ pub(super) fn screen(rows: &[String], cols: usize) -> Screen {
     screen
 }
 
+/// Whether this is the list of Claude Code's background sessions, one key away from an empty
+/// prompt. It has a prompt and a line of hints of its own, but what is typed there begins another
+/// session. The hints: `⏵⏵ auto mode · enter to return · … · ? for shortcuts`, or fewer of them
+/// in a narrow pane.
+fn lists_agents(rows: &[String]) -> bool {
+    let last = rows
+        .iter()
+        .rev()
+        .filter(|row| !row.trim().is_empty())
+        .take(3);
+    let hints = |row: &&String| {
+        row.contains("enter to ")
+            && ["? for shortcuts", "ctrl+x to ", "⏵⏵"]
+                .iter()
+                .any(|hint| row.contains(hint))
+    };
+    last.into_iter().any(|row| hints(&row))
+}
+
 /// The program draws a line of hints under its prompt, and only there.
 pub(super) fn at_prompt(rows: &[String]) -> bool {
-    rows.iter().any(|row| {
-        // A narrow pane drops the "(shift+tab to cycle)" of the mode line.
-        row.contains("shift+tab to cycle")
-            || row.contains("? for shortcuts")
-            || row.contains("esc to interrupt")
-            || MODE_LINE.is_match(row)
-            || UPDATED.is_match(row)
-    })
+    !lists_agents(rows)
+        && rows.iter().any(|row| {
+            // A narrow pane drops the "(shift+tab to cycle)" of the mode line.
+            row.contains("shift+tab to cycle")
+                || row.contains("? for shortcuts")
+                || row.contains("esc to interrupt")
+                || MODE_LINE.is_match(row)
+                || UPDATED.is_match(row)
+        })
 }
 
 fn activity(rows: &[String]) -> Option<String> {
@@ -138,7 +158,8 @@ pub(super) fn answers(rows: &[String], said: &str) -> Vec<String> {
         }
         let mut under = rows[at + 1..].iter().map(|row| row.trim());
         if let Some(first) = under.next().and_then(|row| row.strip_prefix('⎿')) {
-            let rest = under.take_while(|row| !row.is_empty() && !row.starts_with(['❯', '●', '⎿', '─']));
+            let rest =
+                under.take_while(|row| !row.is_empty() && !row.starts_with(['❯', '●', '⎿', '─']));
             let words: Vec<&str> = std::iter::once(first.trim()).chain(rest).collect();
             found.push(words.join(" "));
         }
@@ -251,7 +272,11 @@ fn background_work(rows: &[String]) -> Option<Question> {
             .enumerate()
             .map(|(index, (text, _))| Answer {
                 id: index as u32 + 1,
-                kind: if text == "Stay" { AnswerKind::No } else { AnswerKind::Other },
+                kind: if text == "Stay" {
+                    AnswerKind::No
+                } else {
+                    AnswerKind::Other
+                },
                 text,
             })
             .collect(),
@@ -336,7 +361,12 @@ fn step(rows: &[String], cols: usize) -> Option<Question> {
         above = &above[..above.len() - 1];
     }
     let words = match barred {
-        true => above.iter().rev().take(8).take_while(|row| row.trim().starts_with('│')).count(),
+        true => above
+            .iter()
+            .rev()
+            .take(8)
+            .take_while(|row| row.trim().starts_with('│'))
+            .count(),
         false => above
             .iter()
             .rev()
@@ -354,11 +384,19 @@ fn step(rows: &[String], cols: usize) -> Option<Question> {
         .filter(|row| !row.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    if if barred { text.is_empty() } else { !text.ends_with('?') } {
+    if if barred {
+        text.is_empty()
+    } else {
+        !text.ends_with('?')
+    } {
         return None;
     }
     // Its last answer is a field to type into: that takes the terminal.
-    if barred && choices.last().is_some_and(|last| last.to_lowercase().starts_with("type something")) {
+    if barred
+        && choices
+            .last()
+            .is_some_and(|last| last.to_lowercase().starts_with("type something"))
+    {
         choices.pop();
         if choices.len() < 2 || selected as usize > choices.len() {
             return None;

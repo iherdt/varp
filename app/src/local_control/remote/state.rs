@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use warpui::{AppContext, ModelContext};
 
 use super::super::LocalControlBridge;
+use super::keeper::memory;
 use crate::tab::TabData;
 use crate::terminal::model::TerminalModel;
 use crate::workspace::Workspace;
@@ -157,6 +158,9 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                 "terminal": false,
             });
             if let Some(terminal_view) = pane_group.terminal_view_from_pane_id(pane_id, ctx) {
+                let terminal = terminal_view.id().to_string();
+                let session =
+                    |session: memory::Session| json!({ "by": session.by, "name": session.name });
                 let terminal_view = terminal_view.as_ref(ctx);
                 let size = terminal_view.size_info();
                 pane["terminal"] = json!(true);
@@ -170,7 +174,25 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                 // (`pane.rerun`), and how it ended.
                 if !terminal_view.is_long_running() {
                     let model = terminal_view.model.lock();
-                    if let Some(last) = last_command(&model) {
+                    let last = last_command(&model);
+                    // The session that it has left, or the one with the name of its tab: a viewer
+                    // can offer to go (back) into it (`pane.rerun` with `left`). Not where the
+                    // tab says itself how to come back ("resume with work api").
+                    let says_how = |last: &LastCommand| {
+                        last.last_line.to_ascii_lowercase().contains("resume with ")
+                    };
+                    let of_its_name = || match last.as_ref().is_some_and(says_how) {
+                        true => None,
+                        false => memory::of_its_name(&terminal),
+                    };
+                    let left = last
+                        .as_ref()
+                        .and_then(|last| memory::left(&terminal, &last.shown))
+                        .or_else(of_its_name);
+                    if let Some(left) = left {
+                        pane["left"] = session(left);
+                    }
+                    if let Some(last) = last {
                         pane["last_command"] = json!(last.shown);
                         pane["last_line"] = json!(last.last_line);
                     }
@@ -179,6 +201,10 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                     // tab on another Mac (`layout.open`).
                     let model = terminal_view.model.lock();
                     if let Some((shown, secret)) = running_command(&model) {
+                        // tmux, screen or another keeper of sessions: which one, and the session.
+                        if let Some(kept) = memory::is_in(&terminal, &shown) {
+                            pane["kept"] = session(kept);
+                        }
                         pane["running_command"] = json!(shown);
                         if secret {
                             pane["running_command_secret"] = json!(true);

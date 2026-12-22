@@ -3,26 +3,28 @@
 //! Everything used here is Claude Code's own or the system's: nothing has to
 //! be set up for it. Claude Code keeps one small record for every running
 //! session in `~/.claude/sessions/<pid>.json` (its process id, its session id,
-//! where it sits in tmux, the name it shows). A pane leads to one of them in
-//! three ways, tried in this order:
+//! the name it shows). A pane leads to one of them in two ways, tried in this
+//! order:
 //!
-//! 1. The session's process runs in the pane: it descends from the pane's shell.
-//! 2. A tmux client runs in the pane: tmux says which window and pane that
-//!    client shows, and the record of the session there says the same.
-//! 3. The pane shows the session from further away (mosh or ssh to this same
-//!    Mac): Claude Code draws the session's name into the border of its
-//!    prompt, and exactly one running session has that name.
+//! 1. The session's process runs in what the pane shows: below its shell, or
+//!    in the window that tmux, screen or another keeper of sessions shows
+//!    there (`keeper`).
+//! 2. The pane shows the session from further away (mosh or ssh to this same
+//!    Mac), or it is not known which window is in view: Claude Code draws the
+//!    session's name into the border of its prompt, and exactly one running
+//!    session has that name.
 //!
 //! A session on another machine has no record here and is not found; `far`
 //! asks that machine.
 
-use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
 use serde_json::Value;
+
+use super::keeper::{Look, Seen};
 
 /// One running Claude Code session, from its record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +49,22 @@ pub(super) struct Record {
     pub version: String,
     /// The newer version that is installed by now: the session gets it when it is started again.
     pub update: Option<String>,
+    /// The background session of Claude Code's own that it is (`jobId`).
+    pub job: Option<String>,
+    /// The background session that its conversation went on in (`parkedJobId`): what this record
+    /// says is over.
+    pub parked: Option<String>,
+    /// No terminal shows it (`unwatched`).
+    pub unwatched: bool,
+    /// It was started ahead of time, for a session to come (`spare`).
+    pub spare: bool,
+}
+
+impl Record {
+    /// Whether its conversation is one that goes on in it.
+    pub(super) fn is_live(&self) -> bool {
+        self.parked.is_none() && !self.spare
+    }
 }
 
 /// The version `installed` when it is a newer one than `running`.
@@ -219,69 +237,18 @@ pub(super) fn record(value: &Value) -> Option<Record> {
             .as_u64()
             .or_else(|| value["updatedAt"].as_u64())
             .unwrap_or_default(),
+        // A background session is one that somebody types into, too.
         helper: value["kind"]
             .as_str()
-            .is_some_and(|kind| kind != "interactive"),
+            .is_some_and(|kind| !matches!(kind, "interactive" | "bg")),
         config: None,
         version: value["version"].as_str().unwrap_or_default().to_owned(),
         update: None,
+        job: value["jobId"].as_str().map(str::to_owned),
+        parked: value["parkedJobId"].as_str().map(str::to_owned),
+        unwatched: value["unwatched"].as_bool().unwrap_or_default(),
+        spare: value["spare"].as_bool().unwrap_or_default(),
     })
-}
-
-pub(super) fn processes() -> Processes {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,comm="])
-        .output()
-    else {
-        return Processes::new();
-    };
-    parse_processes(&String::from_utf8_lossy(&output.stdout))
-}
-
-pub(super) fn parse_processes(listing: &str) -> Processes {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim_start();
-            let (pid, rest) = line.split_once(char::is_whitespace)?;
-            let (parent, command) = rest.trim_start().split_once(char::is_whitespace)?;
-            Some((
-                pid.parse().ok()?,
-                (parent.parse().ok()?, command.trim().to_owned()),
-            ))
-        })
-        .collect()
-}
-
-pub(super) fn descendants(root: u32, processes: &Processes) -> HashSet<u32> {
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (pid, (parent, _)) in processes {
-        children.entry(*parent).or_default().push(*pid);
-    }
-    let mut found = HashSet::new();
-    let mut queue = vec![root];
-    while let Some(pid) = queue.pop() {
-        for child in children.get(&pid).map(Vec::as_slice).unwrap_or_default() {
-            if found.insert(*child) {
-                queue.push(*child);
-            }
-        }
-    }
-    found
-}
-
-/// How many steps `pid` is below `root`.
-pub(super) fn depth(pid: u32, root: u32, processes: &Processes) -> usize {
-    let mut at = pid;
-    let mut steps = 0;
-    while at != root && steps < processes.len() {
-        let Some((parent, _)) = processes.get(&at) else {
-            break;
-        };
-        at = *parent;
-        steps += 1;
-    }
-    steps
 }
 
 /// The name Claude Code draws into the border above its prompt:
@@ -349,169 +316,37 @@ fn plain(row: &str) -> String {
     text
 }
 
-/// The session id for a pane whose shell is `shell` and whose screen shows
-/// `rows`. `tmux_location` answers where a tmux client (by pid) is looking.
-pub(super) fn resolve(
-    shell: Option<u32>,
-    rows: &[String],
-    records: &[Record],
-    processes: &Processes,
-    tmux_location: impl Fn(u32, &str) -> Option<String>,
-) -> Option<String> {
-    resolve_record(shell, rows, records, processes, tmux_location).map(|record| record.session)
-}
-
-/// As [`resolve`], with the whole record of the session.
-pub(super) fn resolve_record(
-    shell: Option<u32>,
-    rows: &[String],
-    records: &[Record],
-    processes: &Processes,
-    tmux_location: impl Fn(u32, &str) -> Option<String>,
-) -> Option<Record> {
-    let live: Vec<&Record> = records
-        .iter()
-        .filter(|record| processes.contains_key(&record.pid))
-        .collect();
+/// The session that a pane with this shell shows.
+pub(super) fn resolve(look: &Look, shell: Option<u32>, seen: &Seen) -> Option<Record> {
+    let running = |record: &&Record| record.is_live() && look.processes.contains_key(&record.pid);
+    let live: Vec<&Record> = look.records.iter().filter(running).collect();
+    let is_named =
+        |record: &&Record| !record.name.is_empty() && Some(&record.name) == seen.named.as_ref();
     if let Some(shell) = shell {
-        let inside = descendants(shell, processes);
-        // A session may have started others (`claude -p` in a step of its
-        // own): the pane shows the one a person types into, the outermost.
-        if let Some(record) = live
-            .iter()
-            .filter(|record| inside.contains(&record.pid))
-            .min_by_key(|record| (record.helper, depth(record.pid, shell, processes)))
-        {
-            return Some((*record).clone());
-        }
-        for pid in &inside {
-            let Some((_, command)) = processes.get(pid) else {
-                continue;
-            };
-            if Path::new(command)
-                .file_name()
-                .is_none_or(|name| name != "tmux")
-            {
-                continue;
-            }
-            let Some(location) = tmux_location(*pid, command) else {
-                continue;
-            };
-            if let Some(record) = live
-                .iter()
-                .filter(|record| record.tmux == location)
-                .min_by_key(|record| (record.helper, depth(record.pid, 1, processes)))
-            {
-                return Some((*record).clone());
-            }
+        // A session may have started others (`claude -p` in a step of its own): the pane shows
+        // the one a person types into, the outermost.
+        let found = look.find(
+            shell,
+            seen,
+            |place| {
+                let inside = live.iter().filter(|record| place.has(record.pid));
+                inside
+                    .min_by_key(|record| (record.helper, look.first(record.pid, place)))
+                    .copied()
+            },
+            |record| is_named(&record),
+        );
+        if let Some((record, _)) = found {
+            return Some(record.clone());
         }
     }
-    let name = name_on_screen(rows)?;
     let mut named = live
         .iter()
-        .filter(|record| record.name == name && !record.helper);
+        .filter(|record| is_named(record) && !record.helper);
     match (named.next(), named.next()) {
         (Some(record), None) => Some((*record).clone()),
         _ => None,
     }
-}
-
-/// Asks tmux which window and pane the client `pid` shows, in the form Claude
-/// Code's records use. `command` is what the client was started from.
-pub(super) fn tmux_location(pid: u32, command: &str) -> Option<String> {
-    TmuxClients::default().location(pid, command)
-}
-
-/// A tmux server: the program to ask and the options that lead to the server.
-pub(super) type TmuxServer = (PathBuf, Vec<String>);
-
-/// The tmux servers that run, as far as the processes tell: every `tmux`
-/// process, a client or a server, was started with what leads to its server.
-pub(super) fn tmux_servers(processes: &Processes) -> Vec<TmuxServer> {
-    let mut lines = None;
-    let mut found: Vec<TmuxServer> = Vec::new();
-    for (pid, (_, command)) in processes {
-        if Path::new(command)
-            .file_name()
-            .is_none_or(|name| name != "tmux")
-        {
-            continue;
-        }
-        let Some(tmux) = tmux_binary(command) else {
-            continue;
-        };
-        let Some(line) = lines.get_or_insert_with(command_lines).get(pid) else {
-            continue;
-        };
-        let server = (tmux, server_args(line));
-        if !found.contains(&server) {
-            found.push(server);
-        }
-    }
-    found
-}
-
-/// What a tmux server prints for a command. `None` when it does not answer.
-pub(super) fn ask_tmux((tmux, server): &TmuxServer, command: &[&str]) -> Option<String> {
-    let output = Command::new(tmux)
-        .args(server)
-        .args(command)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Whether `pid` runs below a tmux server: in a pane of tmux.
-pub(super) fn under_tmux(pid: u32, processes: &Processes) -> bool {
-    let mut at = pid;
-    for _ in 0..processes.len() {
-        let Some((parent, _)) = processes.get(&at) else {
-            return false;
-        };
-        at = *parent;
-        if is_named(at, &["tmux"], processes) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether `pid` is `root` or runs below it.
-pub(super) fn below(pid: u32, root: u32, processes: &Processes) -> bool {
-    let mut at = pid;
-    for _ in 0..=processes.len() {
-        if at == root {
-            return true;
-        }
-        let Some((parent, _)) = processes.get(&at) else {
-            return false;
-        };
-        at = *parent;
-    }
-    false
-}
-
-/// As [`tmux_location`], for many panes in one look: every tmux server is
-/// asked once, and so is the system for the clients' command lines.
-#[derive(Default)]
-pub(super) struct TmuxClients {
-    command_lines: OnceCell<HashMap<u32, String>>,
-    listings: RefCell<Vec<(TmuxServer, Option<String>)>>,
-}
-
-/// The tmux pane a client shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TmuxPane {
-    /// `session:@window.%pane`.
-    pub location: String,
-    /// The program the pane was started with.
-    pub pid: Option<u32>,
-    /// The title the program in it gave.
-    pub title: String,
 }
 
 fn look_at(pid: u32, what: sysinfo::ProcessRefreshKind) -> sysinfo::System {
@@ -542,151 +377,6 @@ pub(super) fn folder_and_start(pid: u32) -> Option<(String, u64)> {
     Some((cwd, process.start_time() * 1000))
 }
 
-/// Looks for something below the shell of a pane or, when nothing is there,
-/// below what a tmux client in the pane shows; the second part says which
-/// tmux pane that was.
-pub(super) fn in_pane<T>(
-    shell: u32,
-    processes: &Processes,
-    tmux: impl Fn(u32, &str) -> Option<TmuxPane>,
-    look: impl Fn(u32) -> Option<T>,
-) -> Option<(T, Option<TmuxPane>)> {
-    if let Some(found) = look(shell) {
-        return Some((found, None));
-    }
-    descendants(shell, processes).into_iter().find_map(|pid| {
-        let (_, command) = processes.get(&pid)?;
-        if Path::new(command).file_name()? != "tmux" {
-            return None;
-        }
-        let pane = tmux(pid, command)?;
-        Some((look(pane.pid?)?, Some(pane)))
-    })
-}
-
-/// Whether the process is, by its name, one of `names`.
-pub(super) fn is_named(pid: u32, names: &[&str], processes: &Processes) -> bool {
-    processes
-        .get(&pid)
-        .and_then(|(_, command)| Path::new(command).file_name()?.to_str())
-        .is_some_and(|file| names.contains(&file))
-}
-
-impl TmuxClients {
-    pub(super) fn location(&self, pid: u32, command: &str) -> Option<String> {
-        Some(self.pane(pid, command)?.location)
-    }
-
-    pub(super) fn pane(&self, pid: u32, command: &str) -> Option<TmuxPane> {
-        let tmux = tmux_binary(command)?;
-        // The client's own -L or -S says which tmux server it talks to.
-        let args = self.command_lines.get_or_init(command_lines).get(&pid)?;
-        let server = (tmux, server_args(args));
-        let mut listings = self.listings.borrow_mut();
-        let at = match listings.iter().position(|(known, _)| *known == server) {
-            Some(at) => at,
-            None => {
-                let listing = list_clients(&server);
-                listings.push((server, listing));
-                listings.len() - 1
-            }
-        };
-        client_pane(listings[at].1.as_deref()?, pid)
-    }
-}
-
-/// Every process's command line.
-fn command_lines() -> HashMap<u32, String> {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-axwwo", "pid=,args="])
-        .output()
-    else {
-        return HashMap::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (pid, args) = line.trim_start().split_once(char::is_whitespace)?;
-            Some((pid.parse().ok()?, args.trim().to_owned()))
-        })
-        .collect()
-}
-
-fn list_clients((tmux, args): &TmuxServer) -> Option<String> {
-    let output = Command::new(tmux)
-        .args(args)
-        .args([
-            "list-clients",
-            "-F",
-            "#{client_pid}\t#{session_name}:#{window_id}.#{pane_id}\t#{pane_pid}\t#{pane_title}",
-        ])
-        .output()
-        .ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Where the client `pid` is in what [`list_clients`] answered.
-fn client_pane(listing: &str, pid: u32) -> Option<TmuxPane> {
-    listing.lines().find_map(|line| {
-        let mut parts = line.splitn(4, '\t');
-        if parts.next()?.trim().parse() != Ok(pid) {
-            return None;
-        }
-        Some(TmuxPane {
-            location: parts.next()?.trim().to_owned(),
-            pid: parts.next().and_then(|pid| pid.trim().parse().ok()),
-            title: parts.next().unwrap_or_default().trim().to_owned(),
-        })
-    })
-}
-
-fn tmux_binary(command: &str) -> Option<PathBuf> {
-    let given = Path::new(command);
-    if given.is_absolute() {
-        return Some(given.to_owned());
-    }
-    // Started by name: where package managers and the system put it.
-    [
-        "/opt/homebrew/bin/tmux",
-        "/usr/local/bin/tmux",
-        "/opt/local/bin/tmux",
-        "/usr/bin/tmux",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|path| path.is_file())
-}
-
-/// `-L name` or `-S path` (also written `-Lname`, `-Spath`) from a tmux command line.
-fn server_args(command_line: &str) -> Vec<String> {
-    let words: Vec<&str> = command_line.split_whitespace().skip(1).collect();
-    let mut index = 0;
-    while index < words.len() {
-        let word = words[index];
-        if !word.starts_with('-') {
-            break; // the tmux command (attach, new-session): its options are not ours
-        }
-        for flag in ["-L", "-S"] {
-            if word == flag {
-                return words
-                    .get(index + 1)
-                    .map(|value| vec![flag.to_owned(), (*value).to_owned()])
-                    .unwrap_or_default();
-            }
-            if let Some(value) = word.strip_prefix(flag) {
-                return vec![flag.to_owned(), value.to_owned()];
-            }
-        }
-        // -f takes a value; the other options before the command take none.
-        index += if matches!(word, "-f" | "-c" | "-T") {
-            2
-        } else {
-            1
-        };
-    }
-    Vec::new()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +394,10 @@ mod tests {
             config: None,
             version: String::new(),
             update: None,
+            job: None,
+            parked: None,
+            unwatched: false,
+            spare: false,
         }
     }
 
@@ -732,10 +426,16 @@ mod tests {
         assert_eq!(installed(home.path()), some("2.1.354"));
     }
 
-    fn table() -> Processes {
-        parse_processes(
-            "  100     1 /Applications/Warp.app/Contents/MacOS/stable\n  200   100 -zsh\n  210   200 claude\n  300   100 -zsh\n  310   300 /opt/homebrew/bin/tmux\n  400   100 -zsh\n  410   400 mosh-client\n  900     1 /opt/homebrew/bin/tmux\n  910   900 -zsh\n  920   910 claude\n  930   900 -zsh\n  940   930 claude\n",
-        )
+    const TABLE: &str = "100 1 S ?? /Applications/Varp.app/Contents/MacOS/stable
+        200 100 Ss ttys001 -zsh
+        210 200 S+ ttys001 claude
+        400 100 Ss ttys003 -zsh
+        410 400 S+ ttys003 mosh-client
+        920 1 S+ ttys011 claude
+        940 1 S+ ttys012 claude";
+
+    fn found(look: &Look, shell: u32, rows: &[String]) -> Option<String> {
+        resolve(look, Some(shell), &Seen::on("", rows)).map(|record| record.session)
     }
 
     #[test]
@@ -787,29 +487,44 @@ mod tests {
 
     #[test]
     fn a_session_in_the_pane_itself() {
-        let records = [
-            record(210, "direct", "", ""),
-            record(920, "other", "A:@1.%1", "A"),
-        ];
-        let found = resolve(Some(200), &[], &records, &table(), |_, _| None);
-        assert_eq!(found.as_deref(), Some("direct"));
+        let records = vec![record(210, "direct", "", ""), record(920, "other", "", "A")];
+        let look = Look::written(TABLE, records);
+        assert_eq!(found(&look, 200, &[]).as_deref(), Some("direct"));
     }
 
     #[test]
     fn a_session_that_started_others_is_the_one_shown() {
-        let processes = parse_processes(
-            " 100 1 stable\n 200 100 -zsh\n 230 200 claude\n 240 230 /bin/zsh\n 215 240 claude\n 216 240 claude\n",
-        );
-        let mut helper = record(216, "helper", "A:@1.%1", "A");
+        let listing = "200 100 Ss ttys001 -zsh\n230 200 S+ ttys001 claude\n240 230 S+ ttys001 /bin/zsh\n\
+                       215 240 S+ ttys001 claude\n216 240 S+ ttys001 claude\n217 230 S ?? claude";
+        let mut helper = record(216, "helper", "", "A");
         helper.helper = true;
         // The inner ones first, as a folder may list them.
-        let records = [
+        let records = vec![
             helper,
-            record(215, "inner", "A:@1.%1", ""),
-            record(230, "outer", "A:@1.%1", "A"),
+            record(217, "in a step", "", "A"),
+            record(215, "inner", "", ""),
+            record(230, "outer", "", "A"),
         ];
-        let found = resolve(Some(200), &[], &records, &processes, |_, _| None);
-        assert_eq!(found.as_deref(), Some("outer"));
+        let look = Look::written(listing, records);
+        assert_eq!(found(&look, 200, &[]).as_deref(), Some("outer"));
+    }
+
+    /// Control-Z is a key of Claude Code: what runs then in the same tab is what it shows.
+    #[test]
+    fn a_session_that_was_stopped_is_not_shown() {
+        let listing =
+            "200 100 Ss ttys001 -zsh\n210 200 T ttys001 claude\n220 200 S+ ttys001 claude";
+        let records = vec![
+            record(210, "stopped", "", "A"),
+            record(220, "in front", "", "B"),
+        ];
+        let look = Look::written(listing, records);
+        assert_eq!(found(&look, 200, &[]).as_deref(), Some("in front"));
+        let look = Look::written(
+            "200 100 Ss+ ttys001 -zsh\n210 200 T ttys001 claude",
+            vec![record(210, "stopped", "", "A")],
+        );
+        assert_eq!(found(&look, 200, &[]), None);
     }
 
     #[test]
@@ -830,74 +545,50 @@ mod tests {
     }
 
     #[test]
-    fn a_session_behind_a_tmux_client() {
-        let records = [
-            record(920, "first", "A:@1.%1", "A"),
-            record(940, "second", "B:@2.%2", "B"),
-        ];
-        let found = resolve(Some(300), &[], &records, &table(), |pid, command| {
-            assert_eq!((pid, command), (310, "/opt/homebrew/bin/tmux"));
-            Some("B:@2.%2".to_owned())
-        });
-        assert_eq!(found.as_deref(), Some("second"));
-    }
-
-    #[test]
     fn a_session_shown_from_further_away_is_found_by_its_name() {
-        let records = [
-            record(920, "first", "A:@1.%1", "A"),
-            record(940, "second", "B:@2.%2", "B"),
-        ];
+        let two = |one: &str, other: &str| {
+            vec![
+                record(920, "first", "", one),
+                record(940, "second", "", other),
+            ]
+        };
         let rows = [
             "some answer".to_owned(),
             "──────────────────── B ─".to_owned(),
             "❯ ".to_owned(),
         ];
-        let found = resolve(Some(400), &rows, &records, &table(), |_, _| None);
-        assert_eq!(found.as_deref(), Some("second"));
+        let look = Look::written(TABLE, two("A", "B"));
+        assert_eq!(found(&look, 400, &rows).as_deref(), Some("second"));
         // Two running sessions with one name: no guess.
-        let twins = [
-            record(920, "first", "", "B"),
-            record(940, "second", "", "B"),
-        ];
         assert_eq!(
-            resolve(Some(400), &rows, &twins, &table(), |_, _| None),
+            found(&Look::written(TABLE, two("B", "B")), 400, &rows),
             None
+        );
+        // One of them went on in the background: the other record is that one's.
+        let mut moved = two("B", "B");
+        moved[0].parked = Some("4371551c".to_owned());
+        moved[1].job = Some("4371551c".to_owned());
+        assert_eq!(
+            found(&Look::written(TABLE, moved), 400, &rows).as_deref(),
+            Some("second")
         );
         // A record whose process is gone does not count.
-        let gone = [record(5555, "old", "", "B")];
-        assert_eq!(
-            resolve(Some(400), &rows, &gone, &table(), |_, _| None),
-            None
-        );
+        let gone = Look::written(TABLE, vec![record(5555, "old", "", "B")]);
+        assert_eq!(found(&gone, 400, &rows), None);
     }
 
     #[test]
-    fn a_client_is_found_in_the_listing() {
-        let listing = "310\tB:@2.%2\t77\tone\n311\tA:@1.%1\t78\tFix it | shop\n";
-        assert_eq!(
-            client_pane(listing, 311),
-            Some(TmuxPane {
-                location: "A:@1.%1".to_owned(),
-                pid: Some(78),
-                title: "Fix it | shop".to_owned(),
-            })
+    fn the_record_of_a_background_session() {
+        let read = |text: &str| super::record(&serde_json::from_str(text).unwrap()).unwrap();
+        let job =
+            read(r#"{"pid":52,"sessionId":"s","kind":"bg","jobId":"4371551c","unwatched":true}"#);
+        assert!(!job.helper && job.unwatched && job.is_live());
+        assert_eq!(job.job.as_deref(), Some("4371551c"));
+        assert!(
+            !read(r#"{"pid":21,"sessionId":"s","kind":"interactive","parkedJobId":"4371551c"}"#)
+                .is_live()
         );
-        assert_eq!(client_pane(listing, 31), None);
-    }
-
-    #[test]
-    fn the_tmux_server_a_client_talks_to() {
-        assert_eq!(server_args("tmux -L work attach -t x"), ["-L", "work"]);
-        assert_eq!(
-            server_args("/opt/homebrew/bin/tmux -S/tmp/sock new -s x"),
-            ["-S", "/tmp/sock"]
-        );
-        assert_eq!(
-            server_args("tmux -u -f /dev/null -L zz attach"),
-            ["-L", "zz"]
-        );
-        assert!(server_args("tmux attach -t -L").is_empty());
-        assert!(server_args("tmux new-session -A -s NAME").is_empty());
+        assert!(!read(r#"{"pid":60,"sessionId":"s","kind":"bg","spare":true}"#).is_live());
+        assert!(read(r#"{"pid":61,"sessionId":"s","kind":"sdk"}"#).helper);
     }
 }

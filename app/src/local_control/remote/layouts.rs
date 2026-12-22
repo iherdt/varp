@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use warp_core::ui::theme::AnsiColorIdentifier;
 use warpui::AppContext;
 
+use super::keeper::memory;
 use crate::launch_configs::launch_config::{
     CommandTemplate, LaunchConfig, PaneMode, PaneTemplateType, TabGroupTemplate, TabTemplate,
     WindowTemplate,
@@ -314,13 +315,32 @@ pub(crate) fn default_name(
     )
 }
 
-/// Whether a pane's last line says its session goes on elsewhere: tmux's word that its client
-/// was detached, or ssh's and mosh's that the connection ended. Running the pane's last command
-/// again takes it back into the session. The phone reads the same lines (`Rerun.swift`).
+/// Whether a pane's last line says its session goes on elsewhere: tmux's, screen's or another
+/// keeper's word that its client was detached, or ssh's and mosh's that the connection ended.
+/// Running the pane's last command again takes it back into the session, and where that would make
+/// another one it is known what does (`keeper::memory`). The phone reads the same lines
+/// (`Rerun.swift`).
 pub(crate) fn left_session(line: &str) -> bool {
     let line = line.trim();
-    if line == "[detached]"
-        || (line.starts_with("[detached (from session ") && line.ends_with(")]"))
+    // screen: "[detached]", "[remote detached from 22.api]", "[power detached]".
+    let said = line
+        .strip_prefix('[')
+        .and_then(|line| line.strip_suffix(']'));
+    let said = said.map(|said| {
+        said.trim_start_matches("remote ")
+            .trim_start_matches("power ")
+    });
+    if said.is_some_and(|said| {
+        said == "detached"
+            || said.starts_with("detached from ")
+            || (said.starts_with("detached (from session ") && said.ends_with(')'))
+            || (said.starts_with("atch: session ") && said.contains(" detached after "))
+    }) {
+        return true;
+    }
+    if line == "Session detached"
+        || line.starts_with("Session was detached from this client")
+        || line == "herdr: detached from server"
     {
         return true;
     }
@@ -346,7 +366,14 @@ pub(crate) fn left_name(line: &str, title: &str) -> Option<String> {
     let title = title.trim();
     let session = line
         .strip_prefix("[detached (from session ")
-        .and_then(|rest| rest.strip_suffix(")]"));
+        .and_then(|rest| rest.strip_suffix(")]"))
+        .or_else(|| {
+            let (_, said) = line.strip_suffix(']')?.split_once("detached from ")?;
+            // screen puts the number of its process in front.
+            let (number, name) = said.split_once('.').unwrap_or(("", said));
+            let numbered = number.bytes().all(|b| b.is_ascii_digit());
+            Some(if numbered { name } else { said })
+        });
     let name = if let Some(session) = session {
         // tmux writes some characters of a name as "_": the title has them.
         let written: String = title
@@ -384,9 +411,13 @@ pub(crate) fn reattach(
                 continue;
             }
             let model = terminal_view.model.lock();
-            match super::state::last_command(&model) {
-                Some(last) if left_session(&last.last_line) => last.typed,
-                _ => continue,
+            let Some(last) = super::state::last_command(&model) else {
+                continue;
+            };
+            match memory::left(&view.id().to_string(), &last.shown) {
+                Some(left) => left.back,
+                None if left_session(&last.last_line) => last.typed,
+                None => continue,
             }
         };
         view.update(ctx, |terminal_view, ctx| {
@@ -518,6 +549,38 @@ mod tests {
         assert!(left_session("[mosh is exiting.]"));
         assert!(left_session("Connection to ilmini closed."));
         assert!(left_session("Connection to ilmini closed by remote host."));
+        for line in [
+            "[detached from 22.api]",
+            "[remote detached]",
+            "[remote power detached from 22.api]",
+            "[detached from work]",
+            "[atch: session 'work' detached after 3m 2s]",
+            "Session detached",
+            "Session was detached from this client (possibly because another client connected)",
+            "herdr: detached from server",
+        ] {
+            assert!(left_session(line), "{line}");
+        }
+        for line in [
+            "[screen is terminating]",
+            "Bye from Zellij!",
+            "[EOF - dtach terminating]",
+            "[session work ended]",
+        ] {
+            assert!(!left_session(line), "{line}");
+        }
+        assert_eq!(
+            left_name("[detached from 22.api]", "~").as_deref(),
+            Some("api")
+        );
+        assert_eq!(
+            left_name("[remote detached from 22.my.api]", "~").as_deref(),
+            Some("my.api")
+        );
+        assert_eq!(
+            left_name("[detached from v1.work]", "~").as_deref(),
+            Some("v1.work")
+        );
         assert!(!left_session("[exited]"));
         assert!(!left_session("done"));
         assert!(left_session("client_loop: send disconnect: Broken pipe"));
