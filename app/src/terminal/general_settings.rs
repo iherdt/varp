@@ -37,6 +37,17 @@ define_settings_group!(GeneralSettings, settings: [
         toml_path: "general.restore_session",
         description: "Whether to restore the previous session when Warp starts up.",
     },
+    // Fork: the tabs open now, with what runs in them (`local_control::remote::kept`).
+    reopen_tabs: ReopenTabs {
+        type: bool,
+        default: false,
+        supported_platforms: SupportedPlatforms::DESKTOP,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "general.reopen_tabs",
+        description: "Whether Varp starts with the tabs that were open when it quit, running again what ran in them.",
+    },
     add_app_as_login_item: LoginItem {
         type: bool,
         default: true,

@@ -85,7 +85,7 @@ use crate::terminal::alt_screen_reporting::{
     AltScreenReporting, FocusReportingEnabled, MouseReportingEnabled, ScrollReportingEnabled,
 };
 use crate::terminal::general_settings::{
-    GeneralSettings, LinkTooltip, LoginItem, QuitOnLastWindowClosed, RestoreSession,
+    GeneralSettings, LinkTooltip, LoginItem, QuitOnLastWindowClosed, ReopenTabs, RestoreSession,
     ShowWarningBeforeQuitting,
 };
 use crate::terminal::input::OPEN_COMPLETIONS_KEYBINDING_NAME;
@@ -751,6 +751,7 @@ pub enum FeaturesPageAction {
     ToggleAsyncFind,
     ToggleNotifications,
     ToggleRestoreSession,
+    ToggleReopenTabs,
     ToggleAutocompleteSymbols,
     ToggleLinuxClipboardSelection,
     ToggleOpenLinksInDesktopApp,
@@ -941,6 +942,10 @@ impl FeaturesPageAction {
             Self::ToggleRestoreSession => {
                 TelemetryEvent::ToggleRestoreSession(*GeneralSettings::as_ref(ctx).restore_session)
             }
+            Self::ToggleReopenTabs => TelemetryEvent::FeaturesPageAction {
+                action: "ToggleReopenTabs".to_string(),
+                value: to_string(*GeneralSettings::as_ref(ctx).reopen_tabs),
+            },
             Self::ToggleAutocompleteSymbols => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleAutocompleteSymbols".to_string(),
                 value: to_string(*AppEditorSettings::as_ref(ctx).autocomplete_symbols),
@@ -1555,6 +1560,11 @@ impl TypedActionView for FeaturesPageView {
             ToggleRestoreSession => {
                 GeneralSettings::handle(ctx).update(ctx, |general_settings, ctx| {
                     report_if_error!(general_settings.restore_session.toggle_and_save_value(ctx))
+                })
+            }
+            ToggleReopenTabs => {
+                GeneralSettings::handle(ctx).update(ctx, |general_settings, ctx| {
+                    report_if_error!(general_settings.reopen_tabs.toggle_and_save_value(ctx))
                 })
             }
             ToggleAutocompleteSymbols => {
@@ -2791,7 +2801,9 @@ impl FeaturesPageView {
             .restore_session
             .is_supported_on_current_platform()
         {
-            general_widgets.push(Box::new(SessionRestorationWidget::default()))
+            general_widgets.push(Box::new(SessionRestorationWidget::default()));
+            #[cfg(unix)]
+            general_widgets.push(Box::new(ReopenTabsWidget::default()));
         }
 
         general_widgets.push(Box::new(SnackbarHeaderWidget::default()));
@@ -4727,6 +4739,54 @@ impl SettingsWidget for SessionRestorationWidget {
         } else {
             labeled_switch
         }
+    }
+}
+
+/// Fork: `local_control::remote::kept`.
+#[derive(Default)]
+struct ReopenTabsWidget {
+    switch_state: SwitchStateHandle,
+}
+
+impl SettingsWidget for ReopenTabsWidget {
+    type View = FeaturesPageView;
+
+    fn search_terms(&self) -> &str {
+        "reopen tabs programs sessions layout startup restart"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let switch = appearance
+            .ui_builder()
+            .switch(self.switch_state.clone())
+            .check(*GeneralSettings::as_ref(app).reopen_tabs)
+            .build()
+            .on_click(move |ctx, _, _| {
+                ctx.dispatch_typed_action(FeaturesPageAction::ToggleReopenTabs);
+            })
+            .finish();
+        render_body_item::<FeaturesPageAction>(
+            "Reopen my tabs on startup and run again what ran in them".into(),
+            None,
+            LocalOnlyIconState::for_setting(
+                ReopenTabs::storage_key(),
+                ReopenTabs::sync_to_cloud(),
+                &mut view
+                    .button_mouse_states
+                    .local_only_icon_tooltip_states
+                    .borrow_mut(),
+                app,
+            ),
+            ToggleState::Enabled,
+            appearance,
+            switch,
+            None,
+        )
     }
 }
 
