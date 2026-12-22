@@ -39,6 +39,7 @@
 
 pub(crate) mod agent;
 mod chat;
+mod closing;
 mod far;
 mod files;
 mod mirror;

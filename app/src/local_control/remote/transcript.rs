@@ -15,6 +15,7 @@
 //!     (`user`, `text` and `note` also carry `at`, the time of their record,
 //!     when the file has one)
 //! {"t":"tool","id":..,"name":..,"label":..}   a step the agent takes
+//!     (with `files`, their paths, when it reads or changes some)
 //! {"t":"done","id":..,"error":bool}           that step has ended
 //!     (with `images` and `sizes` when it looked at pictures)
 //! {"t":"note","id":..,"text":..}              a line about the session
@@ -784,7 +785,11 @@ impl Reader {
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("{id}:{index}"));
-                    found.push(json!({"t": "tool", "id": step, "name": pretty(name), "label": label(name, &block["input"])}));
+                    let mut step = json!({"t": "tool", "id": step, "name": pretty(name), "label": label(name, &block["input"])});
+                    if let Some(file) = file_of(name, &block["input"]) {
+                        step["files"] = json!([file]);
+                    }
+                    found.push(step);
                 }
                 _ => {}
             }
@@ -1052,6 +1057,17 @@ pub(super) fn pretty(tool: &str) -> String {
     tool.replace('_', " ")
 }
 
+/// The file that a step reads or changes: several are told apart by it, as many have one name.
+fn file_of<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+    let path = input["file_path"].as_str();
+    let path = path.or(input["notebook_path"].as_str())?;
+    let has_one = matches!(
+        name,
+        "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
+    );
+    (has_one && !path.trim().is_empty()).then_some(path)
+}
+
 /// A step by what it does: the command's description, the file's name, the query.
 pub(super) fn label(name: &str, input: &Value) -> String {
     let text = |key: &str| {
@@ -1177,7 +1193,9 @@ mod tests {
         );
         assert_eq!(found[1]["label"], "List files");
         assert_eq!(found[2]["label"], "Read notes.md");
+        assert_eq!(found[2]["files"], json!(["/a/b/notes.md"]));
         assert_eq!(found[3]["label"], "Gmail Search: from:x");
+        assert!(found[1]["files"].is_null() && found[3]["files"].is_null());
         assert_eq!(
             found[4],
             json!({"t": "meta", "model": "claude-opus-5-5", "effort": "high", "tokens": 100})
