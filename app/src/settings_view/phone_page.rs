@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use pathfinder_color::ColorU;
 use warp_core::ui::appearance::Appearance;
 use warpui::elements::{
-    Align, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Element, Empty, Flex,
+    ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Element, Empty, Flex,
     MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement, Radius,
 };
 use warpui::ui_components::button::ButtonVariant;
@@ -24,6 +24,7 @@ use crate::editor::{EditorView, Event as EditorEvent, SingleLineEditorOptions, T
 use crate::drive::sharing::qr_code::{QUIET_ZONE_MODULES, QrMatrix, qr_matrix_for_url};
 use crate::local_control::remote::phone;
 
+/// At most.
 const QR_SIZE: f32 = 220.;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,39 +277,38 @@ impl PhoneWidget {
         row.finish()
     }
 
+    /// One rectangle for each run of dark modules, on whole points: what lies between two pixels
+    /// is gray on a screen that is not a Retina one.
     fn qr(matrix: &QrMatrix) -> Box<dyn Element> {
         let modules = matrix.width() + QUIET_ZONE_MODULES * 2;
-        let module = QR_SIZE / modules as f32;
-        let mut column = Flex::column().with_main_axis_size(MainAxisSize::Max);
-        for y in 0..modules {
-            let mut row = Flex::row().with_main_axis_size(MainAxisSize::Max);
-            for x in 0..modules {
-                let dark = x >= QUIET_ZONE_MODULES
-                    && y >= QUIET_ZONE_MODULES
-                    && x - QUIET_ZONE_MODULES < matrix.width()
-                    && y - QUIET_ZONE_MODULES < matrix.width()
-                    && matrix.is_dark(x - QUIET_ZONE_MODULES, y - QUIET_ZONE_MODULES);
+        let module = (QR_SIZE / modules as f32).floor().max(1.);
+        let mut column = Flex::column().with_main_axis_size(MainAxisSize::Min);
+        for y in 0..matrix.width() {
+            let mut row = Flex::row().with_main_axis_size(MainAxisSize::Min);
+            for (dark, count) in runs(matrix, y) {
+                let mut run = Container::new(Empty::new().finish());
+                if dark {
+                    run = run.with_background(ColorU::black());
+                }
                 row.add_child(
-                    ConstrainedBox::new(
-                        Container::new(Empty::new().finish())
-                            .with_background(if dark { ColorU::black() } else { ColorU::white() })
-                            .finish(),
-                    )
-                    .with_width(module)
-                    .with_height(module)
-                    .finish(),
+                    ConstrainedBox::new(run.finish())
+                        .with_width(module * count as f32)
+                        .with_height(module)
+                        .finish(),
                 );
             }
             column.add_child(row.finish());
         }
+        let size = module * modules as f32;
         ConstrainedBox::new(
-            Container::new(Align::new(column.finish()).finish())
+            Container::new(column.finish())
+                .with_uniform_padding(module * QUIET_ZONE_MODULES as f32)
                 .with_background(ColorU::white())
                 .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
                 .finish(),
         )
-        .with_width(QR_SIZE)
-        .with_height(QR_SIZE)
+        .with_width(size)
+        .with_height(size)
         .finish()
     }
 
@@ -322,6 +322,19 @@ impl PhoneWidget {
             _ => format!("{} days ago", ago / 86400),
         }
     }
+}
+
+/// The modules of a row of the code, as many next to each other as are alike.
+fn runs(matrix: &QrMatrix, y: usize) -> Vec<(bool, usize)> {
+    let mut runs: Vec<(bool, usize)> = Vec::new();
+    for x in 0..matrix.width() {
+        let dark = matrix.is_dark(x, y);
+        match runs.last_mut() {
+            Some((last, count)) if *last == dark => *count += 1,
+            _ => runs.push((dark, 1)),
+        }
+    }
+    runs
 }
 
 fn phone_now() -> u64 {
@@ -669,5 +682,30 @@ impl SettingsWidget for PhoneWidget {
             );
         }
         column.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rows_of_a_code_are_whole_and_made_of_few_pieces() {
+        let text = format!("VARP:1/{}", "GEZDGNBVGY3TQOJQ".repeat(9));
+        let matrix = qr_matrix_for_url(&text).unwrap();
+        let mut pieces = 0;
+        for y in 0..matrix.width() {
+            let runs = runs(&matrix, y);
+            pieces += runs.iter().filter(|(dark, _)| *dark).count();
+            let row: Vec<bool> = runs
+                .into_iter()
+                .flat_map(|(dark, count)| std::iter::repeat_n(dark, count))
+                .collect();
+            let wanted: Vec<bool> = (0..matrix.width()).map(|x| matrix.is_dark(x, y)).collect();
+            assert_eq!(row, wanted);
+        }
+        // Each module and all of the white edge had a rectangle of its own before.
+        let each = (matrix.width() + QUIET_ZONE_MODULES * 2).pow(2);
+        assert!(pieces * 4 < each, "{pieces} of {each}");
     }
 }
