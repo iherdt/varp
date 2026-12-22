@@ -1256,9 +1256,7 @@ impl VerticalTabsPanelState {
                         )
                         .into_iter()
                         .any(|pane_id| {
-                            let title_override = (!uses_outer_group_container(display_granularity))
-                                .then(|| pane_group.custom_title(app))
-                                .flatten();
+                            let title_override = tab_name_in_row(pane_group, display_granularity, app);
                             let ms = MouseStateHandle::default();
                             PaneProps::new(
                                 pane_group,
@@ -1980,9 +1978,7 @@ fn render_groups(
                         .then_some((tab_index, None))
                     }
                     VerticalTabsResolvedMode::Panes | VerticalTabsResolvedMode::FocusedSession => {
-                        let title_override = (!uses_outer_group_container)
-                            .then(|| pane_group.custom_title(app))
-                            .flatten();
+                        let title_override = tab_name_in_row(pane_group, display_granularity, app);
                         let matching_ids: Vec<PaneId> = pane_ids_for_display_granularity(
                             &visible_pane_ids,
                             pane_group.focused_pane_id(app),
@@ -2668,20 +2664,14 @@ fn render_tab_group_internal(
     let per_pane_colors = color_mode.into_per_pane_colors(&visible_pane_ids);
     let is_being_renamed = is_active && workspace.current_workspace_state.is_tab_being_renamed();
     let rename_editor = workspace.tab_rename_editor.clone();
-    let has_custom_title = pane_group.custom_title(app).is_some();
     // In Panes view, tabs inside a group render individual pane rows, so each
     // pane keeps its own generated title. Propagating the tab's custom title as
     // an override here would shadow every pane's title with the same string.
     // In Tabs/Summary modes there is only one row per tab, so the tab-level
     // custom title is still the right thing to show.
-    let displayed_tab_title_override =
-        if in_tab_group && matches!(display_granularity, VerticalTabsDisplayGranularity::Panes) {
-            None
-        } else {
-            (!uses_outer_group_container)
-                .then(|| pane_group.custom_title(app))
-                .flatten()
-        };
+    let displayed_tab_title_override = tab_name_in_row(pane_group, display_granularity, app);
+    let row_is_tab = row_is_tab(pane_group, display_granularity);
+    let has_custom_title = !row_is_tab && pane_group.custom_title(app).is_some();
     let is_menu_open_for_tab = workspace
         .show_tab_right_click_menu
         .is_some_and(|(idx, _)| idx == tab_index);
@@ -2817,8 +2807,8 @@ fn render_tab_group_internal(
                     displayed_tab_title_override.clone(),
                     (!uses_outer_group_container).then_some(tab_index),
                     uses_outer_group_container.then_some(tab_index),
-                    !uses_outer_group_container && is_being_renamed,
-                    (!uses_outer_group_container).then_some(rename_editor.clone()),
+                    row_is_tab && is_being_renamed,
+                    row_is_tab.then_some(rename_editor.clone()),
                     is_pane_being_renamed,
                     is_pane_being_renamed.then_some(workspace.pane_rename_editor.clone()),
                     tab.pinned,
@@ -2846,7 +2836,7 @@ fn render_tab_group_internal(
 
         let show_header = should_show_tab_group_header(
             has_custom_title,
-            is_being_renamed,
+            is_being_renamed && !row_is_tab,
             visible_pane_ids.len(),
         );
         let group_content = if uses_outer_group_container {
@@ -4511,10 +4501,15 @@ impl<'a> PaneProps<'a> {
     }
 
     fn displayed_title(&self) -> &str {
-        self.custom_vertical_tabs_title
+        self.given_name().unwrap_or(self.title.as_str())
+    }
+
+    /// Fork: where the row stands for the tab (`tab_name_in_row`), the tab's name. The pane's
+    /// own was first, and hid every later name of the tab, also one given on a phone.
+    fn given_name(&self) -> Option<&str> {
+        self.display_title_override
             .as_deref()
-            .or(self.display_title_override.as_deref())
-            .unwrap_or(self.title.as_str())
+            .or(self.custom_vertical_tabs_title.as_deref())
     }
 
     fn generated_or_tab_title(&self) -> &str {
@@ -4550,10 +4545,7 @@ impl<'a> PaneProps<'a> {
                 non_terminal_search_text_fragments(self.generated_or_tab_title(), &self.subtitle)
             }
         };
-        pane_search_text_fragments(
-            self.custom_vertical_tabs_title.as_deref(),
-            generated_fragments,
-        )
+        pane_search_text_fragments(self.given_name(), generated_fragments)
     }
 }
 
@@ -4563,6 +4555,70 @@ fn pane_matches_query(props: &PaneProps<'_>, query_lower: &str, app: &AppContext
 
 fn uses_outer_group_container(display_granularity: VerticalTabsDisplayGranularity) -> bool {
     matches!(display_granularity, VerticalTabsDisplayGranularity::Panes)
+}
+
+/// Fork: whether a row of this tab stands for the whole tab: with one row for each tab, and for
+/// a tab of one pane also with one for each pane. Its name is in the row then, not above it.
+fn row_is_tab(pane_group: &PaneGroup, display_granularity: VerticalTabsDisplayGranularity) -> bool {
+    !uses_outer_group_container(display_granularity) || pane_group.is_one_pane()
+}
+
+fn tab_name_in_row(
+    pane_group: &PaneGroup,
+    display_granularity: VerticalTabsDisplayGranularity,
+    app: &AppContext,
+) -> Option<String> {
+    row_is_tab(pane_group, display_granularity)
+        .then(|| pane_group.custom_title(app))
+        .flatten()
+}
+
+/// Fork: what the rows of a tab say, as they are drawn.
+#[cfg(test)]
+pub(crate) fn titles_in_list(
+    pane_group: &PaneGroup,
+    display_granularity: VerticalTabsDisplayGranularity,
+    window_id: WindowId,
+    app: &AppContext,
+) -> Vec<String> {
+    let panes = pane_ids_for_display_granularity(
+        &pane_group.visible_pane_ids(),
+        pane_group.focused_pane_id(app),
+        display_granularity,
+    );
+    let panel = VerticalTabsPanelState::default();
+    let row = |pane_id| {
+        let props = PaneProps::new(
+            pane_group,
+            pane_id,
+            EntityId::new(),
+            true,
+            false,
+            false,
+            PaneRowState {
+                mouse_state: MouseStateHandle::default(),
+                title_mouse_state: None,
+                pane_color: None,
+                badge_mouse_states: PaneRowBadgeMouseStates::default(),
+            },
+            panel.detail_hover_state(window_id),
+            display_granularity,
+            true,
+            tab_name_in_row(pane_group, display_granularity, app),
+            None,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            None,
+            app,
+        )?;
+        Some(props.displayed_title().to_owned())
+    };
+    panes.into_iter().filter_map(row).collect()
 }
 
 /// Decides whether to render the tab-group header above a multi-row group in
@@ -5303,16 +5359,12 @@ fn render_title_override(
             .map(|rename_editor| render_inline_tab_rename_editor(rename_editor, appearance, app));
     }
 
-    props
-        .custom_vertical_tabs_title
-        .as_ref()
-        .or(props.display_title_override.as_ref())
-        .map(|title| {
-            Text::new_inline(title.clone(), appearance.ui_font_family(), font_size)
-                .with_clip(clip)
-                .with_color(text_color.into())
-                .finish()
-        })
+    props.given_name().map(|title| {
+        Text::new_inline(title.to_owned(), appearance.ui_font_family(), font_size)
+            .with_clip(clip)
+            .with_color(text_color.into())
+            .finish()
+    })
 }
 
 fn render_pane_title_slot(
