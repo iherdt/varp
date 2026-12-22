@@ -9,14 +9,14 @@ use warpui::{ModelContext, ViewHandle};
 
 use super::super::LocalControlBridge;
 use super::keeper::memory;
-use super::{OpError, OpResult, REMOTE_PROTOCOL_VERSION, Request, state};
+use super::{OpError, OpResult, REMOTE_PROTOCOL_VERSION, Request, closing, state};
 use crate::pane_group::{PaneGroup, PaneId};
 use crate::terminal::TerminalView;
 use crate::workspace::Workspace;
 use crate::workspace::tab_group::TabGroupId;
 use crate::workspace::view::remote_ops::RemoteGroupOp;
 
-type Ctx<'a> = ModelContext<'a, LocalControlBridge>;
+pub(super) type Ctx<'a> = ModelContext<'a, LocalControlBridge>;
 
 /// The operations `handle` answers. `pane.subscribe`, `pane.unsubscribe`,
 /// `agent.*`, `chat.open`, `chat.close`, `chat.earlier`, `push.*`, `sessions`, `watch` and `unwatch` are handled by the
@@ -72,6 +72,7 @@ const OPERATIONS: &[&str] = &[
     "tab.unpin",
     "tab.rename",
     "tab.move",
+    "tab.close",
     "layout.open",
     "window.close",
     "window.merge",
@@ -113,9 +114,7 @@ pub(super) fn handle(
         "group.ungroup" => group_op(args, ctx, |group_id, _| {
             Ok(RemoteGroupOp::Ungroup { group_id })
         }),
-        "group.close" => group_op(args, ctx, |group_id, _| {
-            Ok(RemoteGroupOp::Close { group_id })
-        }),
+        "group.close" => closing::group(args, ctx),
         "group.create" => {
             let (workspace, tab_index) = find_tab(required_str(args, "tab")?, ctx)?;
             let name = optional_str(args, "name")?;
@@ -145,8 +144,9 @@ pub(super) fn handle(
         "tab.unpin" => tab_pin(args, false, ctx),
         "tab.rename" => tab_rename(args, ctx),
         "tab.move" => tab_move(args, ctx),
+        "tab.close" => closing::tab(args, ctx),
         "layout.open" => layout_open(args, ctx),
-        "window.close" => window_close(args, ctx),
+        "window.close" => closing::window(args, ctx),
         "window.merge" => window_merge(args, ctx),
         other => Err(OpError::new(
             "unknown_op",
@@ -191,6 +191,10 @@ pub(super) fn gethostname() -> Option<String> {
 /// phone, or a program on the socket while Scripting is on), so it needs no grant.
 fn control(bridge: &mut LocalControlBridge, args: &Value, ctx: &mut Ctx) -> OpResult {
     let action = required_str(args, "action")?;
+    // A tab needs a window, and the app goes on without one when its last was closed.
+    if action == "tab.create" && workspaces(ctx).is_empty() {
+        return layout_open(&json!({ "name": "New Tab", "tabs": [{}] }), ctx);
+    }
     let envelope = json!({
         "protocol_version": PROTOCOL_VERSION,
         "request_id": uuid::Uuid::new_v4().to_string(),
@@ -286,7 +290,7 @@ fn pane_write(args: &Value, ctx: &mut Ctx) -> OpResult {
 pub(super) fn write(pane: &PaneRef, bytes: Vec<u8>, ctx: &mut Ctx) -> Result<(), OpError> {
     let terminal_view = pane.terminal_view(ctx)?;
     terminal_view.update(ctx, |terminal_view, ctx| {
-        if !terminal_view.is_long_running() {
+        if !state::is_busy(terminal_view) {
             return Err(OpError::new(
                 "pane_idle",
                 "the pane is at the prompt; use pane.run to run a command",
@@ -334,7 +338,7 @@ pub(super) fn pane_resize(pane: &PaneRef, size: Option<(usize, usize)>, ctx: &mu
 pub(super) fn run_at_prompt(pane: &PaneRef, command: &str, ctx: &mut Ctx) -> Result<bool, OpError> {
     let terminal_view = pane.terminal_view(ctx)?;
     Ok(terminal_view.update(ctx, |terminal_view, ctx| {
-        let waits = !terminal_view.is_long_running();
+        let waits = !state::is_busy(terminal_view);
         if waits {
             terminal_view.execute_command_or_set_pending(command, ctx);
         }
@@ -349,7 +353,7 @@ fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
     }
     let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
     terminal_view.update(ctx, |terminal_view, ctx| {
-        if terminal_view.is_long_running() {
+        if state::is_busy(terminal_view) {
             return Err(OpError::new(
                 "pane_busy",
                 "a program is running in the pane; use pane.write to type into it",
@@ -380,7 +384,7 @@ fn pane_rerun(args: &Value, ctx: &mut Ctx) -> OpResult {
     let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
     let terminal = terminal_view.id().to_string();
     terminal_view.update(ctx, |terminal_view, ctx| {
-        if terminal_view.is_long_running() {
+        if state::is_busy(terminal_view) {
             return Err(OpError::new(
                 "pane_busy",
                 "a program is running in the pane; use pane.write to type into it",
@@ -390,26 +394,34 @@ fn pane_rerun(args: &Value, ctx: &mut Ctx) -> OpResult {
             let model = terminal_view.model.lock();
             state::last_command(&model)
         };
-        let left = last
-            .as_ref()
-            .and_then(|last| memory::left(&terminal, &last.shown));
+        let about = last.as_ref().map(state::LastCommand::about_sessions);
+        let left = memory::left(&terminal, about.as_ref());
         if into {
             let session = left
-                .or_else(|| memory::of_its_name(&terminal))
+                .or_else(|| memory::of_its_name(&terminal, about.as_ref()))
                 .ok_or_else(|| OpError::not_found("that session does not go on"))?;
-            terminal_view.execute_command_or_set_pending(&session.back, ctx);
-            return Ok(json!({ "command": session.back }));
+            let told = session.back.clone();
+            let typed = match &last {
+                Some(last) => last.way_into(session),
+                None => session.back,
+            };
+            terminal_view.execute_command_or_set_pending(&typed, ctx);
+            return Ok(json!({ "command": told }));
         }
         let last = last.ok_or_else(|| OpError::not_found("no command has run in that pane"))?;
-        if expect.as_deref().is_some_and(|expect| expect != last.shown) {
+        let told = last.told(&terminal);
+        if expect.as_deref().is_some_and(|expect| expect != told) {
             return Err(OpError::new(
                 "changed",
                 "another command has run in the pane since",
             ));
         }
-        let typed = left.map_or(last.typed, |left| left.back);
+        let typed = match left {
+            Some(left) => last.way_into(left),
+            None => last.again(&terminal),
+        };
         terminal_view.execute_command_or_set_pending(&typed, ctx);
-        Ok(json!({ "command": last.shown }))
+        Ok(json!({ "command": told }))
     })
 }
 
@@ -447,19 +459,6 @@ fn tab_rename(args: &Value, ctx: &mut Ctx) -> OpResult {
         })
         .map(|()| json!({}))
         .map_err(|message| OpError::new("tab_error", message))
-}
-
-/// Closes the window `window` (an id from `state`) with all its tabs, without asking on the
-/// Mac: the phone asked its owner first, and nobody may be at the Mac to answer.
-fn window_close(args: &Value, ctx: &mut Ctx) -> OpResult {
-    let wanted = required_str(args, "window")?;
-    let window_id = ctx
-        .window_ids()
-        .find(|id| id.to_string() == wanted)
-        .ok_or_else(|| OpError::new("not_found", "no such window"))?;
-    ctx.windows()
-        .close_window(window_id, warpui::platform::TerminationMode::ForceTerminate);
-    Ok(json!({}))
 }
 
 /// Puts the tabs of all windows into one, `into` or the one with the most tabs, and closes the
@@ -582,7 +581,10 @@ fn workspaces(ctx: &mut Ctx) -> Vec<ViewHandle<Workspace>> {
         .collect()
 }
 
-fn find_tab(tab_id: &str, ctx: &mut Ctx) -> Result<(ViewHandle<Workspace>, usize), OpError> {
+pub(super) fn find_tab(
+    tab_id: &str,
+    ctx: &mut Ctx,
+) -> Result<(ViewHandle<Workspace>, usize), OpError> {
     for workspace in workspaces(ctx) {
         let index = workspace.read(ctx, |workspace, _| {
             workspace
@@ -598,7 +600,10 @@ fn find_tab(tab_id: &str, ctx: &mut Ctx) -> Result<(ViewHandle<Workspace>, usize
     Err(OpError::not_found(format!("no tab with id {tab_id:?}")))
 }
 
-fn find_group(group_id: TabGroupId, ctx: &mut Ctx) -> Result<ViewHandle<Workspace>, OpError> {
+pub(super) fn find_group(
+    group_id: TabGroupId,
+    ctx: &mut Ctx,
+) -> Result<ViewHandle<Workspace>, OpError> {
     for workspace in workspaces(ctx) {
         if workspace.read(ctx, |workspace, _| {
             workspace.tab_groups.contains_key(&group_id)
@@ -609,13 +614,13 @@ fn find_group(group_id: TabGroupId, ctx: &mut Ctx) -> Result<ViewHandle<Workspac
     Err(OpError::not_found("no such tab group"))
 }
 
-fn parse_group_id(text: &str) -> Result<TabGroupId, OpError> {
+pub(super) fn parse_group_id(text: &str) -> Result<TabGroupId, OpError> {
     uuid::Uuid::from_str(text)
         .map(TabGroupId)
         .map_err(|_| OpError::bad_request("group is not a group id"))
 }
 
-fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, OpError> {
+pub(super) fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, OpError> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| OpError::bad_request(format!("{key} is required")))

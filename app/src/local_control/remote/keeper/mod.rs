@@ -20,7 +20,7 @@ mod single;
 mod system;
 mod tmux;
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,6 +39,21 @@ pub(crate) struct Kept {
     pub back: String,
     /// Who runs it: a session is gone with its server, whatever has its name later.
     pub server: Option<u32>,
+}
+
+impl Kept {
+    /// Two of one name are told apart by their servers. Claude Code's have a number of their own,
+    /// which stands in the way back.
+    pub fn id(&self) -> String {
+        match self.server {
+            Some(server) => format!("{server}/{}", self.name),
+            None => self.back.clone(),
+        }
+    }
+
+    pub fn is(&self, other: &Self) -> bool {
+        self.by == other.by && self.id() == other.id()
+    }
 }
 
 /// What a client shows.
@@ -67,7 +82,7 @@ pub(super) struct Client {
     /// `ttys003`, `pts/3`.
     terminal: String,
     /// Its command line, as `ps` shows it.
-    args: String,
+    args: Arc<str>,
     /// What is on the screen of that terminal.
     seen: Seen,
 }
@@ -106,10 +121,14 @@ trait Keeper: Sync {
     }
     /// The sessions of one of its servers.
     fn sessions(&self, server: u32, look: &Look) -> Vec<Kept>;
-    /// Whether a command (its words after the program's name) makes a new session each time it is
-    /// typed. One that attaches, or attaches or makes one, is right as it is.
-    fn makes_one(&self, words: &[&str]) -> bool;
-    /// What takes this client off its terminal while the session goes on.
+    /// What to type in place of a command (its words after the program's name) that would lead
+    /// somewhere else than into `kept`: one that makes a new session each time, or takes the one
+    /// that was used last. `None` for one that is right as it is.
+    fn instead(&self, words: &[&str], kept: &Kept) -> Option<String>;
+    /// Whether a client can be taken off its terminal while the session goes on, and by what.
+    fn can_be_left(&self) -> bool {
+        false
+    }
     fn leave(&self, _client: &Client, _view: &View, _look: &Look) -> Option<Ask> {
         None
     }
@@ -132,6 +151,11 @@ fn keeper_called(program: &str) -> Option<&'static dyn Keeper> {
     let name = file_name(program);
     let by_name = |keeper: &&'static dyn Keeper| keeper.programs().contains(&name);
     KEEPERS.iter().copied().find(by_name)
+}
+
+fn can_be_left(by: &str) -> bool {
+    let mut keepers = KEEPERS.iter();
+    keepers.any(|keeper| keeper.name() == by && keeper.can_be_left())
 }
 
 /// On Linux tmux calls itself "tmux: client".
@@ -185,7 +209,7 @@ pub(crate) struct Look {
     in_front: HashSet<u32>,
     stopped: HashSet<u32>,
     system: Box<dyn System>,
-    args: OnceCell<HashMap<u32, String>>,
+    args: RefCell<HashMap<u32, Option<Arc<str>>>>,
     open: RefCell<HashMap<u32, Arc<Vec<Open>>>>,
     answers: RefCell<HashMap<Ask, Option<String>>>,
     steps: RefCell<HashMap<u32, Option<Arc<Step>>>>,
@@ -213,7 +237,7 @@ impl Look {
             in_front: HashSet::new(),
             stopped: HashSet::new(),
             system,
-            args: OnceCell::new(),
+            args: RefCell::default(),
             open: RefCell::default(),
             answers: RefCell::default(),
             steps: RefCell::default(),
@@ -228,7 +252,8 @@ impl Look {
             } = process;
             look.processes.insert(pid, (parent, program));
             look.children.entry(parent).or_default().push(pid);
-            look.terminals.extend(terminal.map(|terminal| (pid, terminal)));
+            look.terminals
+                .extend(terminal.map(|terminal| (pid, terminal)));
             if state.contains('+') {
                 look.in_front.insert(pid);
             }
@@ -241,15 +266,18 @@ impl Look {
 
     #[cfg(test)]
     pub(super) fn with_args(self, args: &[(u32, &str)]) -> Self {
-        let one = |(pid, args): &(u32, &str)| (*pid, (*args).to_owned());
-        let _ = self.args.set(args.iter().map(one).collect());
+        let one = |(pid, args): &(u32, &str)| (*pid, Some((*args).into()));
+        self.args.borrow_mut().extend(args.iter().map(one));
         self
     }
 
     /// For tests: what runs, as `ps` would say it, on a computer that says nothing else.
     #[cfg(test)]
     pub(super) fn written(listing: &str, records: Vec<Record>) -> Self {
-        let mut look = Self::of(tests::processes(listing), Box::new(tests::Written::default()));
+        let mut look = Self::of(
+            tests::processes(listing),
+            Box::new(tests::Written::default()),
+        );
         look.records = records;
         look
     }
@@ -261,11 +289,13 @@ impl Look {
     }
 
     /// Its command line.
-    pub(super) fn args(&self, pid: u32) -> Option<&str> {
-        self.args
-            .get_or_init(|| self.system.args())
-            .get(&pid)
-            .map(String::as_str)
+    pub(super) fn args(&self, pid: u32) -> Option<Arc<str>> {
+        if let Some(known) = self.args.borrow().get(&pid) {
+            return known.clone();
+        }
+        let args = self.system.args(pid).map(Arc::from);
+        self.args.borrow_mut().insert(pid, args.clone());
+        args
     }
 
     fn terminal(&self, pid: u32) -> Option<&str> {
@@ -273,22 +303,30 @@ impl Look {
     }
 
     fn children(&self, pid: u32) -> &[u32] {
-        self.children.get(&pid).map(Vec::as_slice).unwrap_or_default()
+        self.children
+            .get(&pid)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// What runs at and below `root`, a place for each terminal, that of `root` first. What has
-    /// no terminal works for the program above it, or is a server: that may be the child of the
-    /// client that started it, with everybody's sessions below. What was stopped is not in view.
+    /// no terminal is in none, and is only gone through: it works for the program above it, or
+    /// opened a terminal of its own (an editor's). Not so a keeper's server: that may be the child
+    /// of the client that started it, with everybody's sessions below. What was stopped is not in
+    /// view.
     fn places(&self, root: u32) -> Vec<Place> {
         let mut found: BTreeMap<&str, HashSet<u32>> = BTreeMap::new();
         let mut queue = vec![root];
         let mut seen = HashSet::from([root]);
         let own = self.terminal(root).unwrap_or_default();
         while let Some(pid) = queue.pop() {
-            let terminal = self.terminal(pid).unwrap_or(own);
-            found.entry(terminal).or_default().insert(pid);
+            let terminal = self.terminal(pid).or((pid == root).then_some(own));
+            if let Some(terminal) = terminal {
+                found.entry(terminal).or_default().insert(pid);
+            }
             for child in self.children(pid) {
-                if self.terminals.contains_key(child) && !self.stopped.contains(child) && seen.insert(*child) {
+                let shut = self.stopped.contains(child) || self.is_server(*child);
+                if !shut && seen.insert(*child) {
                     queue.push(*child);
                 }
             }
@@ -298,6 +336,17 @@ impl Look {
             .chain(found.into_values())
             .map(|inside| Place { root, inside })
             .collect()
+    }
+
+    /// Whether that is the server of a keeper.
+    fn is_server(&self, pid: u32) -> bool {
+        let program = self
+            .processes
+            .get(&pid)
+            .map(|(_, program)| program.as_str());
+        program
+            .and_then(keeper_called)
+            .is_some_and(|keeper| keeper.is_server(pid, self))
     }
 
     /// The processes above `pid`, up to `root` and with it.
@@ -329,7 +378,8 @@ impl Look {
 
     /// Whether another program of `names` has started `pid`, below the root of the place.
     pub(super) fn is_of(&self, pid: u32, names: &[&str], place: &Place) -> bool {
-        self.above(pid, place.root).any(|at| self.is_program(at, names))
+        self.above(pid, place.root)
+            .any(|at| self.is_program(at, names))
     }
 
     /// What a tool answers, asked once in a look.
@@ -408,7 +458,7 @@ impl Look {
             let client = Client {
                 pid,
                 terminal: self.terminal(pid)?.to_owned(),
-                args: self.args(pid)?.to_owned(),
+                args: self.args(pid)?,
                 seen: seen.clone(),
             };
             Some((keeper, client))
@@ -478,55 +528,73 @@ impl Look {
         if left == 0 {
             return None;
         }
-        self.clients_in(place, seen).into_iter().find_map(|(keeper, client)| {
-            let step = self.step(keeper, client)?;
-            let inner = Seen {
-                title: step.view.title.clone().unwrap_or_else(|| seen.title.clone()),
-                named: seen.named.clone(),
-            };
-            let below = |window: u32| self.find_below(window, &inner, find, named, left - 1);
-            let (found, mut way) = match &step.view.shows {
-                Shows::Nothing => None,
-                Shows::Window(window) => below(*window),
-                Shows::OneOf(windows) => {
-                    let (windows, mut all): (Vec<u32>, Vec<(T, Way)>) = windows
-                        .iter()
-                        .filter_map(|window| Some((*window, below(*window)?)))
-                        .unzip();
-                    let at = only(&all, named).or_else(|| {
-                        let asked = || keeper.which(&step.client, &step.view, &windows, self);
-                        let shown = (!all.is_empty()).then(asked)??;
-                        windows.iter().position(|window| *window == shown)
-                    });
-                    at.map(|at| all.swap_remove(at))
-                }
-            }?;
-            way.insert(0, step);
-            Some((found, way))
-        })
+        self.clients_in(place, seen)
+            .into_iter()
+            .find_map(|(keeper, client)| {
+                let step = self.step(keeper, client)?;
+                let inner = Seen {
+                    title: step
+                        .view
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| seen.title.clone()),
+                    named: seen.named.clone(),
+                };
+                let below = |window: u32| self.find_below(window, &inner, find, named, left - 1);
+                let (found, mut way) = match &step.view.shows {
+                    Shows::Nothing => None,
+                    Shows::Window(window) => below(*window),
+                    Shows::OneOf(windows) => {
+                        let (windows, mut all): (Vec<u32>, Vec<(T, Way)>) = windows
+                            .iter()
+                            .filter_map(|window| Some((*window, below(*window)?)))
+                            .unzip();
+                        let at = only(&all, named).or_else(|| {
+                            let asked = || keeper.which(&step.client, &step.view, &windows, self);
+                            let shown = (!all.is_empty()).then(asked)??;
+                            windows.iter().position(|window| *window == shown)
+                        });
+                        at.map(|at| all.swap_remove(at))
+                    }
+                }?;
+                way.insert(0, step);
+                Some((found, way))
+            })
     }
 
-    /// The keeper's session that the pane with this shell is in.
-    pub(super) fn kept_in(&self, shell: u32, seen: &Seen) -> Option<Kept> {
+    /// The keepers' clients that draw on the pane with this shell.
+    fn clients_of(&self, shell: u32, seen: &Seen) -> Vec<(&'static dyn Keeper, Client)> {
         let places = self.places(shell);
-        let own = places.first()?;
         let inner = match places.as_slice() {
             [_, only] => Some(only),
             _ => None,
         };
-        let clients = [Some(own), inner].into_iter().flatten();
-        let mut clients = clients.flat_map(|place| self.clients_in(place, seen));
+        let places = places.first().into_iter().chain(inner);
+        places
+            .flat_map(|place| self.clients_in(place, seen))
+            .collect()
+    }
+
+    /// The keeper's session that the pane with this shell is in.
+    pub(super) fn kept_in(&self, shell: u32, seen: &Seen) -> Option<Kept> {
+        let mut clients = self.clients_of(shell, seen).into_iter();
         clients.find_map(|(keeper, client)| Some(self.step(keeper, client)?.view.kept.clone()))
+    }
+
+    /// The keeper whose client is in that pane without its being known what it shows: its server
+    /// is slow. (A `claude` is mostly no client at all.)
+    pub(super) fn silent_in(&self, shell: u32, seen: &Seen) -> Option<&'static str> {
+        let mut clients = self.clients_of(shell, seen).into_iter();
+        clients
+            .find(|(keeper, client)| {
+                keeper.name() != jobs::NAME && self.step(*keeper, client.clone()).is_none()
+            })
+            .map(|(keeper, _)| keeper.name())
     }
 
     /// Whether `pid` runs in a keeper's session: it goes on when no pane shows it.
     pub(super) fn is_kept(&self, pid: u32) -> bool {
-        self.above(pid, 0).any(|at| {
-            let program = self.processes.get(&at).map(|(_, program)| program.as_str());
-            program
-                .and_then(keeper_called)
-                .is_some_and(|keeper| keeper.is_server(at, self))
-        })
+        self.above(pid, 0).any(|at| self.is_server(at))
     }
 
     /// Every keeper's session on this computer.
@@ -583,25 +651,60 @@ fn only<T>(all: &[(T, Way)], named: &impl Fn(&T) -> bool) -> Option<usize> {
 }
 
 /// What is typed to be in the session `kept` again, where `command` led into it. A command of
-/// somebody's own (`work api`), and one that attaches or takes the session over, is right as it
-/// is; one that would make another session is not.
+/// somebody's own (`work api`), and one that names the session, is right as it is.
 pub(super) fn way_back(command: &str, kept: &Kept) -> String {
     let words: Vec<&str> = command.split_whitespace().collect();
+    let (values, words) = words.split_at(values_before(&words));
     let simple = !command.contains([';', '&', '|', '(', '`', '$', '<', '>', '\n']);
-    let makes_one = words.split_first().is_some_and(|(program, words)| {
-        keeper_called(program)
-            .is_some_and(|keeper| keeper.name() == kept.by && keeper.makes_one(words))
+    let own = words.split_first().filter(|_| simple);
+    let instead = own.and_then(|(program, words)| {
+        let keeper = keeper_called(program).filter(|keeper| keeper.name() == kept.by)?;
+        keeper.instead(words, kept)
     });
-    match simple && makes_one {
-        true => kept.back.clone(),
-        false => command.to_owned(),
-    }
+    let Some(instead) = instead else {
+        return command.to_owned();
+    };
+    // Of a secret among the values it is only known here that there is one.
+    let known = values.iter().copied().filter(|value| !value.contains("**"));
+    known
+        .chain([instead.as_str()])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a command of a keeper leads into another session each time it is typed.
+pub(super) fn leads_elsewhere(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let Some((program, words)) = words[values_before(&words)..].split_first() else {
+        return false;
+    };
+    let any = Kept {
+        by: "",
+        name: String::new(),
+        back: String::new(),
+        server: None,
+    };
+    keeper_called(program).is_some_and(|keeper| keeper.instead(words, &any).is_some())
 }
 
 /// Whether a command starts one of the keepers itself.
 pub(super) fn is_keepers(command: &str) -> bool {
-    let program = command.split_whitespace().next();
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let program = words.get(values_before(&words));
     program.is_some_and(|program| keeper_called(program).is_some())
+}
+
+/// How many words `NAME=value` stand in front of the program.
+fn values_before(words: &[&str]) -> usize {
+    let is_value = |word: &&&str| {
+        let name = word.split_once('=').map(|(name, _)| name);
+        name.is_some_and(|name| {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    words.iter().take_while(is_value).count()
 }
 
 /// A word for a shell.

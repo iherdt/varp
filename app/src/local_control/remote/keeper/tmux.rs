@@ -8,12 +8,12 @@ use super::{Client, Keeper, Kept, Look, Shows, View, called, quoted, typed};
 pub(super) struct Tmux;
 
 /// Of each client: its terminal, the first process of the pane it shows, the server's process, the
-/// session, and the title of the pane, last as it may hold anything. Then the first process of
-/// every pane.
+/// session's id and name, and the title of the pane, last as it may hold anything. Then the first
+/// process of every pane.
 const CLIENTS_AND_PANES: [&str; 8] = [
     "list-clients",
     "-F",
-    "c\t#{client_tty}\t#{pane_pid}\t#{pid}\t#{session_name}\t#{pane_title}",
+    "c\t#{client_tty}\t#{pane_pid}\t#{pid}\t#{session_id}\t#{session_name}\t#{pane_title}",
     ";",
     "list-panes",
     "-a",
@@ -25,6 +25,7 @@ const CLIENTS_AND_PANES: [&str; 8] = [
 struct Row {
     pane: u32,
     server: Option<u32>,
+    id: String,
     session: String,
     title: String,
 }
@@ -33,13 +34,14 @@ struct Row {
 /// such) or on another one is not what the pane shows.
 fn row(listing: &str, terminal: &str) -> Option<Row> {
     listing.lines().find_map(|line| {
-        let mut parts = line.strip_prefix("c\t")?.splitn(5, '\t');
+        let mut parts = line.strip_prefix("c\t")?.splitn(6, '\t');
         if parts.next()?.trim_start_matches("/dev/") != terminal {
             return None;
         }
         Some(Row {
             pane: parts.next()?.parse().ok()?,
             server: parts.next()?.parse().ok(),
+            id: parts.next()?.to_owned(),
             session: parts.next()?.to_owned(),
             title: parts.next().unwrap_or_default().trim().to_owned(),
         })
@@ -63,11 +65,20 @@ impl Tmux {
         }
     }
 
-    fn kept(program: &str, server: &[String], pid: Option<u32>, session: &str) -> Kept {
+    fn kept(program: &str, server: &[String], pid: Option<u32>, id: &str, session: &str) -> Kept {
         let mut back = vec![program.to_owned()];
         back.extend(server.iter().map(|word| quoted(word)));
         // "-t=NAME" is that very name, and one word for every shell ("-t =NAME" is not, for zsh).
-        back.extend(["attach".to_owned(), format!("-t={}", quoted(session))]);
+        // What follows a colon is a window and what follows a dot a pane, unless a colon at the end
+        // says where the name ends. A name with a colon in it cannot be written at all, and "$5"
+        // is always the session of that id.
+        let has_no_name = session.contains(':') || session.starts_with('$');
+        let target = match (has_no_name, session.contains('.')) {
+            (true, _) => format!("-t {}", quoted(id)),
+            (false, true) => format!("-t={}", quoted(&format!("{session}:"))),
+            (false, false) => format!("-t={}", quoted(session)),
+        };
+        back.extend(["attach".to_owned(), target]);
         Kept {
             by: "tmux",
             name: session.to_owned(),
@@ -118,7 +129,13 @@ impl Keeper for Tmux {
             .filter(is_popup);
         let windows: Vec<u32> = std::iter::once(found.pane).chain(popups).collect();
         Some(View {
-            kept: Self::kept(typed(client), &named, found.server, &found.session),
+            kept: Self::kept(
+                typed(client),
+                &named,
+                found.server,
+                &found.id,
+                &found.session,
+            ),
             shows: match windows.as_slice() {
                 [pane] => Shows::Window(*pane),
                 _ => Shows::OneOf(windows),
@@ -136,30 +153,43 @@ impl Keeper for Tmux {
     }
 
     fn sessions(&self, server: u32, look: &Look) -> Vec<Kept> {
-        let ask = Self::at(server, &["list-sessions", "-F", "#{session_name}"], look);
+        let question = ["list-sessions", "-F", "#{session_id}\t#{session_name}"];
+        let ask = Self::at(server, &question, look);
         let names = ask.and_then(|ask| look.ask(ask)).unwrap_or_default();
         let program = called(server, "tmux", look);
         let leads = look.address_of(server).map(|socket| leads_to(&socket));
         let leads = leads.unwrap_or_default();
-        let kept = |name| Self::kept(&program, &leads, Some(server), name);
         names
             .lines()
-            .filter(|name| !name.is_empty())
-            .map(kept)
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(id, name)| Self::kept(&program, &leads, Some(server), id, name))
             .collect()
     }
 
-    fn makes_one(&self, words: &[&str]) -> bool {
+    fn instead(&self, words: &[&str], kept: &Kept) -> Option<String> {
         let Some((command, options)) = command_of(words) else {
-            return true;
+            return Some(kept.back.clone());
         };
         // Every command may be shortened.
-        let is_new = command.len() > 2 && "new-session".starts_with(command);
-        let or_attach = |word: &&str| {
-            word.strip_prefix('-')
-                .is_some_and(|flags| !flags.starts_with('-') && flags.contains('A'))
-        };
-        is_new && !options.iter().any(or_attach)
+        if command.len() > 2 && "new-session".starts_with(command) {
+            let or_attach = |word: &&str| {
+                word.strip_prefix('-')
+                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('A'))
+            };
+            let makes_one = !options.iter().any(or_attach);
+            return makes_one.then(|| kept.back.clone());
+        }
+        if !"attach-session".starts_with(command) {
+            return None;
+        }
+        // Without a name it takes the session that was used last.
+        let options = options_of_attach(options)?;
+        let words = [kept.back.as_str(), options.as_str()];
+        Some(words.join(" ").trim_end().to_owned())
+    }
+
+    fn can_be_left(&self) -> bool {
+        true
     }
 
     fn leave(&self, client: &Client, view: &View, look: &Look) -> Option<Ask> {
@@ -197,6 +227,34 @@ fn leads_to(socket: &Path) -> Vec<String> {
         (true, Some(name)) => vec!["-L".to_owned(), name.to_owned()],
         _ => vec!["-S".to_owned(), socket.to_string_lossy().into_owned()],
     }
+}
+
+/// The options of `attach`, but for a folder. `None` when they name a session.
+fn options_of_attach(words: &[&str]) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let flags = word.strip_prefix('-')?;
+        if let Some(at) = flags.find(['t', 'c', 'f']) {
+            let (plain, last) = flags.split_at(at);
+            if last.starts_with('t') {
+                return None;
+            }
+            let value = match &last[1..] {
+                "" => *words.next()?,
+                value => value,
+            };
+            if !plain.is_empty() {
+                kept.push(format!("-{plain}"));
+            }
+            if last.starts_with('f') {
+                kept.push(format!("-f {value}"));
+            }
+        } else {
+            kept.push((*word).to_owned());
+        }
+    }
+    Some(kept.join(" "))
 }
 
 /// How many words an option in front of tmux's command takes.
@@ -264,9 +322,24 @@ mod tests {
     }
 
     #[test]
-    fn a_command_that_makes_a_session_each_time() {
-        let makes =
-            |line: &str| Tmux.makes_one(&line.split_whitespace().skip(1).collect::<Vec<_>>());
+    fn a_session_by_its_name() {
+        let back = |name: &str| Tmux::kept("tmux", &[], None, "$4", name).back;
+        assert_eq!(back("api"), "tmux attach -t=api");
+        assert_eq!(back("my work"), "tmux attach -t='my work'");
+        // A pane "ai" of a session "11x" would be looked for, and a window "b" of "a".
+        assert_eq!(back("11x.ai"), "tmux attach -t=11x.ai:");
+        assert_eq!(back("a:b"), "tmux attach -t '$4'");
+        assert_eq!(back("$5"), "tmux attach -t '$4'");
+    }
+
+    #[test]
+    fn what_is_typed_instead() {
+        let kept = Tmux::kept("tmux", &[], None, "$4", "api");
+        let instead = |line: &str| {
+            let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+            Tmux.instead(&words, &kept)
+        };
+        // Each of these makes another session the next time.
         for line in [
             "tmux",
             "tmux -L x",
@@ -274,17 +347,28 @@ mod tests {
             "tmux -u new-session -s x",
             "tmux new-s -d",
         ] {
-            assert!(makes(line), "{line}");
+            assert_eq!(
+                instead(line).as_deref(),
+                Some("tmux attach -t=api"),
+                "{line}"
+            );
         }
         for line in [
-            "tmux attach",
             "tmux a -t x",
+            "tmux attach -dtx",
             "tmux new -A -s x",
             "tmux new -As x",
             "tmux ls",
-            "tmux -L x attach -d",
         ] {
-            assert!(!makes(line), "{line}");
+            assert_eq!(instead(line), None, "{line}");
         }
+        // These take the one that was used last. How they attach stays.
+        let with = |options: &str| Some(format!("tmux attach -t=api{options}"));
+        assert_eq!(instead("tmux attach"), with(""));
+        assert_eq!(instead("tmux -L x a -d"), with(" -d"));
+        assert_eq!(
+            instead("tmux at -dr -c /tmp -f read-only"),
+            with(" -dr -f read-only")
+        );
     }
 }

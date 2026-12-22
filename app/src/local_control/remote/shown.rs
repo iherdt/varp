@@ -36,6 +36,8 @@ struct Shown {
     /// The id of the terminal, and what started the program, as the pane shows it.
     terminal: String,
     command: String,
+    /// A secret in it is hidden.
+    hidden: bool,
 }
 
 /// The terminals of this computer.
@@ -43,17 +45,28 @@ struct Shown {
 pub(crate) struct Panes {
     /// In which a program runs.
     busy: Vec<Shown>,
-    /// At their prompt: the id of the terminal, and the name that somebody gave its tab.
-    free: Vec<(String, Option<String>)>,
+    /// At their prompt.
+    free: Vec<memory::Pane>,
 }
 
-impl Panes {
-    /// Whether tmux, screen or the like was started in one of them by its own name.
-    pub(crate) fn have_a_keeper(&self) -> bool {
-        self.busy
-            .iter()
-            .any(|pane| keeper::is_keepers(&pane.command))
-    }
+/// Whether tmux, screen or the like was started in some pane by its own name. Asked often: the
+/// screens are not read for it.
+pub(crate) fn somebody_runs_a_keeper(ctx: &AppContext) -> bool {
+    let windows = ctx.window_ids().collect::<Vec<_>>();
+    let workspaces = windows
+        .into_iter()
+        .filter_map(|id| ctx.views_of_type::<Workspace>(id)?.into_iter().next());
+    workspaces.into_iter().any(|workspace| {
+        workspace.as_ref(ctx).tabs.iter().any(|tab| {
+            let pane_group = tab.pane_group.as_ref(ctx);
+            pane_group.visible_pane_ids().into_iter().any(|pane_id| {
+                pane_group
+                    .terminal_view_from_pane_id(pane_id, ctx)
+                    .and_then(|view| state::running_command(&view.as_ref(ctx).model.lock()))
+                    .is_some_and(|(command, _)| keeper::is_keepers(&command))
+            })
+        })
+    })
 }
 
 /// Every terminal there is. Cheap: it reads what the app holds.
@@ -76,11 +89,19 @@ pub(crate) fn panes(ctx: &AppContext) -> Panes {
                     };
                     let terminal = terminal_view.id().to_string();
                     let terminal_view = terminal_view.as_ref(ctx);
-                    let busy = terminal_view.is_long_running();
+                    let busy = state::is_busy(terminal_view);
                     let model = terminal_view.model.lock();
-                    // A shell may start tmux by itself and never come to its prompt.
-                    if !busy && !model.is_alt_screen_active() {
-                        found.free.push((terminal, pane_group.given_name(ctx)));
+                    if !busy {
+                        let does = memory::Does::Waits {
+                            name: pane_group.given_name(ctx),
+                            last: state::last_command(&model).map(|last| last.about_sessions()),
+                        };
+                        let tab = tab.pane_group.id().to_string();
+                        found.free.push(memory::Pane {
+                            terminal,
+                            tab,
+                            does,
+                        });
                         continue;
                     }
                     let command = state::running_command(&model);
@@ -91,6 +112,7 @@ pub(crate) fn panes(ctx: &AppContext) -> Panes {
                         rows: mirror::screen_rows(&model),
                         title: model.terminal_title().unwrap_or_default(),
                         terminal,
+                        hidden: command.as_ref().is_some_and(|(_, hidden)| *hidden),
                         command: command.map(|(shown, _)| shown).unwrap_or_default(),
                     });
                 }
@@ -249,8 +271,20 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
     for pane in panes.busy {
         let seen = Seen::on(&pane.title, &pane.rows);
         let kept = pane.shell.and_then(|shell| look.kept_in(shell, &seen));
-        let command = pane.command.clone();
-        in_sessions.push((pane.terminal.clone(), memory::Pane::Busy { command, kept }));
+        let silent = match (&kept, pane.shell) {
+            (None, Some(shell)) => look.silent_in(shell, &seen),
+            _ => None,
+        };
+        in_sessions.push(memory::Pane {
+            terminal: pane.terminal.clone(),
+            tab: pane.tab.clone(),
+            does: memory::Does::Runs {
+                command: pane.command.clone(),
+                hidden: pane.hidden,
+                kept,
+                silent,
+            },
+        });
         if let Some(report) = live::in_pane(&look, pane.shell, &seen, &reports) {
             let mut place = place(pane.tab, pane.pane, report.listed());
             place.chat = report.chat();
@@ -290,8 +324,7 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
             restarts: record.job.is_none(),
         });
     }
-    let free = panes.free.into_iter();
-    in_sessions.extend(free.map(|(pane, name)| (pane, memory::Pane::Free { name })));
+    in_sessions.extend(panes.free);
     memory::saw(&look, in_sessions);
     found.extend(codex_places(codex));
     let named = match wanted.named {
