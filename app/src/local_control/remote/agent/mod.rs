@@ -100,6 +100,10 @@ pub(super) struct Session {
     pub cwd: String,
     /// It runs on the machine the pane is connected to, not on this Mac.
     pub far: bool,
+    /// Another number each time it is started: what holds "for this session
+    /// only" ends with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
