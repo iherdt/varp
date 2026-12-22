@@ -6020,3 +6020,93 @@ fn test_vertical_tabs_arranged_by_session_status() {
         });
     });
 }
+
+/// Fork (remote bridge): `window.merge`.
+#[test]
+fn test_remote_merge_of_windows() {
+    let _grouped_tabs_guard = FeatureFlag::GroupedTabs.override_enabled(true);
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let (one, two) = (mock_workspace(&mut app), mock_workspace(&mut app));
+        let fill = |app: &mut App, workspace: &ViewHandle<Workspace>, names: &[(&str, Option<&str>)]| {
+            workspace.update(app, |workspace, ctx| {
+                while workspace.tabs.len() < names.len() {
+                    workspace.add_terminal_tab(false, ctx);
+                }
+                let mut groups: Vec<(String, crate::workspace::tab_group::TabGroupId)> = Vec::new();
+                for (index, (name, group)) in names.iter().enumerate() {
+                    workspace.tabs[index].pane_group.update(ctx, |tab, _| {
+                        tab.set_custom_title_only(Some((*name).to_owned()))
+                    });
+                    let Some(group) = group else { continue };
+                    let known = groups.iter().find(|(known, _)| known == group).map(|(_, id)| *id);
+                    let id = known.unwrap_or_else(|| {
+                        let mut new = crate::workspace::tab_group::TabGroup::new();
+                        new.name = Some((*group).to_owned());
+                        let id = new.id;
+                        workspace.tab_groups.insert(id, new);
+                        groups.push(((*group).to_owned(), id));
+                        id
+                    });
+                    workspace.tabs[index].group_id = Some(id);
+                }
+                workspace.activate_tab_internal(1, ctx);
+            });
+        };
+        fill(&mut app, &one, &[("SETUP", Some("Work")), ("HSBC", Some("Work")), ("loose", None)]);
+        fill(&mut app, &two, &[("live", None), ("RING", Some("Work")), ("Fable", Some("Own"))]);
+        let row = |app: &App, workspace: &ViewHandle<Workspace>| {
+            workspace.read(app, |workspace, ctx| {
+                workspace
+                    .tabs
+                    .iter()
+                    .map(|tab| {
+                        let name = tab.pane_group.as_ref(ctx).custom_title(ctx).unwrap_or_default();
+                        let group = tab
+                            .group_id
+                            .and_then(|id| workspace.tab_groups[&id].name.clone())
+                            .unwrap_or_default();
+                        format!("{name}/{group}")
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let (from, to) = app.read(|ctx| (two.window_id(ctx), one.window_id(ctx)));
+        app.update(|ctx| {
+            let tabs = two.update(ctx, |workspace, ctx| workspace.remote_give_away_tabs(ctx));
+            for tab in &tabs {
+                ctx.transfer_view_tree_to_window(tab.view(), from, to);
+            }
+            one.update(ctx, |workspace, ctx| workspace.remote_take_over_tabs(tabs, ctx));
+        });
+        // Its group is here already: it joins it. The other brings its group.
+        assert_eq!(
+            row(&app, &one),
+            ["SETUP/Work", "HSBC/Work", "RING/Work", "loose/", "live/", "Fable/Own"]
+        );
+        let front = |app: &App| one.read(app, |workspace, ctx| {
+            workspace.tabs[workspace.active_tab_index].pane_group.as_ref(ctx).custom_title(ctx)
+        });
+        assert_eq!(front(&app).as_deref(), Some("HSBC"));
+
+        // "SETUP" waits for what runs in "live": that one gets its place and group.
+        let id = |app: &App, name: &str| one.read(app, |workspace, ctx| {
+            workspace
+                .tabs
+                .iter()
+                .find(|tab| tab.pane_group.as_ref(ctx).custom_title(ctx).as_deref() == Some(name))
+                .map(|tab| tab.pane_group.id().to_string())
+                .unwrap()
+        });
+        let pairs = [
+            (id(&app, "SETUP"), id(&app, "live")),
+            (id(&app, "HSBC"), id(&app, "live")),
+        ];
+        let closed = one.update(&mut app, |workspace, ctx| {
+            workspace.remote_replace_waiting_tabs(&pairs, ctx)
+        });
+        assert_eq!(closed, 2);
+        assert_eq!(row(&app, &one), ["live/Work", "RING/Work", "loose/", "Fable/Own"]);
+        assert_eq!(front(&app).as_deref(), Some("live"));
+    });
+}
