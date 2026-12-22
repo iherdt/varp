@@ -13,14 +13,14 @@
 //! What is done outside the pane is done by small scripts, the same ones on this computer and on
 //! the one the pane is connected to. No single quote may stand in them (see `far::ssh_with`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::super::super::keeper::Look;
-use super::super::super::keeper::screen::{Window, window_of};
+use super::super::super::keeper::screen::{Window, is_crowded, window_of};
 use super::super::super::sessions::Record;
 use super::super::super::{OpError, far, transcript};
 use super::super::screen::{Pane, Question, Screen};
@@ -136,16 +136,21 @@ const HOLD_WINDOW: &str = r##"
 "##;
 
 /// [`AGAIN`] in a window of screen. It is not told another command, so it is closed, and one with
-/// the same number takes its place. Meanwhile a third one keeps the session. It all goes in one
-/// message, which screen does in one go.
+/// the same number takes its place. Meanwhile a third one keeps the session. That goes in one
+/// message, which screen does in one go. The third one is closed by its name, on its own: a `kill`
+/// for whatever is in front would hit the new program when it is not there. The dead window of a
+/// program that does not start stays, and the session with it, until it is given up.
 const IN_SCREEN: &str = r##"
+        say() { SCREENDIR="@SDIR@" "@SCREEN@" -S "@SNAME@" "$@" > /dev/null 2>&1; };
+    as_before() { say -X zombie @ZOMBIE@; };
     i=0; while kill -0 @ROOT@ 2>/dev/null && [ $i -lt 75 ]; do i=$((i+1)); sleep 0.2; done;
-    back || SCREENDIR="@SDIR@" "@SCREEN@" -S "@SNAME@" -p @N@ -X eval
-        "screen -t varp-hold /bin/sleep 9" "select @N@" "kill" "chdir \"@CWD@\""
-        "screen -t claude @N@ @COMMAND@" "select varp-hold" "kill" "select @N@"
-        "chdir \"@STARTS@\"" "zombie @ZOMBIE@" > /dev/null 2>&1;
+    back && { as_before; exit 0; };
+    say -p @N@ -X eval
+        "screen -t varp-hold /bin/sleep 20" "select @N@" "kill" "chdir \"@CWD@\""
+        "screen -t claude @N@ @COMMAND@" "chdir \"@STARTS@\"";
+    say -p varp-hold -X kill;
     i=0;
-    while [ $i -lt 300 ]; do back && exit 0; i=$((i+1)); sleep 0.3; done;
+    while [ $i -lt 300 ]; do back && { as_before; exit 0; }; i=$((i+1)); sleep 0.3; done;
     echo silent
 "##;
 /// What Apple's screen takes in one message is cut off beyond this.
@@ -186,13 +191,15 @@ const READY_WITHIN: Duration = Duration::from_secs(60);
 const TOLD_WITHIN: Duration = Duration::from_secs(8);
 
 /// What a client asked for along with it.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(in super::super) struct Wish {
     /// What runs in the background is stopped. Otherwise a session with such work is left alone.
     pub stop_tasks: bool,
     /// One of all sessions there are, not picked by hand: one on a model of its own is left alone.
     /// It would read its whole conversation anew on this computer, which can take very long.
     pub one_of_all: bool,
+    /// What was typed in the pane to start what runs there, and whether a secret in it is hidden.
+    pub typed: Option<(String, bool)>,
 }
 
 /// The computer the session runs on.
@@ -248,6 +255,10 @@ struct Stands {
     path: String,
     /// The window of screen that the program was started in.
     window: Option<Window>,
+    /// It runs in a screen with more windows than its own, or one that is shown in two places.
+    crowded: bool,
+    /// What was typed at the pane's own prompt, and whether a secret in it is hidden.
+    typed: Option<(String, bool)>,
 }
 
 impl Stands {
@@ -347,13 +358,25 @@ fn way(stands: &Stands, id: &str, name: &str, now: &Settings) -> Result<Way, Str
     // a prompt since (`exec zsh`, or a shell that tmux is told to start), and that command would
     // bring back the shell alone.
     if is_shell_at_prompt(&stands.above) {
-        return resume_command(&stands.args, id, now).map(Way::Typed);
+        // The person's own words count only for a pane whose program is this one.
+        let typed = stands
+            .typed
+            .as_ref()
+            .filter(|(typed, _)| is_claude_itself(typed));
+        let front = match typed {
+            Some((typed, hidden)) => values_in_front(typed, *hidden)?,
+            None => String::new(),
+        };
+        let command = resume_command(&stands.args, id, now)?;
+        return Ok(Way::Typed(front + &command));
     }
     // As tmux prints it: in double quotes when it has blanks.
     let start = stands.start.trim().trim_matches('"');
     if stands.tmux.is_some() && !start.is_empty() {
         if is_claude_itself(start) {
-            return resume_command(&stands.args, id, now).map(Way::Command);
+            let front = values_in_front(start, false)?;
+            let command = resume_command(&stands.args, id, now)?;
+            return Ok(Way::Command(front + &command));
         }
         return match conversation_of(&stands.args) {
             // It has resumed this conversation before.
@@ -366,6 +389,9 @@ fn way(stands: &Stands, id: &str, name: &str, now: &Settings) -> Result<Way, Str
                     .to_owned(),
             ),
         };
+    }
+    if stands.crowded {
+        return Err("its screen has other windows, or is shown in two places".to_owned());
     }
     if let Some(window) = &stands.window {
         // No shell reads it there.
@@ -404,13 +430,33 @@ fn message_for(
     Ok(values)
 }
 
-/// `claude`, with options or without, and nothing after it.
+/// `claude`, with options or without, and nothing after it but another try of the same:
+/// `claude --continue || claude`.
 fn is_claude_itself(command: &str) -> bool {
-    !command.contains([';', '&', '|', '(', '`', '$', '<', '>'])
-        && command
-            .split_whitespace()
-            .find(|word| !word.contains('=') && *word != "exec" && *word != "env")
-            .is_some_and(is_claude)
+    command.split("||").all(|command| {
+        !command.contains([';', '&', '|', '(', '`', '$', '<', '>'])
+            && command
+                .split_whitespace()
+                .find(|word| !word.contains('=') && *word != "exec" && *word != "env")
+                .is_some_and(is_claude)
+    })
+}
+
+/// `CLAUDE_CONFIG_DIR=... ` in front of `claude`: without it, it would look for the conversation
+/// somewhere else. An error when that cannot be typed again as it was.
+fn values_in_front(command: &str, hidden: bool) -> Result<String, String> {
+    let words = command.split_whitespace();
+    let words = words.filter(|word| !matches!(*word, "exec" | "env"));
+    let values: Vec<&str> = words.take_while(|word| !is_claude(word)).collect();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@:,=~".contains(c);
+    let fits = !hidden && values.iter().all(|value| value.chars().all(plain));
+    match (values.is_empty(), fits) {
+        (true, _) => Ok(String::new()),
+        (false, true) => Ok(values.join(" ") + " "),
+        (false, false) => {
+            Err("it was started with a variable in front, which Varp cannot repeat".to_owned())
+        }
+    }
 }
 
 fn is_claude(word: &str) -> bool {
@@ -448,7 +494,8 @@ fn conversation_of(args: &str) -> Option<(&'static str, &str)> {
     found
 }
 
-/// A shell that a person types into: started without anything to run.
+/// A shell that a person types into: started without anything to run. (Varp starts fish as `fish -f
+/// no-mark-prompt --login --init-command ...`, which only prepares it.)
 fn is_shell_at_prompt(command: &str) -> bool {
     let mut words = command.split_whitespace();
     let shell = words
@@ -460,13 +507,23 @@ fn is_shell_at_prompt(command: &str) -> bool {
     ) {
         return false;
     }
+    let is_fish = shell == Some("fish");
     while let Some(word) = words.next() {
         match word.strip_prefix("--") {
+            Some(option) if option.starts_with("command") => return false,
+            // What it runs first may have any words: nothing after them can be told.
+            Some(option) if is_fish && option.starts_with("init-command") => return true,
             // `--norc`, `--login`
             Some(option) => {
                 if matches!(option, "rcfile" | "init-file") {
                     words.next();
                 }
+            }
+            None if is_fish && matches!(word, "-f" | "-C") => {
+                if word == "-C" {
+                    return true;
+                }
+                words.next();
             }
             // `-c`, also among others: `-ic`
             None if word.starts_with('-') && !word.contains('c') => {}
@@ -669,6 +726,15 @@ pub(in super::super) async fn restart(
         let why = "Claude Code runs it in the background, and takes it to a new version by itself";
         return Err(OpError::new("unsupported", why));
     }
+    if matches!(machine, Machine::Here(_))
+        && !record.cwd.is_empty()
+        && !Path::new(&record.cwd).is_dir()
+    {
+        return Err(OpError::new(
+            "unsupported",
+            "its folder is not there any more",
+        ));
+    }
     let before = settings(found).await;
     if wish.one_of_all
         && before
@@ -698,9 +764,13 @@ pub(in super::super) async fn restart(
     let mut stands = Stands::read(&printed).ok_or_else(gone)?;
     if matches!(machine, Machine::Here(_)) {
         let pid = record.pid;
-        let window = tokio::task::spawn_blocking(move || window_of(pid, &Look::here()?));
-        stands.window = window.await.ok().flatten();
+        let window = tokio::task::spawn_blocking(move || {
+            let look = Look::here()?;
+            Some((window_of(pid, &look), is_crowded(pid, &look)))
+        });
+        (stands.window, stands.crowded) = window.await.ok().flatten().unwrap_or_default();
     }
+    stands.typed = wish.typed.clone();
     if stands.other.is_some() {
         return Err(OpError::new(
             "unsupported",
@@ -711,6 +781,11 @@ pub(in super::super) async fn restart(
         .map_err(|why| OpError::new("unsupported", why))?;
     let (root, parent) = (stands.root.to_string(), stands.parent.to_string());
     let (binary, socket) = stands.tmux.clone().unwrap_or_default();
+    // Nothing gives a program in a window of screen the variables that this one had.
+    if matches!(way, Way::InWindow(..)) && record.config.is_some() {
+        let why = "it runs in screen with a configuration folder of its own";
+        return Err(OpError::new("unsupported", why));
+    }
     let window = match &way {
         Way::InWindow(command, window) => Some(message_for(command, window, &record.cwd)?),
         _ => None,

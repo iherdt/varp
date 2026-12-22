@@ -374,6 +374,35 @@ pub(in super::super) fn window_of(pid: u32, look: &Look) -> Option<Window> {
     })
 }
 
+/// Whether the screen that `pid` runs in has more windows than one, or more than one client. To
+/// start a program again there means to close its window: only where that is all there is, nobody
+/// else's can be meant.
+pub(in super::super) fn is_crowded(pid: u32, look: &Look) -> bool {
+    let is_server =
+        |at: &u32| look.is_program(*at, Screen.programs()) && Screen.is_server(*at, look);
+    let Some(server) = look.above(pid, 0).find(is_server) else {
+        return false;
+    };
+    let windows = look.children(server).iter();
+    let windows = windows.filter(|at| look.terminal(**at).is_some()).count();
+    let clients = look.processes.keys().filter(|at| {
+        let Some(terminal) = look.terminal(**at) else {
+            return false;
+        };
+        look.is_program(**at, Screen.programs())
+            && look.server_of(
+                &Screen,
+                &Client {
+                    pid: **at,
+                    terminal: terminal.to_owned(),
+                    args: "".into(),
+                    seen: super::Seen::default(),
+                },
+            ) == Some(server)
+    });
+    windows > 1 || clients.count() > 1
+}
+
 /// The file with the person's settings: `-c FILE`, else what a variable says; `None` for the usual
 /// one.
 fn settings(server: u32, look: &Look) -> Option<String> {
