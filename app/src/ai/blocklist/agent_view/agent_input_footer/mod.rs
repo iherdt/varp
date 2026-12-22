@@ -154,6 +154,10 @@ enum PluginChipKind {
     Update,
 }
 
+/// Varp does not offer Warp's own plugins for the agents: what they would report (what an agent is
+/// doing, what it asks) Varp reads from the agents themselves.
+const OFFERS_WARPS_PLUGINS: bool = false;
+
 impl From<PluginChipKind> for PluginChipTelemetryKind {
     fn from(kind: PluginChipKind) -> Self {
         match kind {
@@ -1218,7 +1222,8 @@ impl AgentInputFooter {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            if self.plugin_operation_in_progress
+            if !OFFERS_WARPS_PLUGINS
+                || self.plugin_operation_in_progress
                 || self.terminal_model.lock().is_shared_ambient_agent_session()
                 || !FeatureFlag::HOANotifications.is_enabled()
             {
