@@ -111,6 +111,7 @@ fn window(starts_in: &str) -> Window {
         root: 31,
         starts_in: starts_in.to_owned(),
         zombie: String::new(),
+        given: false,
     }
 }
 
