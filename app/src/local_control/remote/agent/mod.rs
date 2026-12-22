@@ -27,6 +27,7 @@ pub(super) mod addon;
 mod claude;
 pub(super) mod codex;
 pub(super) mod live;
+pub(super) mod many;
 mod opencode;
 pub(crate) mod reports;
 mod screen;
@@ -436,6 +437,16 @@ impl Drop for AtWork {
     }
 }
 
+/// The session in the pane, by the id clients know it by; `None` when there is none, or it is
+/// not known which.
+fn session_of(found: &Found) -> Option<String> {
+    match found.as_ref()? {
+        InTab::Claude(found) => Some(found.session().to_owned()),
+        InTab::Codex(found) => found.session().map(str::to_owned),
+        InTab::Live(report) => Some(report.session()),
+    }
+}
+
 /// `agent.do`: asks the agent in a pane for something, with its own keys or
 /// through its server. The answer comes when it is done.
 pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
@@ -445,7 +456,36 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
     let confirm = args.get("confirm").and_then(Value::as_bool) == Some(true);
     let _at_work = AtWork::begin(key)
         .ok_or_else(|| OpError::new("busy", "something is still being done in this pane"))?;
-    match find(&pane, &spawner).await? {
+    let found = find(&pane, &spawner).await?;
+    let session = session_of(&found);
+    // Only the session that was picked: by its turn another may be in the pane (`many`).
+    if let Some(expected) = args.get("expect").and_then(Value::as_str) {
+        match session.as_deref() {
+            Some(session) if session == expected => {}
+            Some(_) => {
+                return Err(OpError::new("stale", "that session is no longer in this tab"));
+            }
+            // It ended, or its computer does not answer, or a question stands where its name was.
+            None => {
+                return Err(OpError::new(
+                    "unavailable",
+                    "Left alone, its session was not found just now",
+                ));
+            }
+        }
+    }
+    // A session may be shown in two tabs, and be asked under its tab or its pane: a command is
+    // typed into it by one at a time.
+    let _same_session = match (&task, session) {
+        (
+            screen::Task::Restart { .. } | screen::Task::Model(_) | screen::Task::Effort(_),
+            Some(session),
+        ) => Some(AtWork::begin(format!("session:{session}")).ok_or_else(|| {
+            OpError::new("busy", "something is still being done with this session")
+        })?),
+        _ => None,
+    };
+    match found {
         Some(InTab::Codex(mut found)) => found.run(task).await?,
         Some(InTab::Live(report)) => report.run(task).await?,
         Some(InTab::Claude(found)) if matches!(task, screen::Task::Restart { .. }) => {

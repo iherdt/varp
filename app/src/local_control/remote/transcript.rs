@@ -9,12 +9,14 @@
 //! Items, as JSON objects:
 //!
 //! ```text
-//! {"t":"user","id":..,"text":..,"images":n}   what the person sent
+//! {"t":"user","id":..,"text":..,"images":n,"sizes":[[w,h],null]}
+//!     what the person sent
 //! {"t":"text","id":..,"text":..}              the agent's words (Markdown)
 //!     (`user`, `text` and `note` also carry `at`, the time of their record,
 //!     when the file has one)
 //! {"t":"tool","id":..,"name":..,"label":..}   a step the agent takes
 //! {"t":"done","id":..,"error":bool}           that step has ended
+//!     (with `images` and `sizes` when it looked at pictures)
 //! {"t":"note","id":..,"text":..}              a line about the session
 //! {"t":"meta","model":..,"effort":..,"tokens":n}
 //! {"t":"rewind","id":..,"after":..}           the conversation went back
@@ -739,16 +741,17 @@ impl Reader {
                         });
                         // A file that was read as a picture, or a screenshot:
                         // `chat.picture` gives them.
-                        let images = super::pictures::images(&block["content"]).count();
-                        if images > 0 {
-                            done["images"] = json!(images);
+                        let sizes = super::pictures::sizes(&block["content"]);
+                        if !sizes.is_empty() {
+                            done["images"] = json!(sizes.len());
+                            done["sizes"] = json!(sizes);
                         }
                         found.push(done);
                     }
                     _ => {}
                 }
             }
-            found.extend(user_text(id, &texts.join("\n\n"), images));
+            found.extend(sized(user_text(id, &texts.join("\n\n"), images), content));
             return found;
         }
         for (index, block) in content
@@ -860,7 +863,15 @@ fn queued(entry: &Value) -> Vec<Value> {
             _ => {}
         }
     }
-    user_text(id, &texts.join("\n\n"), images)
+    sized(user_text(id, &texts.join("\n\n"), images), prompt)
+}
+
+/// An item that says how many pictures it has says also how large they are.
+fn sized(mut items: Vec<Value>, blocks: &Value) -> Vec<Value> {
+    for item in items.iter_mut().filter(|item| item["images"].is_u64()) {
+        item["sizes"] = json!(super::pictures::sizes(blocks));
+    }
+    items
 }
 
 /// What the person typed, without what Claude Code wraps around it.
@@ -1225,7 +1236,7 @@ mod tests {
             items(&mut reader, mixed),
             vec![
                 json!({"t": "done", "id": "t1", "error": true}),
-                json!({"t": "user", "id": "u1", "text": "look at this", "images": 1}),
+                json!({"t": "user", "id": "u1", "text": "look at this", "images": 1, "sizes": [null]}),
             ]
         );
         let mut side = user(json!("from a helper agent"));
@@ -1247,7 +1258,9 @@ mod tests {
                     "prompt"
                 )
             ),
-            vec![json!({"t": "user", "id": "q1", "text": "and this", "images": 1})]
+            vec![
+                json!({"t": "user", "id": "q1", "text": "and this", "images": 1, "sizes": [null]})
+            ]
         );
         assert!(items(&mut reader, sent_meanwhile(json!("ls"), "bash")).is_empty());
         assert!(
