@@ -167,6 +167,39 @@ def rename_in_body(body, raw):
     return "".join(parts)
 
 
+# Links to Warp's documentation lead to Varp's page on the same subject, or to its first page. The
+# longest beginning counts.
+DOCS_LINK = re.compile(r"https?://docs\.warp\.dev(?P<path>[^\s\"')>\\]*)")
+DOCS = "https://getvarp.app/docs/"
+DOCS_PAGES = {
+    "terminal/sessions/launch-configurations": "desktop/layouts/",
+    "terminal/sessions/session-restoration": "desktop/on-startup/",
+    "terminal/warpify": "desktop/ssh-and-subshells/",
+    "terminal/more-features/notifications": "phone/notifications/",
+    "terminal/more-features/text-selection": "desktop/clipboard-and-links/",
+    "terminal/more-features/linux": "start/linux-and-windows/",
+    "terminal/command-palette": "desktop/keyboard-shortcuts/",
+    "terminal/windows/global-hotkey": "desktop/keyboard-shortcuts/",
+    "terminal/appearance": "desktop/settings-file/",
+    "getting-started/keyboard-shortcuts": "desktop/keyboard-shortcuts/",
+    "support-and-community/troubleshooting-and-support/known-issues#shells": "help/shell-configuration/",
+    "support-and-community/troubleshooting-and-support/known-issues": "help/known-issues/",
+    "support-and-community/troubleshooting-and-support/updating-warp": "start/update/",
+    "support-and-community/troubleshooting-and-support/sending-us-feedback": "help/feedback/",
+    "support-and-community/troubleshooting-and-support": "help/troubleshooting/",
+    "support-and-community/privacy-and-security": "help/privacy-and-security/",
+    "support-and-billing/sending-us-feedback": "help/feedback/",
+    "agents": "agents/overview/",
+    "reference/cli": "desktop/varpctrl/",
+}
+
+
+def docs_page(match):
+    path = match.group("path").strip("/")
+    fitting = [start for start in DOCS_PAGES if path.startswith(start)]
+    return DOCS + (DOCS_PAGES[max(fitting, key=len)] if fitting else "")
+
+
 def is_prose(body):
     return " " in body
 
@@ -185,6 +218,12 @@ def rewrite(rel, text, changes):
             body, raw = match.group("raw_body"), True
         else:
             return match.group(0)
+        if DOCS_LINK.search(body):
+            linked = DOCS_LINK.sub(docs_page, body)
+            changes.append((rel, body, linked))
+            whole = match.group(0)
+            start = match.start("raw_body" if raw else "body") - match.start(0)
+            return TOKEN.sub(replace, whole[:start] + linked + whole[start + len(body):])
         if rel in CONTROL_FILES and CONTROL.search(body):
             renamed = CONTROL.sub("varpctrl", body)
             changes.append((rel, body, renamed))
@@ -227,7 +266,7 @@ def planned_text_changes():
                 text = handle.read()
         except (UnicodeDecodeError, OSError):
             continue
-        if "Warp" not in text and rel not in CONTROL_FILES:
+        if "Warp" not in text and "docs.warp.dev" not in text and rel not in CONTROL_FILES:
             continue
         changes = []
         new_text = rewrite(rel, text, changes)
