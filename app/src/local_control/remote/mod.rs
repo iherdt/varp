@@ -47,6 +47,7 @@ pub(crate) mod layouts;
 mod named;
 mod ops;
 pub(crate) mod phone;
+mod pictures;
 mod push;
 mod sessions;
 pub(crate) mod shown;
@@ -415,6 +416,23 @@ async fn serve_stream(
             let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
             tokio::spawn(async move {
                 let result = agent::do_op(&request.args, spawner).await;
+                let _ = out_tx.send(response_line(&id, result)).await;
+            });
+            continue;
+        }
+        if request.op == "chat.picture" {
+            // Read meanwhile: the conversation it stands in goes on.
+            let source = chat::Target::from_args(&request.args)
+                .map(|target| tasks.chats.get(&target.key()).cloned());
+            let out_tx = out_tx.clone();
+            tokio::spawn(async move {
+                let result = match source {
+                    Ok(Some(source)) => pictures::picture(source, request.args).await,
+                    Ok(None) => Err(OpError::not_found(
+                        "that conversation is not open: chat.open comes first",
+                    )),
+                    Err(err) => Err(err),
+                };
                 let _ = out_tx.send(response_line(&id, result)).await;
             });
             continue;

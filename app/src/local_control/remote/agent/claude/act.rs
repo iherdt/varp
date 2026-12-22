@@ -215,7 +215,10 @@ fn letters(text: &str) -> String {
 /// `/model opus`. The word comes from a client: one word, and nothing else.
 async fn command(pane: &impl Pane, name: &str, value: &str) -> Result<(), OpError> {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-._[]".contains(c);
-    if value.len() > 100 || !value.chars().all(plain) {
+    // The one value of two words: what works on big tasks with many agents is
+    // turned on as an effort, and off with this.
+    let known = name == "effort" && value == "ultracode off";
+    if value.len() > 100 || !(known || value.chars().all(plain)) {
         return Err(OpError::bad_request(format!("id: not a name of a {name}")));
     }
     ready(pane).await?;

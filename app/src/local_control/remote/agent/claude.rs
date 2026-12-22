@@ -115,6 +115,8 @@ struct Numbers {
     /// Those of the others: the limits are the account's.
     others: Vec<Report>,
     usage: Option<Value>,
+    /// The names of the models there are.
+    models: Vec<String>,
 }
 
 /// One report of the add-on.
@@ -235,13 +237,16 @@ impl Found {
                 self.numbers.own = Report::read(&reports.join(format!("{id}.json")));
                 if stale(self.read_at, USAGE_FRESH) {
                     self.numbers.others = others(&reports, &id);
-                    self.numbers.usage = usage(&self.record.config_file(home));
+                    let config = self.record.config_file(home);
+                    self.numbers.usage = usage(&config);
+                    self.numbers.models = served_models(&config);
                     self.read_at = Some(Instant::now());
                 }
             }
             Place::Far { route, known } => {
                 if *known && stale(self.read_at, FAR_FRESH) {
-                    if let Some((report, usage)) = far::numbers(route, &id) {
+                    if let Some((report, usage, models)) = far::numbers(route, &id) {
+                        self.numbers.models = models;
                         self.numbers.own = report.as_deref().and_then(Report::parse);
                         self.numbers.usage = usage.as_ref().and_then(account_usage);
                     }
@@ -466,6 +471,51 @@ fn model_name(id: &str) -> Option<String> {
     Some(name)
 }
 
+/// The names of the models there are, from Claude Code's own file: it keeps
+/// what each costs, as Anthropic tells it, so a new one is there by itself.
+/// (Not documented; without it the short names are offered.)
+fn served_models(config: &Path) -> Vec<String> {
+    std::fs::read(config)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|config| {
+            let models = config["additionalModelCostsCache"].as_object()?;
+            Some(models.keys().cloned().collect())
+        })
+        .unwrap_or_default()
+}
+
+/// What can be picked, the newest first: by its full name, which means the
+/// same model whatever version of Claude Code runs in the session. A short
+/// name ("opus") means the newest that version knew.
+fn models(served: &[String]) -> Vec<Choice> {
+    let mut found: Vec<(Vec<u32>, Choice)> = served
+        .iter()
+        .filter(|id| id.len() <= 100)
+        .filter_map(|id| {
+            let name = model_name(id)?;
+            let version = name
+                .split_once(' ')?
+                .1
+                .split('.')
+                .map(|part| part.parse().ok())
+                .collect::<Option<Vec<u32>>>()?;
+            Some((
+                version,
+                Choice {
+                    id: id.clone().into(),
+                    name: name.into(),
+                },
+            ))
+        })
+        .collect();
+    if found.is_empty() {
+        return MODELS.to_vec();
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    found.into_iter().map(|(_, choice)| choice).collect()
+}
+
 fn snapshot(
     record: &Record,
     far: bool,
@@ -532,6 +582,7 @@ fn snapshot(
     ];
     if anthropic {
         can.push("model");
+        can.push("ultracode");
     }
     Snapshot {
         v: FORMAT_VERSION,
@@ -558,7 +609,7 @@ fn snapshot(
         screen: None,
         choices: Choices {
             models: if anthropic {
-                MODELS.to_vec()
+                models(&numbers.models)
             } else {
                 Vec::new()
             },
@@ -571,6 +622,30 @@ fn snapshot(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_models_there_are() {
+        let ids = [
+            "claude-fable-5-2",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-5",
+            "claude-opus-5-6",
+            "gpt-9",
+            "claude-x",
+        ];
+        let found = models(&ids.map(str::to_owned));
+        let pairs: Vec<(&str, &str)> = found.iter().map(|c| (&*c.id, &*c.name)).collect();
+        assert_eq!(
+            pairs,
+            [
+                ("claude-opus-5-6", "Opus 5.6"),
+                ("claude-fable-5-2", "Fable 5.2"),
+                ("claude-opus-5", "Opus 5"),
+                ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ]
+        );
+        assert_eq!(models(&[]), MODELS.to_vec());
+    }
 
     const NOW: u64 = 1_797_500_000_000;
     const HOUR: u64 = 3_600_000;
@@ -628,6 +703,7 @@ mod tests {
     fn context_then_the_limits() {
         let end = NOW + 100 * HOUR;
         let numbers = Numbers {
+            models: Vec::new(),
             own: Some(report(NOW - 50 * HOUR, 12, end)),
             others: vec![report(NOW - HOUR, 23, end + 30_000)],
             usage: Some(saved(24, 45, end)),
@@ -660,6 +736,7 @@ mod tests {
     #[test]
     fn a_window_that_is_over_is_left_out() {
         let numbers = Numbers {
+            models: Vec::new(),
             own: Some(report(NOW - 90 * HOUR, 98, NOW - HOUR)),
             others: vec![report(NOW - HOUR / 2, 2, NOW + 160 * HOUR)],
             usage: Some(saved(99, 99, NOW - HOUR)),
@@ -673,6 +750,7 @@ mod tests {
         let end = NOW + 100 * HOUR;
         // A session that still reports for the account used before.
         let numbers = Numbers {
+            models: Vec::new(),
             own: None,
             others: vec![report(NOW, 80, end + 20 * HOUR)],
             usage: Some(saved(5, 6, end)),
@@ -692,6 +770,7 @@ mod tests {
         let mut own = report(NOW, 20, NOW + HOUR);
         own.status["model"] = json!({"id": "qwen4-local", "display_name": "qwen4-local"});
         let numbers = Numbers {
+            models: Vec::new(),
             own: Some(own),
             others: Vec::new(),
             usage: Some(saved(24, 45, NOW + HOUR)),
@@ -708,6 +787,7 @@ mod tests {
         own.status["context_window"]["used_percentage"] = json!(0);
         own.status["context_window"]["total_input_tokens"] = json!(0);
         let numbers = Numbers {
+            models: Vec::new(),
             own: Some(own),
             ..Numbers::default()
         };
