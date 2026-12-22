@@ -44,7 +44,7 @@ use tokio::sync::mpsc;
 use self::screen::Pane;
 use super::keeper::Look;
 use super::ops::{self, PaneRef};
-use super::{BridgeSpawner, OpError, OpResult, chat, mirror};
+use super::{BridgeSpawner, OpError, OpResult, chat, mirror, state};
 
 /// Version of [`Snapshot`]. New fields may come without a new version;
 /// a client leaves out what it does not know.
@@ -374,6 +374,18 @@ struct InPane {
 }
 
 impl InPane {
+    /// What was typed to start what runs in the pane, and whether a secret in it is hidden.
+    async fn typed(&self) -> Option<(String, bool)> {
+        let pane = self.pane.clone();
+        let asked = self.spawner.spawn(move |_, ctx| {
+            let terminal_view = pane.terminal_view(ctx).ok()?;
+            let model = terminal_view.read(ctx, |terminal_view, _| terminal_view.model.clone());
+            let model = model.lock();
+            state::running_command(&model)
+        });
+        asked.await.ok().flatten()
+    }
+
     fn new(pane: &PaneRef, spawner: &BridgeSpawner) -> Self {
         Self {
             pane: pane.clone(),
@@ -525,12 +537,14 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
             else {
                 unreachable!()
             };
+            let in_pane = InPane::new(&pane, &spawner);
             let wish = claude::restart::Wish {
                 stop_tasks,
                 one_of_all,
+                typed: in_pane.typed().await,
             };
             let _told = AtWork::begin(format!("{STARTS_AGAIN}{}", pane.key()));
-            return claude::restart::restart(found, &InPane::new(&pane, &spawner), wish).await;
+            return claude::restart::restart(found, &in_pane, wish).await;
         }
         // Also one whose session was not found: its screen says the rest.
         _ => {

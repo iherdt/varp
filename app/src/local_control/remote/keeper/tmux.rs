@@ -172,18 +172,19 @@ impl Keeper for Tmux {
         };
         // Every command may be shortened.
         if command.len() > 2 && "new-session".starts_with(command) {
-            let or_attach = |word: &&str| {
-                word.strip_prefix('-')
-                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('A'))
-            };
-            let makes_one = !options.iter().any(or_attach);
-            return makes_one.then(|| kept.back.clone());
+            let (or_attach, named) = options_of_new(options);
+            let leads_there = or_attach && named.is_none_or(|name| names(name, kept));
+            return (!leads_there).then(|| kept.back.clone());
         }
         if !"attach-session".starts_with(command) {
             return None;
         }
         // Without a name it takes the session that was used last.
-        let options = options_of_attach(options)?;
+        let options = match options_of_attach(options) {
+            Ok(options) => options,
+            Err(name) if names(name, kept) => return None,
+            Err(_) => String::new(),
+        };
         let words = [kept.back.as_str(), options.as_str()];
         Some(words.join(" ").trim_end().to_owned())
     }
@@ -229,21 +230,57 @@ fn leads_to(socket: &Path) -> Vec<String> {
     }
 }
 
-/// The options of `attach`, but for a folder. `None` when they name a session.
-fn options_of_attach(words: &[&str]) -> Option<String> {
+/// Whether a target leads into that session. (Any does when none is asked about.)
+fn names(target: &str, kept: &Kept) -> bool {
+    let target = target.trim_matches(['\'', '"', '=']);
+    let session = target.split([':', '.']).next().unwrap_or_default();
+    kept.name.is_empty()
+        || kept.name == target
+        || kept.name == session
+        || target.starts_with(['$', '@', '%'])
+        || (!session.is_empty() && kept.name.starts_with(session))
+}
+
+/// Of `new-session`: whether it attaches when there is one (`-A`), and the session's name. What
+/// follows the options is the program that runs in it.
+fn options_of_new<'a>(words: &[&'a str]) -> (bool, Option<&'a str>) {
+    let (mut or_attach, mut named) = (false, None);
+    let mut words = words.iter();
+    while let Some(flags) = words.next().and_then(|word| word.strip_prefix('-')) {
+        for (at, flag) in flags.char_indices() {
+            or_attach |= flag == 'A';
+            if "ceFfnstxy".contains(flag) {
+                let value = match &flags[at + 1..] {
+                    "" => words.next().copied(),
+                    value => Some(value),
+                };
+                if flag == 's' {
+                    named = value;
+                }
+                break;
+            }
+        }
+    }
+    (or_attach, named)
+}
+
+/// The options of `attach`, but for a folder. When they name a session, that name.
+fn options_of_attach<'a>(words: &[&'a str]) -> Result<String, &'a str> {
     let mut kept = Vec::new();
     let mut words = words.iter();
     while let Some(word) = words.next() {
-        let flags = word.strip_prefix('-')?;
+        let Some(flags) = word.strip_prefix('-') else {
+            break;
+        };
         if let Some(at) = flags.find(['t', 'c', 'f']) {
             let (plain, last) = flags.split_at(at);
-            if last.starts_with('t') {
-                return None;
-            }
             let value = match &last[1..] {
-                "" => *words.next()?,
+                "" => words.next().copied().unwrap_or_default(),
                 value => value,
             };
+            if last.starts_with('t') {
+                return Err(value);
+            }
             if !plain.is_empty() {
                 kept.push(format!("-{plain}"));
             }
@@ -254,7 +291,7 @@ fn options_of_attach(words: &[&str]) -> Option<String> {
             kept.push((*word).to_owned());
         }
     }
-    Some(kept.join(" "))
+    Ok(kept.join(" "))
 }
 
 /// How many words an option in front of tmux's command takes.
@@ -354,13 +391,22 @@ mod tests {
             );
         }
         for line in [
-            "tmux a -t x",
-            "tmux attach -dtx",
-            "tmux new -A -s x",
-            "tmux new -As x",
+            "tmux a -t api",
+            "tmux attach -dtapi",
+            "tmux attach -t =ap",
+            "tmux new -A -s api",
+            "tmux new -As api vim",
             "tmux ls",
         ] {
             assert_eq!(instead(line), None, "{line}");
+        }
+        // Another one than the pane was in at last; and an "-A" of the program in it.
+        for line in ["tmux a -t web", "tmux new -A -s web", "tmux new ssh -A box"] {
+            assert_eq!(
+                instead(line).as_deref(),
+                Some("tmux attach -t=api"),
+                "{line}"
+            );
         }
         // These take the one that was used last. How they attach stays.
         let with = |options: &str| Some(format!("tmux attach -t=api{options}"));
