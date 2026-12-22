@@ -280,6 +280,7 @@ impl Report {
                 name: line(&said["session"]["name"], 200).unwrap_or_default(),
                 cwd: line(&said["session"]["cwd"], 1000).unwrap_or_default(),
                 far: false,
+                run: None,
             },
             state: doing.map(|is| State {
                 is,
