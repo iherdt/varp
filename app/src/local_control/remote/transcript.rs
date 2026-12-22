@@ -682,6 +682,27 @@ impl Reader {
         if kind == "attachment" {
             return queued(entry);
         }
+        // A command that changed nothing (the list of models closed again,
+        // "/mcp", "/rename") is written down as the program's own record, and
+        // what it printed as another. The rest of those records is not for the
+        // conversation.
+        if kind == "system"
+            && entry["subtype"] == "local_command"
+            && entry["isSidechain"].as_bool() != Some(true)
+        {
+            let text = entry["content"].as_str().unwrap_or_default();
+            if ![
+                "<command-name>",
+                "<local-command-stdout>",
+                "<local-command-stderr>",
+            ]
+            .iter()
+            .any(|tag| text.trim_start().starts_with(tag))
+            {
+                return Vec::new();
+            }
+            return user_text(entry["uuid"].as_str().unwrap_or_default(), text, 0);
+        }
         if !matches!(kind, "user" | "assistant") || entry["isSidechain"].as_bool() == Some(true) {
             return Vec::new();
         }
@@ -800,7 +821,9 @@ fn queued(entry: &Value) -> Vec<Value> {
     let attachment = &entry["attachment"];
     if attachment["type"] != "queued_command"
         || entry["isSidechain"].as_bool() == Some(true)
-        || attachment["commandMode"].as_str().is_some_and(|mode| mode != "prompt")
+        || attachment["commandMode"]
+            .as_str()
+            .is_some_and(|mode| mode != "prompt")
     {
         return Vec::new();
     }
@@ -1051,6 +1074,42 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_changed_nothing_is_told_too() {
+        let mut reader = Reader::default();
+        let said = |uuid: &str, subtype: &str, content: &str| json!({"type": "system", "subtype": subtype, "uuid": uuid, "content": content, "isMeta": false});
+        assert_eq!(
+            items(
+                &mut reader,
+                said(
+                    "s1",
+                    "local_command",
+                    "<command-name>/model</command-name>\n <command-message>model</command-message>\n <command-args></command-args>"
+                )
+            ),
+            vec![json!({"t": "user", "id": "s1", "text": "/model"})]
+        );
+        assert_eq!(
+            items(
+                &mut reader,
+                said(
+                    "s2",
+                    "local_command",
+                    "<local-command-stdout>Kept model as `Opus 5.5`</local-command-stdout>"
+                )
+            ),
+            vec![json!({"t": "note", "id": "s2", "text": "Kept model as `Opus 5.5`"})]
+        );
+        assert!(items(&mut reader, said("s3", "local_command", "anything else")).is_empty());
+        assert!(
+            items(
+                &mut reader,
+                said("s4", "turn_duration", "<command-name>/x</command-name>")
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn an_answer_gives_text_steps_and_meta_once() {
         let mut reader = Reader::default();
         let entry = json!({"type": "assistant", "uuid": "a1", "effort": "high", "message": {
@@ -1145,16 +1204,21 @@ mod tests {
         assert_eq!(
             items(
                 &mut reader,
-                sent_meanwhile(json!([{"type": "image"}, {"type": "text", "text": "and this"}]), "prompt")
+                sent_meanwhile(
+                    json!([{"type": "image"}, {"type": "text", "text": "and this"}]),
+                    "prompt"
+                )
             ),
             vec![json!({"t": "user", "id": "q1", "text": "and this", "images": 1})]
         );
         assert!(items(&mut reader, sent_meanwhile(json!("ls"), "bash")).is_empty());
-        assert!(items(
-            &mut reader,
-            json!({"type": "attachment", "uuid": "a1", "attachment": {"type": "todo_reminder"}})
-        )
-        .is_empty());
+        assert!(
+            items(
+                &mut reader,
+                json!({"type": "attachment", "uuid": "a1", "attachment": {"type": "todo_reminder"}})
+            )
+            .is_empty()
+        );
     }
 
     #[test]

@@ -125,6 +125,32 @@ pub(super) fn draft(rows: &[String]) -> String {
     }
 }
 
+/// What the program printed under each `said` ("/model opus") in the
+/// conversation, oldest first.
+pub(super) fn answers(rows: &[String], said: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, row) in rows.iter().enumerate() {
+        if row.trim().strip_prefix('❯').map(str::trim) != Some(said) {
+            continue;
+        }
+        let mut under = rows[at + 1..].iter().map(|row| row.trim());
+        if let Some(first) = under.next().and_then(|row| row.strip_prefix('⎿')) {
+            let rest = under.take_while(|row| !row.is_empty() && !row.starts_with(['❯', '●', '⎿', '─']));
+            let words: Vec<&str> = std::iter::once(first.trim()).chain(rest).collect();
+            found.push(words.join(" "));
+        }
+    }
+    found
+}
+
+/// "Switch model?" stands in the panel at the bottom of the screen. Only the
+/// panel is read: the conversation above it may show anything.
+pub(super) fn asks_to_switch(rows: &[String]) -> bool {
+    rows.iter()
+        .rposition(|row| row.trim().starts_with('▔'))
+        .is_some_and(|top| model_switch(&rows[top..]).is_some())
+}
+
 /// "Switch model?", which the program asks before it changes the model of a
 /// conversation that is cached for another one.
 fn model_switch(rows: &[String]) -> Option<Question> {
