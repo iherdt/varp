@@ -582,7 +582,8 @@ impl SettingsWidget for CLIAgentAutoToggleRichInputWidget {
     }
 
     fn should_render(&self, app: &AppContext) -> bool {
-        should_render_cli_agent_rich_input(app)
+        // They follow the agent through Warp's AI, which is off without an account.
+        should_render_cli_agent_rich_input(app) && AISettings::as_ref(app).is_any_ai_enabled(app)
     }
 
     fn render(
@@ -644,7 +645,8 @@ impl SettingsWidget for CLIAgentAutoOpenRichInputWidget {
     }
 
     fn should_render(&self, app: &AppContext) -> bool {
-        should_render_cli_agent_rich_input(app)
+        // They follow the agent through Warp's AI, which is off without an account.
+        should_render_cli_agent_rich_input(app) && AISettings::as_ref(app).is_any_ai_enabled(app)
     }
 
     fn render(
