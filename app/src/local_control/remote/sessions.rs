@@ -67,11 +67,17 @@ fn installed(home: &Path) -> Option<String> {
         PathBuf::from("/usr/local/bin/claude"),
     ]
     .into_iter()
-    .find_map(|command| command.canonicalize().ok())?;
-    let name = command.file_name()?.to_str()?;
-    if newer("0.0.0", name).is_some() {
-        return Some(name.to_owned());
+    .find(|command| command.exists())?;
+    // One step only: the file named by the version may be a link itself, to a
+    // program that is called `claude` again.
+    let named = std::fs::read_link(&command)
+        .ok()
+        .and_then(|to| Some(to.file_name()?.to_str()?.to_owned()))
+        .filter(|name| newer("0.0.0", name).is_some());
+    if named.is_some() {
+        return named;
     }
+    let command = command.canonicalize().ok()?;
     command
         .ancestors()
         .skip(1)
@@ -713,9 +719,11 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let versions = home.path().join(".local/share/claude/versions");
-        std::fs::create_dir_all(&versions).unwrap();
+        let bundle = versions.join("bundles/2.1.354@b8/claude.app/Contents/MacOS");
+        std::fs::create_dir_all(&bundle).unwrap();
         std::fs::create_dir_all(home.path().join(".local/bin")).unwrap();
-        std::fs::write(versions.join("2.1.354"), "").unwrap();
+        std::fs::write(bundle.join("claude"), "").unwrap();
+        std::os::unix::fs::symlink(bundle.join("claude"), versions.join("2.1.354")).unwrap();
         std::os::unix::fs::symlink(
             versions.join("2.1.354"),
             home.path().join(".local/bin/claude"),
