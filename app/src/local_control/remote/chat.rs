@@ -255,6 +255,14 @@ pub(super) enum Source {
 const PICTURES_BACK: usize = 3;
 
 impl Source {
+    /// The session runs on this computer, and the files its messages name are here.
+    pub(super) fn is_here(&self) -> bool {
+        match self {
+            Self::File(files) => !matches!(files.file, File::Far(..)),
+            Self::Codex(_) => true,
+        }
+    }
+
     /// The records of the conversation that may hold a picture of the item
     /// `id` (see `pictures`). Not for the app's own thread.
     pub(super) fn lines_with(&self, id: &str) -> Vec<Vec<u8>> {
