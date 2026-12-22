@@ -68,6 +68,12 @@ EXACT = {
     ("app/src/settings_view/appearance_page.rs",
      "Show the latest user prompt instead of the generated conversation title for Oz and third-party agent sessions in vertical tabs."):
         "Show the latest user prompt instead of the generated conversation title for agent sessions in vertical tabs.",
+    ("crates/onboarding/src/slides/intro_slide.rs", "A modern terminal with state of the art agents built in."):
+        "The terminal for your computer, on your phone too.",
+    ("app/src/terminal/view.rs", "A terminal program tried to write to your clipboard. This is disabled by default for security reasons, to protect against malicious software."):
+        "A terminal program tried to write to your clipboard. Your settings do not allow that, to protect you against malicious software.",
+    ("app/src/util/tooltips.rs", "This won't be included in any AI conversations or shared blocks."): "Hidden on the screen.",
+    ("app/src/util/tooltips.rs", "This wasn't included in the AI conversation."): "Hidden on the screen.",
 }
 
 # Literals that stay as they are even though they are prose.
