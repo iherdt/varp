@@ -53,6 +53,7 @@ mod push;
 mod sessions;
 pub(crate) mod shown;
 pub(crate) mod state;
+mod steps;
 mod transcript;
 pub(crate) mod update;
 
@@ -421,7 +422,7 @@ async fn serve_stream(
             });
             continue;
         }
-        if matches!(request.op.as_str(), "chat.picture" | "chat.file") {
+        if matches!(request.op.as_str(), "chat.picture" | "chat.file" | "chat.step") {
             // Read meanwhile: the conversation it stands in goes on.
             let source = chat::Target::from_args(&request.args)
                 .map(|target| tasks.chats.get(&target.key()).cloned());
@@ -430,6 +431,9 @@ async fn serve_stream(
                 let result = match source {
                     Ok(Some(source)) if request.op == "chat.file" => {
                         previews::file(source, request.args).await
+                    }
+                    Ok(Some(source)) if request.op == "chat.step" => {
+                        steps::step(source, request.args).await
                     }
                     Ok(Some(source)) => pictures::picture(source, request.args).await,
                     Ok(None) => Err(OpError::not_found(
