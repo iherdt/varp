@@ -155,7 +155,9 @@ fn write_down(all: Vec<Pane>, ask: impl Fn() -> Vec<Kept>) {
                 let known = known.filter(|was| was.is_by(&command));
                 // A server that was slow this time.
                 let remembered = || {
-                    let same = |was: &&Was| was.command == command && silent == Some(was.kept.by);
+                    let same = |was: &&Was| {
+                        was.command == command && was.now == Now::In && silent == Some(was.kept.by)
+                    };
                     known.filter(same).map(|was| was.kept.clone())
                 };
                 let kept = kept.or_else(remembered);
@@ -282,6 +284,13 @@ pub(crate) fn left(pane: &str, last: Option<&Last>) -> Option<Session> {
         return (was.now == Now::Left).then(|| was.session());
     }
     let last = last?;
+    if was
+        .kept
+        .server
+        .is_some_and(|server| start_of(server) != was.since)
+    {
+        return None;
+    }
     match &last.says {
         Says::Left(Some(name)) if *name != was.kept.name => {
             let kept = gone_to(last, &was.kept, &panes.all)?;

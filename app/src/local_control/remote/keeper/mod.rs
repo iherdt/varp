@@ -656,7 +656,21 @@ pub(super) fn way_back(command: &str, kept: &Kept) -> String {
     let words: Vec<&str> = command.split_whitespace().collect();
     let (values, words) = words.split_at(values_before(&words));
     let simple = !command.contains([';', '&', '|', '(', '`', '$', '<', '>', '\n']);
-    let own = words.split_first().filter(|_| simple);
+    if !simple {
+        // Several commands: going back is no reason to run the others again. (`cd api && tmux`)
+        let mut starts = words
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at == 0 || words[at - 1].ends_with([';', '&', '|']));
+        let is_its = |(_, word): (usize, &&str)| {
+            keeper_called(word).is_some_and(|keeper| keeper.name() == kept.by)
+        };
+        return match starts.any(is_its) {
+            true => kept.back.clone(),
+            false => command.to_owned(),
+        };
+    }
+    let own = words.split_first();
     let instead = own.and_then(|(program, words)| {
         let keeper = keeper_called(program).filter(|keeper| keeper.name() == kept.by)?;
         keeper.instead(words, kept)
@@ -694,9 +708,12 @@ pub(super) fn is_keepers(command: &str) -> bool {
     program.is_some_and(|program| keeper_called(program).is_some())
 }
 
-/// How many words `NAME=value` stand in front of the program.
+/// How many words stand in front of the program: `NAME=value`, and `command`.
 fn values_before(words: &[&str]) -> usize {
     let is_value = |word: &&&str| {
+        if **word == "command" {
+            return true;
+        }
         let name = word.split_once('=').map(|(name, _)| name);
         name.is_some_and(|name| {
             !name.is_empty()
