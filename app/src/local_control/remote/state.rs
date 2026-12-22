@@ -122,6 +122,13 @@ pub(super) fn last_command(model: &TerminalModel) -> Option<LastCommand> {
     })
 }
 
+/// The name a terminal at its prompt keeps from the session it left (`layouts::left_name`).
+/// `title` is the one it had while the last command ran.
+pub(crate) fn name_left_behind(model: &TerminalModel, title: &str) -> Option<String> {
+    let last = last_command(model)?;
+    super::layouts::left_name(&last.last_line, title)
+}
+
 /// The last line of `output` that has text, cut to a length that fits a state answer.
 /// zsh marks output that ended without a newline with a `%` (`#` for root) on a line of
 /// its own; tmux's last words end that way, so the mark is not what is asked for.
