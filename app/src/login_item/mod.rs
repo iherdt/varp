@@ -14,7 +14,10 @@ mod windows;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use warp_core::channel::ChannelState;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use warpui::AppContext;
+use warpui::{AppContext, SingletonEntity as _};
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::terminal::general_settings::GeneralSettings;
 
 /// Reconciles whether Warp is registered to launch at login with the user's
 /// current preference.
@@ -34,8 +37,15 @@ pub fn maybe_register_app_as_login_item(ctx: &mut AppContext) {
         log::debug!("Not registering as a login item in integration tests");
         return;
     }
-    if !ChannelState::is_release_bundle() {
+    // Varp's own Mac builds are no release bundles in Warp's sense.
+    if !ChannelState::is_release_bundle() && ChannelState::has_warp_server() {
         log::debug!("Not a release bundle, skipping login-item registration");
+        return;
+    }
+    // Off by default in Varp. Somebody may have added it in the system's own list, which is the same
+    // entry: it is taken out only by whoever turned the switch on before.
+    let settings = GeneralSettings::as_ref(ctx);
+    if !*settings.add_app_as_login_item && !*settings.app_added_as_login_item {
         return;
     }
     #[cfg(target_os = "macos")]
