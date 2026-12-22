@@ -120,6 +120,8 @@ pub(crate) struct Place {
     /// The agent's version it runs, and the newer one that is installed there by now.
     version: String,
     update: Option<String>,
+    /// It can be started again from a client (`agent::claude::restart`).
+    restarts: bool,
 }
 
 impl Place {
@@ -158,6 +160,8 @@ pub(super) fn places(shown: Vec<Shown>, named: Vec<(String, String)>) -> Value {
                 "status": place.status,
                 "updated": place.updated,
                 "far": place.far,
+                "agent": place.agent.0,
+                "restarts": place.restarts,
             });
             if let Some(update) = place.update {
                 said["version"] = json!(place.version);
@@ -266,6 +270,7 @@ pub(crate) fn look(shown: Vec<Shown>, wanted: Wanted) -> Found {
             route,
             version: record.version,
             update: record.update,
+            restarts: true,
         });
     }
     found.extend(codex_places(codex));
@@ -335,6 +340,7 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
         route: None,
         version: String::new(),
         update: None,
+        restarts: listed.restarts,
     }
 }
 

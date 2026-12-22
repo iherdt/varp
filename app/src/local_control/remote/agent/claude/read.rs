@@ -21,6 +21,8 @@ pattern!(
     MODE_LINE,
     r"^\s*\S+ (manual mode|plan mode|auto mode|accept edits|auto-accept edits|bypass permissions) on\b"
 );
+// For a moment after a start in a new version, in the place of the hints.
+pattern!(UPDATED, r"^\s*\S+ updated to \d+\.\d+\.\d+ ");
 pattern!(
     SPINNER,
     r"^\S+ ([A-Za-z][A-Za-z' -]*…) \((\d+[hms](?: \d+[ms]){0,2})"
@@ -80,6 +82,7 @@ pub(super) fn at_prompt(rows: &[String]) -> bool {
             || row.contains("? for shortcuts")
             || row.contains("esc to interrupt")
             || MODE_LINE.is_match(row)
+            || UPDATED.is_match(row)
     })
 }
 
