@@ -42,16 +42,7 @@ pub(super) async fn picture(source: chat::Source, args: Value) -> OpResult {
         .ok_or_else(|| OpError::bad_request("id: the id of an item with images"))?
         .to_owned();
     let index = args["index"].as_u64().unwrap_or(0) as usize;
-    let side = match &args["side"] {
-        Value::Null => None,
-        side => Some(
-            side.as_u64()
-                .filter(|side| (16..=u64::from(LONGEST_SIDE)).contains(side))
-                .ok_or_else(|| {
-                    OpError::bad_request(format!("side: between 16 and {LONGEST_SIDE}"))
-                })? as u32,
-        ),
-    };
+    let side = side(&args)?;
     let _turn = READING
         .acquire()
         .await
@@ -75,6 +66,20 @@ pub(super) async fn picture(source: chat::Source, args: Value) -> OpResult {
     })
     .await
     .map_err(|_| OpError::new("unavailable", "the picture cannot be read"))?
+}
+
+/// How large a client wants it at most, a side. `None`: as it is.
+pub(super) fn side(args: &Value) -> Result<Option<u32>, OpError> {
+    Ok(match &args["side"] {
+        Value::Null => None,
+        side => Some(
+            side.as_u64()
+                .filter(|side| (16..=u64::from(LONGEST_SIDE)).contains(side))
+                .ok_or_else(|| {
+                    OpError::bad_request(format!("side: between 16 and {LONGEST_SIDE}"))
+                })? as u32,
+        ),
+    })
 }
 
 /// An item's id, as Claude Code gives them: it goes into a search, on another
@@ -201,7 +206,7 @@ fn lines_from(path: &Path, id: &str, from: u64) -> std::io::Result<Vec<Vec<u8>>>
 
 /// The picture as a JPEG whose longer side is `side` at most, upright: a JPEG
 /// made here does not say how a camera was held.
-fn smaller(bytes: &[u8], side: u32) -> Result<Vec<u8>, OpError> {
+pub(super) fn smaller(bytes: &[u8], side: u32) -> Result<Vec<u8>, OpError> {
     let unreadable = |_| OpError::new("unavailable", "the picture cannot be read");
     let mut decoder = reader(bytes)
         .ok_or_else(|| OpError::new("unavailable", "the picture cannot be read"))?

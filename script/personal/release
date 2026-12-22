@@ -42,11 +42,17 @@ INFO="$APP/Contents/Info.plist"
 [[ ! -e "$APP/Contents/Resources/bin/warpctrl" && ! -e "$APP/Contents/Resources/bin/oz" ]] || fail "warpctrl or oz is still in it"
 [[ -s "$APP/Contents/Resources/THIRD_PARTY_LICENSES.txt" ]] || fail "no THIRD_PARTY_LICENSES.txt (cargo-about missing at build)"
 [[ -f "$APP/Contents/Resources/LICENSE-AGPL" && -f "$APP/Contents/Resources/LICENSE-MIT" ]] || fail "no LICENSE-AGPL or LICENSE-MIT"
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$INFO")" == "14.0" ]] || fail "minimum macOS is not 14.0"
 EXE="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$INFO")"
 # One architecture per download: arm64 (Apple silicon) or x86_64 (Intel), named so.
 ARCH="$(lipo -archs "$EXE")"
 [[ "$ARCH" == "arm64" || "$ARCH" == "x86_64" ]] || fail "not a build for one architecture ($ARCH)"
+# What it starts on: macOS 14, and on Intel Macs 10.15, which needs a setting (see the build script).
+LOWEST="14.0"
+if [[ "$ARCH" == "x86_64" ]]; then
+  LOWEST="10.15"
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSEnvironment:MallocNanoZone' "$INFO" 2>/dev/null)" == "0" ]] || fail "no MallocNanoZone=0: it would crash on macOS 10.15"
+fi
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$INFO")" == "$LOWEST" ]] || fail "minimum macOS is not $LOWEST"
 ! grep -qE 'AIza[0-9A-Za-z_-]{30}' "$EXE" || fail "a Firebase key is in the binary"
 
 # The download is the source at one commit, published: built from HEAD with no
