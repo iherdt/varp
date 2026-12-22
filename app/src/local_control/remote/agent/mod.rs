@@ -416,9 +416,8 @@ impl Drop for AtWork {
 pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
     let (pane, key) = key(args)?;
     let task = screen::Task::from_args(args)?;
-    // A model for many tabs at once from the phone: its "Switch model?" is answered here.
-    let confirm = matches!(task, screen::Task::Model(_))
-        && args.get("confirm").and_then(Value::as_bool) == Some(true);
+    // A model for many tabs at once from the phone (`agent.do.confirm`).
+    let confirm = args.get("confirm").and_then(Value::as_bool) == Some(true);
     let _at_work = AtWork::begin(key)
         .ok_or_else(|| OpError::new("busy", "something is still being done in this pane"))?;
     match find(&pane, &spawner).await? {
@@ -427,9 +426,11 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
         // Also one whose session was not found: its screen says the rest.
         _ => {
             let in_pane = InPane::new(&pane, &spawner);
-            claude::act::run(&in_pane, task).await?;
-            if confirm {
-                claude::act::confirm_model_switch(&in_pane).await?;
+            match task {
+                screen::Task::Model(id) if confirm => {
+                    claude::act::switch_model(&in_pane, &id).await?;
+                }
+                task => claude::act::run(&in_pane, task).await?,
             }
         }
     }

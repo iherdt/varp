@@ -36,6 +36,8 @@ const OPERATIONS: &[&str] = &[
     "agent.open",
     "agent.close",
     "agent.do",
+    // Not called by itself: `agent.do` takes `confirm` with a model.
+    "agent.do.confirm",
     "agent.addon",
     "chat.open",
     "chat.close",
