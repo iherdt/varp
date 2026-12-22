@@ -48,6 +48,7 @@ const OPERATIONS: &[&str] = &[
     "chat.close",
     "chat.earlier",
     "chat.picture",
+    "chat.file",
     "file.put",
     "push.register",
     "push.unregister",
