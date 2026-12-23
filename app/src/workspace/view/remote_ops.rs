@@ -12,6 +12,7 @@ use warpui::elements::DraggableState;
 use warpui::{EntityId, ViewContext};
 
 use super::{TransferredTab, Workspace, group_member_index_range, group_member_indices};
+use crate::launch_configs::launch_config::WindowTemplate;
 use crate::tab::{SelectedTabColor, TabData};
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
 
@@ -56,6 +57,20 @@ pub(crate) enum RemoteGroupOp {
 }
 
 impl Workspace {
+    /// Opens the tabs of a layout in this window, beside the tabs it has, the way a launch
+    /// configuration opens into the active window (`open_launch_config_window`): a group of
+    /// the layout becomes a new group here. Gives the tabs it opened, in the order of the
+    /// layout.
+    pub(crate) fn remote_open_layout(
+        &mut self,
+        window: WindowTemplate,
+        ctx: &mut ViewContext<Self>,
+    ) -> Vec<EntityId> {
+        let before: Vec<EntityId> = self.tabs.iter().map(|tab| tab.pane_group.id()).collect();
+        self.open_launch_config_window(window, ctx);
+        made_since(&before, self.tabs.iter().map(|tab| tab.pane_group.id()))
+    }
+
     /// All tabs of this window, to be taken over by another one. The caller moves their views
     /// there and closes this window with `close_window_for_content_transfer`.
     pub(crate) fn remote_give_away_tabs(
@@ -456,9 +471,33 @@ fn groups_are_runs<T: PartialEq>(row: &[Option<T>]) -> bool {
     true
 }
 
+/// What is there `now` and was not there `before`, in the order it was made. A view gets the
+/// next number when it is made, and the tabs of a layout are made in its order: so this is the
+/// order of the layout, also when a pinned group has moved some of them to the front of the
+/// window since.
+pub(crate) fn made_since<T: Copy + Ord>(before: &[T], now: impl Iterator<Item = T>) -> Vec<T> {
+    let mut made: Vec<T> = now.filter(|id| !before.contains(id)).collect();
+    made.sort();
+    made
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{groups_are_runs, remote_slot};
+    use super::{groups_are_runs, made_since, remote_slot};
+
+    /// The tabs a layout opened are told in the order of the layout, wherever in the window
+    /// they stand now.
+    #[test]
+    fn the_tabs_a_layout_opened_in_its_order() {
+        // The window had 3 and 5. The layout made 11, 12 and 13, and its pinned group moved
+        // 12 and 13 to the front.
+        let now = [12, 13, 3, 5, 11];
+        assert_eq!(made_since(&[3, 5], now.into_iter()), vec![11, 12, 13]);
+        // A new window: all of its tabs.
+        assert_eq!(made_since(&[], [8, 7].into_iter()), vec![7, 8]);
+        // Nothing was opened.
+        assert_eq!(made_since(&[3, 5], [5, 3].into_iter()), Vec::<u32>::new());
+    }
 
     /// The row after the move, as `apply_remote_tab_move` works it out.
     fn moved(

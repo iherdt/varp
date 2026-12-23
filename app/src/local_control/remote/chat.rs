@@ -170,8 +170,8 @@ pub(super) async fn open(
                             )
                         };
                         let shows = which::runs_far(&look, shell, &on_screen, far::sessions);
-                        let (record, route) = match shows {
-                            which::Far::Shows(record, route) => (record, route),
+                        let session = match shows {
+                            which::Far::Shows(session) => session,
                             // The list did not come. The call for the conversation asks the
                             // machine once more itself.
                             which::Far::Silent(Some(before)) => before,
@@ -198,7 +198,7 @@ pub(super) async fn open(
                                 }));
                             }
                         };
-                        let record = *record;
+                        let which::FarSession { record, route, .. } = *session;
                         let name = record.name;
                         let (id, feed) =
                             far::open_session(&route, &record.session).map_err(|missing| {
@@ -296,6 +296,16 @@ pub(super) enum Source {
 const PICTURES_BACK: usize = 3;
 
 impl Source {
+    /// For tests: a place that nothing is read from, on this computer or on another machine.
+    #[cfg(test)]
+    pub(super) fn of_nothing(here: bool) -> Self {
+        let file = match here {
+            true => File::Reported(std::path::PathBuf::new()),
+            false => File::Far(far::Route(Vec::new()), String::new()),
+        };
+        Self::File(Files::new(file))
+    }
+
     /// The session runs on this computer, and the files its messages name are here.
     pub(super) fn is_here(&self) -> bool {
         match self {

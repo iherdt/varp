@@ -5,11 +5,11 @@ use std::str::FromStr as _;
 use ::local_control::{ActionKind, PROTOCOL_VERSION, RequestEnvelope};
 use base64::Engine as _;
 use serde_json::{Value, json};
-use warpui::{ModelContext, ViewHandle};
+use warpui::{ModelContext, ViewHandle, WindowId};
 
 use super::super::LocalControlBridge;
 use super::keeper::memory;
-use super::{OpError, OpResult, REMOTE_PROTOCOL_VERSION, Request, closing, state};
+use super::{OpError, OpResult, REMOTE_PROTOCOL_VERSION, Request, closing, layouts, state};
 use crate::pane_group::{PaneGroup, PaneId};
 use crate::terminal::TerminalView;
 use crate::workspace::Workspace;
@@ -75,6 +75,8 @@ const OPERATIONS: &[&str] = &[
     "tab.move",
     "tab.close",
     "layout.open",
+    // Not called by itself: `layout.open` takes `into`, a window to open the tabs in.
+    "layout.open.into",
     "window.close",
     "window.merge",
     "watch",
@@ -146,7 +148,9 @@ pub(super) fn handle(
         "tab.rename" => tab_rename(args, ctx),
         "tab.move" => tab_move(args, ctx),
         "tab.close" => closing::tab(args, ctx),
-        "layout.open" => layout_open(args, ctx),
+        // The connection asks for it itself (`handle_request`), to tell the tabs of a new
+        // window too; this is the same without them.
+        "layout.open" => layout_open(args, ctx).map(|(answer, _)| answer),
         "window.close" => closing::window(args, ctx),
         "window.merge" => window_merge(args, ctx),
         other => Err(OpError::new(
@@ -194,7 +198,8 @@ fn control(bridge: &mut LocalControlBridge, args: &Value, ctx: &mut Ctx) -> OpRe
     let action = required_str(args, "action")?;
     // A tab needs a window, and the app goes on without one when its last was closed.
     if action == "tab.create" && workspaces(ctx).is_empty() {
-        return layout_open(&json!({ "name": "New Tab", "tabs": [{}] }), ctx);
+        return layout_open(&json!({ "name": "New Tab", "tabs": [{}] }), ctx)
+            .map(|(answer, _)| answer);
     }
     let envelope = json!({
         "protocol_version": PROTOCOL_VERSION,
@@ -510,23 +515,101 @@ fn window_merge(args: &Value, ctx: &mut Ctx) -> OpResult {
     Ok(json!({ "moved": moved, "closed": closed, "tabs": tabs, "window": target.to_string() }))
 }
 
-/// Opens tabs a phone sends, taken from another Mac's tab list, in a new window, the way a
-/// saved layout opens (see `layouts::launch_config_from_args`).
-fn layout_open(args: &Value, ctx: &mut Ctx) -> OpResult {
-    let launch_config =
-        super::layouts::launch_config_from_args(args).map_err(OpError::bad_request)?;
+/// The windows that were there before `layout.open` asked for a new one, by their ids. The new
+/// window is made when the main thread is done with the request, so its tabs are not known in
+/// the answer yet: [`tabs_of_new_window`] reads them afterwards.
+pub(super) type WindowsBefore = Vec<String>;
+
+/// Opens tabs a phone sends, taken from another Mac's tab list, the way a saved layout opens
+/// (see `layouts::launch_config_from_args`): in a new window, or with `into` in a window that
+/// is there (`"front"` for the one in front, or its id), beside the tabs it has.
+///
+/// The answer says how many tabs the layout has (`opened`) and which tabs they are now
+/// (`tabs`, their ids in the order of the layout, and `window`). For a new window these two
+/// are not known yet: `tabs` is empty, and what comes with the answer says which windows
+/// there were.
+pub(super) fn layout_open(
+    args: &Value,
+    ctx: &mut Ctx,
+) -> Result<(Value, Option<WindowsBefore>), OpError> {
+    let into = layouts::where_to(args).map_err(OpError::bad_request)?;
+    let launch_config = layouts::launch_config_from_args(args).map_err(OpError::bad_request)?;
     let count = launch_config
         .windows
         .first()
         .map_or(0, |window| window.tabs.len());
-    if let Some(room) = super::layouts::room_for_tabs().filter(|room| *room < count) {
+    if let Some(room) = layouts::room_for_tabs().filter(|room| *room < count) {
         return Err(OpError::new(
             "no_room",
             format!("this computer has terminals left for {room} more tabs, not for {count}"),
         ));
     }
-    super::layouts::open_in_new_window(launch_config, ctx);
-    Ok(json!({ "opened": count }))
+    let all = workspaces(ctx);
+    let workspace = match &into {
+        layouts::Where::NewWindow => None,
+        // Without a window there is none in front: a new one, as without `into`.
+        layouts::Where::Front => front_workspace(&all, ctx),
+        layouts::Where::Window(wanted) => {
+            let found = all
+                .iter()
+                .find(|workspace| workspace.window_id(ctx).to_string() == *wanted)
+                .cloned();
+            Some(found.ok_or_else(|| OpError::not_found("no such window"))?)
+        }
+    };
+    let Some(workspace) = workspace else {
+        let before: WindowsBefore = ctx.window_ids().map(|id| id.to_string()).collect();
+        layouts::open_in_new_window(launch_config, ctx);
+        return Ok((json!({ "opened": count, "tabs": [] }), Some(before)));
+    };
+    let Some(template) = launch_config.windows.into_iter().next() else {
+        return Err(OpError::bad_request("no tabs"));
+    };
+    let window = workspace.window_id(ctx).to_string();
+    let opened = workspace.update(ctx, |workspace, ctx| {
+        workspace.remote_open_layout(template, ctx)
+    });
+    let tabs: Vec<String> = opened.iter().map(ToString::to_string).collect();
+    Ok((
+        json!({ "opened": count, "tabs": tabs, "window": window }),
+        None,
+    ))
+}
+
+/// The window in front that holds tabs (see `layouts::in_front`).
+fn front_workspace(all: &[ViewHandle<Workspace>], ctx: &mut Ctx) -> Option<ViewHandle<Workspace>> {
+    let windows: Vec<WindowId> = all
+        .iter()
+        .map(|workspace| workspace.window_id(ctx))
+        .collect();
+    let active = ctx.windows().active_window();
+    let active_last = ctx.windows().frontmost_window_id();
+    let ordered = ctx.windows().ordered_window_ids();
+    let front = layouts::in_front(&windows, active, active_last, &ordered)?;
+    let at = windows.iter().position(|window| *window == front)?;
+    all.get(at).cloned()
+}
+
+/// The window that was not there `before`, and its tabs in the order they were made, which is
+/// the order of the layout that opened it (see `Workspace::remote_open_layout`). `None` when
+/// no window has come: the tabs are not known then, which is not to say that none opened.
+pub(super) fn tabs_of_new_window(
+    before: &[String],
+    ctx: &mut Ctx,
+) -> Option<(String, Vec<String>)> {
+    for workspace in workspaces(ctx) {
+        let window = workspace.window_id(ctx).to_string();
+        if before.contains(&window) {
+            continue;
+        }
+        let tabs = workspace.read(ctx, |workspace, _| {
+            let now = workspace.tab_views().map(|tab| tab.id());
+            crate::workspace::view::remote_ops::made_since(&[], now)
+        });
+        let tabs = tabs.iter().map(ToString::to_string).collect();
+        return Some((window, tabs));
+    }
+    None
 }
 
 /// Puts the tab `tab` right `before` or right `after` another tab of its

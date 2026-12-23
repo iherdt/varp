@@ -70,7 +70,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use warp_core::channel::ChannelState;
 use warpui::{Entity, ModelContext, ModelSpawner, SingletonEntity};
 
@@ -321,6 +321,36 @@ struct Open {
     gone: bool,
 }
 
+impl Open {
+    /// A conversation or an agent is opened again: what followed it so far ends. Where the
+    /// files of a conversation are stays known until the new place is put down: what is read
+    /// of it while it opens (a picture, a step, an earlier part) is read from there.
+    fn opens_again(&mut self, key: &str) {
+        if let Some(task) = self.subscriptions.remove(key) {
+            task.abort();
+        }
+    }
+
+    /// Puts down what was opened. For a client that has gone meanwhile it ends at once.
+    fn follows(
+        &mut self,
+        key: String,
+        task: tokio::task::JoinHandle<()>,
+        chat: Option<chat::Source>,
+    ) {
+        if self.gone {
+            task.abort();
+            return;
+        }
+        if let Some(before) = self.subscriptions.insert(key.clone(), task) {
+            before.abort();
+        }
+        if let Some(chat) = chat {
+            self.chats.insert(key, chat);
+        }
+    }
+}
+
 type Opened = Arc<Mutex<Open>>;
 
 fn opened(open: &Opened) -> MutexGuard<'_, Open> {
@@ -330,13 +360,25 @@ fn opened(open: &Opened) -> MutexGuard<'_, Open> {
 /// The key under which the `push.` requests of a client wait for each other.
 const PUSH: &str = "push";
 
+/// How many requests of one client may be under way at a time besides the ones answered in
+/// line ([`later`]). With all of them under way the next such request waits, and with it
+/// everything the client sends after it: a client that asks without end, or does not take its
+/// answers, is not read from meanwhile.
+const UNDER_WAY_MOST: u32 = 8;
+
+/// The place of one request that is under way, given back when it is answered.
+type Slot = Option<OwnedSemaphorePermit>;
+
 /// Everything one client has running besides plain requests.
-#[derive(Default)]
 struct ConnectionTasks {
     open: Opened,
     /// The last of the requests that are answered one after the other while the client goes
     /// on, by what they are about: the key of a subscription, or [`PUSH`].
     pending: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// What was started for this client and is of no use without it, to end it with the client.
+    started: Vec<tokio::task::AbortHandle>,
+    /// The places for requests that are under way ([`UNDER_WAY_MOST`]).
+    under_way: Arc<Semaphore>,
     watch: Option<tokio::task::JoinHandle<()>>,
     /// Panes this client asked to use its own size. They get their size back
     /// when the client says so or goes away.
@@ -349,41 +391,132 @@ struct ConnectionTasks {
     sessions_again: Arc<AtomicBool>,
 }
 
+impl Default for ConnectionTasks {
+    fn default() -> Self {
+        Self {
+            open: Opened::default(),
+            pending: HashMap::new(),
+            started: Vec::new(),
+            under_way: Arc::new(Semaphore::new(UNDER_WAY_MOST as usize)),
+            watch: None,
+            resized: HashMap::new(),
+            uploads: HashMap::new(),
+            sessions: None,
+            sessions_again: Arc::default(),
+        }
+    }
+}
+
+/// What comes of `work`, also when it panics: then the error `internal`. A request is always
+/// answered; the client that sent it waits for nothing else.
+async fn whole<W>(work: W) -> OpResult
+where
+    W: std::future::Future<Output = OpResult>,
+{
+    use futures::FutureExt as _;
+
+    match std::panic::AssertUnwindSafe(work).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => {
+            log::error!("a request of a client ended in a panic");
+            Err(OpError::new(
+                "internal",
+                "something went wrong in Varp while this was done",
+            ))
+        }
+    }
+}
+
 impl ConnectionTasks {
     /// Starts `work` and answers the request `id` with what comes of it, while the client goes
-    /// on. What was started before under the same `key` is finished first: requests about one
-    /// thing (a conversation that is opened, then closed) keep their order, and nothing else
-    /// waits for them.
-    fn after_the_last<W>(&mut self, key: &str, id: Value, out_tx: &mpsc::Sender<String>, work: W)
-    where
+    /// on. `stays`: it is finished also when the client goes away meanwhile.
+    fn start<W>(
+        &mut self,
+        id: Value,
+        out_tx: &mpsc::Sender<String>,
+        slot: Slot,
+        stays: bool,
+        work: W,
+    ) where
+        W: std::future::Future<Output = OpResult> + Send + 'static,
+    {
+        let out_tx = out_tx.clone();
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            let result = whole(work).await;
+            let _ = out_tx.send(response_line(&id, result)).await;
+        });
+        if !stays {
+            self.ends_with_the_client(&task);
+        }
+    }
+
+    /// As [`Self::start`], for requests about one thing (a conversation that is opened, then
+    /// closed): what was started before under the same `key` is finished first, so they keep
+    /// their order, and nothing else waits for them. Work whose turn comes after the client
+    /// has gone is not begun (but for what a phone registers for notifications, [`PUSH`]).
+    fn after_the_last<W>(
+        &mut self,
+        key: &str,
+        id: Value,
+        out_tx: &mpsc::Sender<String>,
+        slot: Slot,
+        work: W,
+    ) where
         W: std::future::Future<Output = OpResult> + Send + 'static,
     {
         self.pending.retain(|_, task| !task.is_finished());
         let before = self.pending.remove(key);
         let out_tx = out_tx.clone();
+        let open = self.open.clone();
+        let stays = key == PUSH;
         let task = tokio::spawn(async move {
+            let _slot = slot;
             if let Some(before) = before {
                 let _ = before.await;
             }
-            let result = work.await;
+            let gone = opened(&open).gone;
+            if gone && !stays {
+                return;
+            }
+            let result = whole(work).await;
             let _ = out_tx.send(response_line(&id, result)).await;
         });
+        if !stays {
+            self.ends_with_the_client(&task);
+        }
         self.pending.insert(key.to_owned(), task);
+    }
+
+    fn ends_with_the_client(&mut self, task: &tokio::task::JoinHandle<()>) {
+        self.started.retain(|task| !task.is_finished());
+        self.started.push(task.abort_handle());
+    }
+}
+
+/// Waits until everything that was started for a client and is answered later is done, or
+/// until nothing can be written to the client any more: `true` then. A client may send a
+/// request and close its side at once (`nc -U`), and still reads the answer.
+async fn all_answered(under_way: &Semaphore, writer: &mut tokio::task::JoinHandle<()>) -> bool {
+    tokio::select! {
+        _ = under_way.acquire_many(UNDER_WAY_MOST) => false,
+        _ = writer => true,
     }
 }
 
 impl Drop for ConnectionTasks {
     fn drop(&mut self) {
-        for (key, task) in self.pending.drain() {
-            // What a phone registered for notifications is put down also when the phone has
-            // gone meanwhile. Nothing else is of use without the client.
-            if key != PUSH {
-                task.abort();
-            }
+        // First, so that what waits for its turn does not begin.
+        opened(&self.open).gone = true;
+        // Nothing of this is of use without the client: also not the requests in the middle of
+        // a row, which nothing else holds. What a phone registered for notifications is put
+        // down all the same, and is not among these.
+        for task in self.started.drain(..) {
+            task.abort();
         }
+        self.pending.clear();
         {
             let mut open = opened(&self.open);
-            open.gone = true;
             for (_, task) in open.subscriptions.drain() {
                 task.abort();
             }
@@ -408,21 +541,9 @@ async fn chat_open(
 ) -> OpResult {
     let target = chat::Target::from_args(&args)?;
     let key = target.key();
-    {
-        let mut open = opened(&open);
-        if let Some(task) = open.subscriptions.remove(&key) {
-            task.abort();
-        }
-        open.chats.remove(&key);
-    }
+    opened(&open).opens_again(&key);
     let (answer, task, source) = chat::open(target, key.clone(), spawner, out_tx).await?;
-    let mut open = opened(&open);
-    if open.gone {
-        task.abort();
-    } else {
-        open.subscriptions.insert(key.clone(), task);
-        open.chats.insert(key, source);
-    }
+    opened(&open).follows(key, task, Some(source));
     Ok(answer)
 }
 
@@ -434,17 +555,9 @@ async fn agent_open(
     out_tx: mpsc::Sender<String>,
 ) -> OpResult {
     let (pane, key) = agent::key(&args)?;
-    let before = opened(&open).subscriptions.remove(&key);
-    if let Some(task) = before {
-        task.abort();
-    }
+    opened(&open).opens_again(&key);
     let (answer, task) = agent::open(pane, key.clone(), spawner, out_tx).await?;
-    let mut open = opened(&open);
-    if open.gone {
-        task.abort();
-    } else {
-        open.subscriptions.insert(key, task);
-    }
+    opened(&open).follows(key, task, None);
     Ok(answer)
 }
 
@@ -472,6 +585,29 @@ enum Later {
     No(Request),
 }
 
+/// Whether a request of this name may be started and answered later ([`later`]). Such a one
+/// takes a place among the requests under way ([`UNDER_WAY_MOST`]) before it is looked at.
+fn starts_later(op: &str) -> bool {
+    matches!(
+        op,
+        "agent.do"
+            | "agent.open"
+            | "agent.close"
+            | "agent.addon"
+            | "chat.open"
+            | "chat.close"
+            | "chat.picture"
+            | "chat.file"
+            | "chat.step"
+            | "chat.earlier"
+            | "file.put"
+    ) || (op.starts_with("push.") && op != SEEN)
+}
+
+/// `push.seen` says which pane a phone shows right now. It waits for nothing, and it is
+/// answered in line: behind a slower `push.` request the time it counts from would begin late.
+const SEEN: &str = "push.seen";
+
 /// Starts what may take a while and lets the client go on meanwhile: a conversation or an
 /// agent that is looked for (another machine may have to answer), a part of a conversation
 /// that is read, a file that is passed on to another machine, what the relay is asked. Each
@@ -481,12 +617,16 @@ enum Later {
 /// What a person types stays in line and so in order (`pane.write`, `pane.run`, keys, and
 /// `pane.detach`, which presses keys too), and so do the pieces of a file: only the last
 /// step of `file.put`, passing the stored file on, is waited for here.
+///
+/// `slot` is the place the request has among those under way: it goes along with what is
+/// started, and is free again at once when the request is answered in line after all.
 fn later(
     request: Request,
     spawner: &BridgeSpawner,
     out_tx: &mpsc::Sender<String>,
     tasks: &mut ConnectionTasks,
     phone: Option<&str>,
+    slot: Slot,
 ) -> Later {
     let id = request.id.clone();
     // Its own copy of the name: the request itself goes along with what is started.
@@ -496,19 +636,17 @@ fn later(
             // Takes as long as the agent's screen does, and the client goes on
             // meanwhile. It is finished also when the client goes away: not
             // left in the middle of a menu.
-            let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
-            tokio::spawn(async move {
-                let result = agent::do_op(&request.args, spawner).await;
-                let _ = out_tx.send(response_line(&id, result)).await;
+            let spawner = spawner.clone();
+            tasks.start(id, out_tx, slot, true, async move {
+                agent::do_op(&request.args, spawner).await
             });
         }
         "chat.picture" | "chat.file" | "chat.step" | "chat.earlier" => {
             // Read meanwhile: the conversation it stands in goes on.
             let source = chat::Target::from_args(&request.args)
                 .map(|target| opened(&tasks.open).chats.get(&target.key()).cloned());
-            let out_tx = out_tx.clone();
-            tokio::spawn(async move {
-                let result = match source {
+            tasks.start(id, out_tx, slot, false, async move {
+                match source {
                     Ok(Some(source)) => match request.op.as_str() {
                         "chat.file" => previews::file(source, request.args).await,
                         "chat.step" => steps::step(source, request.args).await,
@@ -519,8 +657,7 @@ fn later(
                         "that conversation is not open: chat.open comes first",
                     )),
                     Err(err) => Err(err),
-                };
-                let _ = out_tx.send(response_line(&id, result)).await;
+                }
             });
         }
         "chat.open" | "chat.close" => {
@@ -530,7 +667,7 @@ fn later(
             };
             let (open, spawner, sender) = (tasks.open.clone(), spawner.clone(), out_tx.clone());
             let closes = key.clone();
-            tasks.after_the_last(&key, id, out_tx, async move {
+            tasks.after_the_last(&key, id, out_tx, slot, async move {
                 match request.op.as_str() {
                     "chat.open" => chat_open(request.args, open, spawner, sender).await,
                     _ => close(&open, &closes),
@@ -544,7 +681,7 @@ fn later(
             };
             let (open, spawner, sender) = (tasks.open.clone(), spawner.clone(), out_tx.clone());
             let closes = key.clone();
-            tasks.after_the_last(&key, id, out_tx, async move {
+            tasks.after_the_last(&key, id, out_tx, slot, async move {
                 match request.op.as_str() {
                     "agent.open" => agent_open(request.args, open, spawner, sender).await,
                     _ => close(&open, &closes),
@@ -552,11 +689,12 @@ fn later(
             });
         }
         "agent.addon" => {
-            tasks.after_the_last("agent.addon", id, out_tx, agent::addon_op(request.args));
+            let work = agent::addon_op(request.args);
+            tasks.after_the_last("agent.addon", id, out_tx, slot, work);
         }
-        name if name.starts_with("push.") => {
+        name if name.starts_with("push.") && name != SEEN => {
             let phone = phone.map(str::to_owned);
-            tasks.after_the_last(PUSH, id, out_tx, async move {
+            tasks.after_the_last(PUSH, id, out_tx, slot, async move {
                 push::op(&request.op, &request.args, phone.as_deref()).await
             });
         }
@@ -569,10 +707,9 @@ fn later(
             if answer.get("path").is_none() || request.args.get("tab").is_none() {
                 return Later::Answered(Ok(answer));
             }
-            let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
-            tokio::spawn(async move {
-                let result = files::pass_on(answer, &request.args, &spawner).await;
-                let _ = out_tx.send(response_line(&id, result)).await;
+            let spawner = spawner.clone();
+            tasks.start(id, out_tx, slot, true, async move {
+                files::pass_on(answer, &request.args, &spawner).await
             });
         }
         _ => return Later::No(request),
@@ -668,15 +805,33 @@ async fn serve_stream(
             }
         };
         let id = request.id.clone();
-        let result = match later(request, &spawner, &out_tx, &mut tasks, phone.as_deref()) {
+        // A place among the requests under way, for one that is answered later. With all
+        // places taken this waits, and nothing more is read from the client meanwhile.
+        let slot = if starts_later(&request.op) {
+            let under_way = tasks.under_way.clone();
+            under_way.acquire_owned().await.ok()
+        } else {
+            None
+        };
+        let phone = phone.as_deref();
+        let result = match later(request, &spawner, &out_tx, &mut tasks, phone, slot) {
             Later::Started => continue,
             Later::Answered(result) => result,
-            Later::No(request) => handle_request(request, &spawner, &out_tx, &mut tasks).await,
+            Later::No(request) => {
+                handle_request(request, &spawner, &out_tx, &mut tasks, phone).await
+            }
         };
         if out_tx.send(response_line(&id, result)).await.is_err() {
             break;
         }
     }
+
+    // The client has said all it had to say, or is gone. What it asked for and is still under
+    // way is answered all the same, for as long as something can be written to it: a client
+    // may send a request and close its side at once.
+    let mut writer = writer;
+    let under_way = tasks.under_way.clone();
+    let writer_ended = all_answered(&under_way, &mut writer).await;
 
     // A viewer that left without saying so must not leave panes at its size.
     for (_, pane) in tasks.resized.drain() {
@@ -686,7 +841,9 @@ async fn serve_stream(
     }
     drop(tasks);
     drop(out_tx);
-    let _ = writer.await;
+    if !writer_ended {
+        let _ = writer.await;
+    }
     Ok(())
 }
 
@@ -698,8 +855,10 @@ async fn handle_request(
     spawner: &BridgeSpawner,
     out_tx: &mpsc::Sender<String>,
     tasks: &mut ConnectionTasks,
+    phone: Option<&str>,
 ) -> OpResult {
     match request.op.as_str() {
+        SEEN => push::op(SEEN, &request.args, phone).await,
         "pane.subscribe" => {
             let pane = ops::PaneRef::from_args(&request.args)?;
             let key = pane.key();
@@ -742,6 +901,28 @@ async fn handle_request(
                 .spawn(move |_, ctx| ops::pane_resize(&pane, None, ctx))
                 .await
                 .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
+        }
+        "layout.open" => {
+            let closing = |_| OpError::new("app_closing", "Warp is shutting down");
+            let args = request.args;
+            let (mut answer, new_window) = spawner
+                .spawn(move |_, ctx| ops::layout_open(&args, ctx))
+                .await
+                .map_err(closing)??;
+            // A new window is made when the main thread is done with that request. Asked
+            // once more, it is there, and its tabs can be told.
+            if let Some(before) = new_window {
+                let found = spawner
+                    .spawn(move |_, ctx| ops::tabs_of_new_window(&before, ctx))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some((window, tabs)) = found {
+                    answer["window"] = json!(window);
+                    answer["tabs"] = json!(tabs);
+                }
+            }
+            Ok(answer)
         }
         "client.note" => agent::note(&request.args),
         "agent.many" => agent::many::start(&request.args, spawner.clone()),
@@ -885,6 +1066,13 @@ mod tests {
         (answer["id"].clone(), answer["data"].clone())
     }
 
+    /// Whether this comes to an end within a moment.
+    async fn soon<T>(wait: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::time::timeout(Duration::from_millis(100), wait)
+            .await
+            .ok()
+    }
+
     /// One slow request does not keep the others waiting, and requests about the same
     /// thing are still answered in the order they came.
     #[tokio::test]
@@ -892,21 +1080,23 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
         let mut tasks = ConnectionTasks::default();
         let (let_go, held) = oneshot::channel::<()>();
-        tasks.after_the_last("chat:FERN", json!(1), &out_tx, async move {
+        tasks.after_the_last("chat:FERN", json!(1), &out_tx, None, async move {
             let _ = held.await;
             Ok(json!("opened"))
         });
-        tasks.after_the_last("chat:FERN", json!(2), &out_tx, async {
+        tasks.after_the_last("chat:FERN", json!(2), &out_tx, None, async {
             Ok(json!("closed"))
         });
-        tasks.after_the_last("chat:PINE", json!(3), &out_tx, async { Ok(json!("other")) });
+        tasks.after_the_last("chat:PINE", json!(3), &out_tx, None, async {
+            Ok(json!("other"))
+        });
         // The one about another conversation is answered while the first still waits.
         assert_eq!(answered(&mut out_rx).await, (json!(3), json!("other")));
         let _ = let_go.send(());
         assert_eq!(answered(&mut out_rx).await, (json!(1), json!("opened")));
         assert_eq!(answered(&mut out_rx).await, (json!(2), json!("closed")));
         // An error is an answer like any other, under the id of its request.
-        tasks.after_the_last("chat:FERN", json!(4), &out_tx, async {
+        tasks.after_the_last("chat:FERN", json!(4), &out_tx, None, async {
             Err(OpError::not_found("no such conversation"))
         });
         let line = out_rx.recv().await.expect("an answer");
@@ -927,13 +1117,9 @@ mod tests {
             let _alive = alive;
             std::future::pending::<()>().await;
         });
-        opened(&open)
-            .subscriptions
-            .insert("chat:FERN".to_owned(), follows);
+        opened(&open).follows("chat:FERN".to_owned(), follows, None);
         let idle = tokio::spawn(std::future::pending::<()>());
-        opened(&open)
-            .subscriptions
-            .insert("agent:PINE".to_owned(), idle);
+        opened(&open).follows("agent:PINE".to_owned(), idle, None);
         assert_eq!(
             close(&open, "chat:MAPLE").expect("answered"),
             json!({ "was_open": false })
@@ -948,29 +1134,231 @@ mod tests {
         assert!(opened(&open).subscriptions.is_empty());
         // The task that followed was ended: what it held is let go.
         assert!(ended.await.is_err());
+        // What finishes opening only now ends at once, and is not put down.
+        let (late_alive, late_ended) = oneshot::channel::<()>();
+        let late = tokio::spawn(async move {
+            let _alive = late_alive;
+            std::future::pending::<()>().await;
+        });
+        opened(&open).follows(
+            "chat:FERN".to_owned(),
+            late,
+            Some(chat::Source::of_nothing(true)),
+        );
+        assert!(late_ended.await.is_err());
+        assert!(opened(&open).subscriptions.is_empty());
+        assert!(opened(&open).chats.is_empty());
     }
 
-    /// Requests that wait for their turn are not begun once the client has gone. What a
-    /// phone registers for notifications is the exception: it is put down all the same.
+    /// Requests that wait for their turn are not begun once the client has gone, wherever in
+    /// their row they stand. What a phone registers for notifications is the exception: it is
+    /// put down all the same.
     #[tokio::test]
     async fn what_waits_for_its_turn_ends_with_the_client() {
         let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
         let mut tasks = ConnectionTasks::default();
         let (let_go, held) = oneshot::channel::<()>();
         let (let_register, registering) = oneshot::channel::<()>();
-        tasks.after_the_last("chat:FERN", json!(1), &out_tx, async move {
+        let begun = Arc::new(AtomicBool::new(false));
+        let under_way = tasks.under_way.clone();
+        let slot = || under_way.clone().try_acquire_owned().ok();
+        tasks.after_the_last("chat:FERN", json!(1), &out_tx, slot(), async move {
             let _ = held.await;
             Ok(json!("opened"))
         });
-        tasks.after_the_last(PUSH, json!(2), &out_tx, async move {
+        // In the middle of the row: nothing but the one after it holds on to this one.
+        let middle = begun.clone();
+        tasks.after_the_last("chat:FERN", json!(2), &out_tx, slot(), async move {
+            middle.store(true, Ordering::Relaxed);
+            Ok(json!("opened again"))
+        });
+        tasks.after_the_last("chat:FERN", json!(3), &out_tx, slot(), async {
+            Ok(json!("closed"))
+        });
+        tasks.after_the_last(PUSH, json!(4), &out_tx, slot(), async move {
             let _ = registering.await;
             Ok(json!("registered"))
         });
+        assert_eq!(under_way.available_permits(), UNDER_WAY_MOST as usize - 4);
         drop(tasks);
         let _ = let_go.send(());
         let _ = let_register.send(());
-        assert_eq!(answered(&mut out_rx).await, (json!(2), json!("registered")));
+        assert_eq!(answered(&mut out_rx).await, (json!(4), json!("registered")));
         drop(out_tx);
         assert_eq!(out_rx.recv().await, None);
+        assert!(!begun.load(Ordering::Relaxed));
+        // And every place is free again.
+        assert_eq!(under_way.available_permits(), UNDER_WAY_MOST as usize);
+    }
+
+    /// A client may send a request and close its side at once (`nc -U`): what it asked for
+    /// is answered all the same, for as long as something can be written to it.
+    #[tokio::test]
+    async fn what_is_under_way_is_answered_after_the_client_has_said_all() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
+        let mut tasks = ConnectionTasks::default();
+        let under_way = tasks.under_way.clone();
+        let (let_go, held) = oneshot::channel::<()>();
+        let slot = under_way.clone().acquire_owned().await.ok();
+        tasks.after_the_last("chat:FERN", json!(1), &out_tx, slot, async move {
+            let _ = held.await;
+            Ok(json!("opened"))
+        });
+        let slot = under_way.clone().acquire_owned().await.ok();
+        tasks.start(json!(2), &out_tx, slot, false, async { Ok(json!("read")) });
+        // The writer of a client that still listens.
+        let (end_writer, writer_ends) = oneshot::channel::<()>();
+        let mut writer = tokio::spawn(async move {
+            let _ = writer_ends.await;
+        });
+        assert_eq!(answered(&mut out_rx).await, (json!(2), json!("read")));
+        // One request is still under way: not done yet.
+        assert_eq!(soon(all_answered(&under_way, &mut writer)).await, None);
+        let _ = let_go.send(());
+        assert_eq!(
+            soon(all_answered(&under_way, &mut writer)).await,
+            Some(false)
+        );
+        assert_eq!(answered(&mut out_rx).await, (json!(1), json!("opened")));
+
+        // Nothing can be written to the client any more: no use waiting for what is under way.
+        let (_never, held) = oneshot::channel::<()>();
+        let slot = under_way.clone().acquire_owned().await.ok();
+        tasks.after_the_last("chat:FERN", json!(3), &out_tx, slot, async move {
+            let _ = held.await;
+            Ok(json!("opened"))
+        });
+        let _ = end_writer.send(());
+        assert_eq!(
+            soon(all_answered(&under_way, &mut writer)).await,
+            Some(true)
+        );
+    }
+
+    /// No more than a few requests of a client are under way at a time: the next one waits
+    /// for a place, and the client is not read from meanwhile.
+    #[tokio::test]
+    async fn a_client_has_a_few_requests_under_way_and_no_more() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
+        let mut tasks = ConnectionTasks::default();
+        let under_way = tasks.under_way.clone();
+        let mut held = Vec::new();
+        for number in 0..UNDER_WAY_MOST {
+            let slot = soon(under_way.clone().acquire_owned()).await;
+            assert!(slot.is_some(), "a place for request {number}");
+            let (let_go, waits) = oneshot::channel::<()>();
+            held.push(let_go);
+            // Requests in a row count like any other: each has its place while it waits.
+            let key = if number % 2 == 0 {
+                "chat:FERN"
+            } else {
+                "chat:PINE"
+            };
+            let slot = slot.and_then(Result::ok);
+            tasks.after_the_last(key, json!(number), &out_tx, slot, async move {
+                let _ = waits.await;
+                Ok(json!("done"))
+            });
+        }
+        // All places are taken: the next request waits.
+        assert!(soon(under_way.clone().acquire_owned()).await.is_none());
+        // One is answered: there is a place again.
+        let _ = held.remove(0).send(());
+        assert_eq!(answered(&mut out_rx).await, (json!(0), json!("done")));
+        assert!(soon(under_way.clone().acquire_owned()).await.is_some());
+
+        // What is typed, and what waits for nothing, takes no place.
+        for op in [
+            "pane.write",
+            "pane.run",
+            "pane.detach",
+            "pane.subscribe",
+            "sessions",
+            SEEN,
+        ] {
+            assert!(!starts_later(op), "{op}");
+        }
+        for op in [
+            "chat.open",
+            "chat.close",
+            "agent.open",
+            "agent.do",
+            "chat.earlier",
+        ] {
+            assert!(starts_later(op), "{op}");
+        }
+        for op in ["agent.addon", "push.register", "push.activity", "file.put"] {
+            assert!(starts_later(op), "{op}");
+        }
+    }
+
+    async fn panics() -> OpResult {
+        panic!("made for the test")
+    }
+
+    /// A request is answered also when what it started panics, and the requests after it
+    /// are answered as ever.
+    #[tokio::test]
+    async fn a_request_that_panics_is_answered_too() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
+        let mut tasks = ConnectionTasks::default();
+        tasks.after_the_last("chat:FERN", json!(1), &out_tx, None, panics());
+        tasks.after_the_last("chat:FERN", json!(2), &out_tx, None, async {
+            Ok(json!("closed"))
+        });
+        tasks.start(json!(3), &out_tx, None, false, panics());
+        let mut codes = HashMap::new();
+        for _ in 0..3 {
+            let line = out_rx.recv().await.expect("an answer");
+            let answer: Value = serde_json::from_str(&line).expect("a line of JSON");
+            let id = answer["id"].as_u64().expect("an id");
+            codes.insert(id, answer["error"]["code"].as_str().map(str::to_owned));
+        }
+        assert_eq!(codes[&1].as_deref(), Some("internal"));
+        assert_eq!(codes[&2], None);
+        assert_eq!(codes[&3].as_deref(), Some("internal"));
+    }
+
+    /// While a conversation is opened again, what is read of it (a picture, a step, an
+    /// earlier part) is read from where it was: its place is known until the new one is.
+    #[test]
+    fn a_conversation_that_opens_again_can_be_read_meanwhile() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let follows = || runtime.spawn(std::future::pending::<()>());
+        let mut open = Open::default();
+        let key = "chat:FERN";
+        open.follows(
+            key.to_owned(),
+            follows(),
+            Some(chat::Source::of_nothing(true)),
+        );
+        let before = open.subscriptions[key].abort_handle();
+        // It is opened again: nothing follows it for now, and it can still be read.
+        open.opens_again(key);
+        assert!(!open.subscriptions.contains_key(key));
+        assert!(open.chats.get(key).is_some_and(chat::Source::is_here));
+        // Opening it did not work: it stays readable as it was.
+        open.opens_again(key);
+        assert!(open.chats.contains_key(key));
+        // Opened: read from the new place from now on.
+        open.follows(
+            key.to_owned(),
+            follows(),
+            Some(chat::Source::of_nothing(false)),
+        );
+        assert!(open.chats.get(key).is_some_and(|chat| !chat.is_here()));
+        assert!(open.subscriptions.contains_key(key));
+        // An agent that is followed has no such place, and leaves the others alone.
+        open.follows("agent:FERN".to_owned(), follows(), None);
+        assert_eq!(open.chats.len(), 1);
+        // What followed before was ended.
+        runtime.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(before.is_finished());
     }
 }

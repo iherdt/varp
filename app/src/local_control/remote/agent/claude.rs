@@ -93,6 +93,12 @@ pub(super) struct Found {
     last: Option<Value>,
     numbers: Numbers,
     read_at: Option<Instant>,
+    /// What says that the pane shows this session: its process here, or for a session of
+    /// another machine the name on the screen. `false` for one of another machine that is only
+    /// known from before (`which::FarSession::named`).
+    named: bool,
+    /// For a session of another machine: when that machine last said that it runs.
+    confirmed: Option<Instant>,
 }
 
 enum Place {
@@ -176,9 +182,18 @@ pub(super) fn find_far(
     seen: &Seen,
 ) -> Result<Option<Found>, Silent> {
     match which::runs_far(look, shell, seen, far::sessions) {
-        which::Far::Shows(record, route) => {
+        which::Far::Shows(session) => {
+            let which::FarSession {
+                record,
+                route,
+                named,
+                unseen,
+            } = *session;
             let known = false;
-            Ok(Some(found(*record, Place::Far { route, known })))
+            let mut found = found(record, Place::Far { route, known });
+            found.named = named;
+            found.confirmed = Instant::now().checked_sub(unseen);
+            Ok(Some(found))
         }
         which::Far::Nothing => Ok(None),
         which::Far::Silent(_) => Err(Silent),
@@ -200,6 +215,8 @@ fn found(record: Record, place: Place) -> Found {
         last: None,
         numbers: Numbers::default(),
         read_at: None,
+        named: true,
+        confirmed: None,
     }
 }
 
@@ -209,6 +226,8 @@ pub(super) fn carried_on(before: Found, now: Found) -> Found {
     if before.record.session == now.record.session && before.is_far() == now.is_far() {
         Found {
             record: now.record,
+            named: now.named,
+            confirmed: now.confirmed,
             ..before
         }
     } else {
@@ -223,6 +242,23 @@ impl Found {
 
     pub(super) fn session(&self) -> &str {
         &self.record.session
+    }
+
+    /// Its process, when it runs on this computer.
+    pub(super) fn pid_here(&self) -> Option<u32> {
+        (!self.is_far()).then_some(self.record.pid)
+    }
+
+    /// A session of another machine that nothing on the screen names now: the pane showed it
+    /// before, and may have left it since without leaving the connection.
+    pub(super) fn is_kept_only(&self) -> bool {
+        self.is_far() && !self.named
+    }
+
+    /// For a session of another machine that its machine has not confirmed for a while: for
+    /// how many seconds (`which::unseen_said`).
+    fn unseen(&self) -> Option<u64> {
+        which::unseen_said(self.confirmed?.elapsed())
     }
 
     /// Its process on this computer has ended: it is gone, or its number has gone to another
@@ -273,13 +309,25 @@ impl Found {
                 *known = true;
             }
         }
-        Some(snapshot(
+        let snapshot = snapshot(
             &self.record,
             self.is_far(),
             self.last.as_ref(),
             &self.numbers,
             now(),
-        ))
+        );
+        Some(self.told(snapshot))
+    }
+
+    /// The snapshot as a client is told it. For a session whose machine has not said for a
+    /// while that it runs, with for how long. Not known is not gone: it stays, and is no longer
+    /// said to be at work or to wait.
+    fn told(&self, mut snapshot: Snapshot) -> Snapshot {
+        if let Some(unseen) = self.unseen() {
+            snapshot.unseen = Some(unseen);
+            snapshot.state = None;
+        }
+        snapshot
     }
 }
 
@@ -631,6 +679,7 @@ fn snapshot(
         meters,
         can,
         screen: None,
+        unseen: None,
         choices: Choices {
             models: if anthropic {
                 models(&numbers.models)
@@ -846,6 +895,8 @@ mod tests {
                 last: None,
                 numbers: Numbers::default(),
                 read_at: None,
+                named: true,
+                confirmed: None,
             };
             let started = Instant::now();
             let snapshot = found.snapshot().unwrap();
@@ -860,6 +911,37 @@ mod tests {
                 started.elapsed(),
             );
         }
+    }
+
+    /// A session of another machine that its machine has not confirmed for a while stays, with
+    /// for how long, and is no longer said to be at work.
+    #[test]
+    fn a_far_session_that_is_not_confirmed_says_so() {
+        let told = |ago: u64| {
+            let found = Found {
+                place: Place::Far {
+                    route: Route(vec!["me@mini".to_owned()]),
+                    known: true,
+                },
+                record: record(),
+                last: None,
+                numbers: Numbers::default(),
+                read_at: None,
+                named: false,
+                confirmed: Instant::now().checked_sub(Duration::from_secs(ago)),
+            };
+            assert!(found.confirmed.is_some(), "this machine runs for longer");
+            found.told(snapshot(&found.record, true, None, &found.numbers, NOW))
+        };
+        // Its machine said a minute ago that it runs: as ever, and nothing more is told.
+        let fresh = serde_json::to_value(told(60)).unwrap();
+        assert_eq!(fresh.get("unseen"), None);
+        assert!(fresh.get("state").is_some());
+        // Not for more than three minutes: it stays, and nobody knows what it does.
+        let old = serde_json::to_value(told(200)).unwrap();
+        assert_eq!(old["unseen"], 180);
+        assert_eq!(old.get("state"), None);
+        assert_eq!(old["session"], fresh["session"]);
     }
 
     #[test]
