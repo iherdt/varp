@@ -470,6 +470,8 @@ async fn a_real_restart() {
         last: None,
         numbers: Default::default(),
         read_at: None,
+        named: true,
+        confirmed: None,
     });
     let wish = Wish {
         stop_tasks: std::env::var("AGENT_STOP").is_ok(),
