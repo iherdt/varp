@@ -72,7 +72,7 @@ impl Keeper for Screen {
         let windows = look.children(server).iter().copied().filter(in_window);
         let windows: Vec<u32> = windows.collect();
         Some(View {
-            kept: session.kept(typed(client), server),
+            kept: session.kept(&typed(client), server),
             shows: match windows.as_slice() {
                 [] => Shows::Nothing,
                 [only] => Shows::Window(*only),

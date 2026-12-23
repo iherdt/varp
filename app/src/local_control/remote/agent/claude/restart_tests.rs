@@ -174,6 +174,23 @@ fn claude_itself_is_started_with_what_it_had() {
     let refused = command("claude --append-system-prompt be brief").unwrap_err();
     assert!(refused.contains("--append-system-prompt"), "{refused}");
     assert!(command("claude --settings {\"a\":\"$(id)\"}").is_err());
+    // A message it was started with may hold words that read like options. They are never
+    // taken for options: it would come back with permissions that it was not given.
+    let refused =
+        command("claude fix the crash when --dangerously-skip-permissions is set").unwrap_err();
+    assert!(
+        refused.contains("--dangerously-skip-permissions") && refused.contains("message"),
+        "{refused}"
+    );
+    assert!(command("claude --chrome look at this --settings evil.json").is_err());
+    assert!(command("claude review --permission-mode=bypassPermissions").is_err());
+    // Other words with a dash in a message are words.
+    assert_eq!(
+        command("claude --chrome why does ls -la print --color codes"),
+        Ok(format!(
+            r"claude --resume {ID} --chrome --model=claude-fable-5-2\[1m\] --effort=max"
+        ))
+    );
     // What it is on is not known: nothing is said about it.
     let plain = way(&in_tmux("claude", "claude"), ID, "x", &Settings::default());
     assert_eq!(plain, Ok(Way::Command(format!("claude --resume {ID}"))));
