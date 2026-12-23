@@ -46,6 +46,7 @@ const OPERATIONS: &[&str] = &[
     "agent.many.state",
     "agent.many.stop",
     "agent.addon",
+    "client.note",
     "chat.open",
     "chat.close",
     "chat.earlier",

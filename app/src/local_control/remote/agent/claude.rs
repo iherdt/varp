@@ -164,36 +164,46 @@ pub(super) fn seen(snapshot: &mut Snapshot, rows: &[String], cols: usize) {
     snapshot.screen = Some(screen);
 }
 
-/// The session in a pane, here or on the machine the pane is connected to.
-pub(super) fn find(look: &Look, shell: Option<u32>, seen: &Seen) -> Option<Found> {
-    let home = dirs::home_dir()?;
-    let here = sessions::resolve(look, shell, seen);
-    let (record, place) = match here {
-        Some(record) => {
-            let file = transcript::session_file(&home, &record.session);
-            let seen = None;
-            (record, Place::Here { home, file, seen })
-        }
-        None => {
-            let name = seen.named.as_ref()?;
-            let route = far::route(look, shell?, seen)?;
-            let records = far::sessions(&route)?;
-            let mut named = records.into_iter().filter(|record| record.name == *name);
-            let record = match (named.next(), named.next()) {
-                (Some(record), None) => record,
-                _ => return None,
-            };
-            let known = false;
-            (record, Place::Far { route, known })
-        }
+/// The machine that a pane is connected to does not answer: what runs there is not known.
+pub(super) struct Silent;
+
+/// The session on the machine the pane is connected to.
+pub(super) fn find_far(
+    look: &Look,
+    shell: Option<u32>,
+    seen: &Seen,
+) -> Result<Option<Found>, Silent> {
+    let there = || Some((seen.named.as_ref()?, far::route(look, shell?, seen)?));
+    let Some((name, route)) = there() else {
+        return Ok(None);
     };
-    Some(Found {
+    let records = far::sessions(&route).ok_or(Silent)?;
+    let mut named = records.into_iter().filter(|record| record.name == *name);
+    Ok(match (named.next(), named.next()) {
+        (Some(record), None) => {
+            let known = false;
+            Some(found(record, Place::Far { route, known }))
+        }
+        _ => None,
+    })
+}
+
+/// A session on this computer.
+pub(super) fn here(record: Record) -> Option<Found> {
+    let home = dirs::home_dir()?;
+    let file = transcript::session_file(&home, &record.session);
+    let seen = None;
+    Some(found(record, Place::Here { home, file, seen }))
+}
+
+fn found(record: Record, place: Place) -> Found {
+    Found {
         record,
         place,
         last: None,
         numbers: Numbers::default(),
         read_at: None,
-    })
+    }
 }
 
 /// What was found before, brought up to date with a new look at the pane:
@@ -216,6 +226,11 @@ impl Found {
 
     pub(super) fn session(&self) -> &str {
         &self.record.session
+    }
+
+    /// Its process on this computer has ended. (Of another machine's that is not known.)
+    pub(super) fn has_ended(&self) -> bool {
+        !self.is_far() && sessions::started(self.record.pid).is_none()
     }
 
     /// Reads what has changed and puts the snapshot together.
