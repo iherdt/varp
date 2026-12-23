@@ -560,6 +560,7 @@ async fn handle_request(
             chat::closed(was_open)
         }
         "agent.addon" => agent::addon_op(request.args).await,
+        "client.note" => agent::note(&request.args),
         "agent.many" => agent::many::start(&request.args, spawner.clone()),
         "agent.many.state" => agent::many::state(&request.args),
         "agent.many.stop" => agent::many::stop(&request.args),
