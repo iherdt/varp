@@ -401,30 +401,26 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
 }
 
 /// The record of the session a pane shows from the machine it is connected
-/// to. `machines` holds what the machines asked so far have answered.
+/// to. `machines` holds what the machines asked so far have answered. Which session it is, is
+/// asked where it is asked for every pane (`which`). A machine that does not answer just now
+/// says nothing: the session the pane showed last stays listed, as it was known then.
 fn far_record(
     look: &Look,
     pane: &Shown,
     seen: &Seen,
     machines: &mut Vec<(Route, Option<Vec<Record>>)>,
 ) -> Option<(Record, Route)> {
-    let name = seen.named.as_ref()?;
-    let route = far::route(look, pane.shell?, seen)?;
-    let at = match machines.iter().position(|(known, _)| *known == route) {
-        Some(at) => at,
+    let asked = |route: &Route| match machines.iter().find(|(known, _)| known == route) {
+        Some((_, records)) => records.clone(),
         None => {
-            let records = far::sessions(&route);
-            machines.push((route.clone(), records));
-            machines.len() - 1
+            let records = far::sessions(route);
+            machines.push((route.clone(), records.clone()));
+            records
         }
     };
-    let mut named = machines[at]
-        .1
-        .as_ref()?
-        .iter()
-        .filter(|record| record.name == *name);
-    match (named.next(), named.next()) {
-        (Some(record), None) => Some((record.clone(), route)),
-        _ => None,
+    match which::runs_far(look, pane.shell, seen, asked) {
+        which::Far::Shows(record, route) => Some((*record, route)),
+        which::Far::Silent(before) => before.map(|(record, route)| (*record, route)),
+        which::Far::Nothing => None,
     }
 }

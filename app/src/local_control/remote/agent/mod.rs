@@ -241,11 +241,13 @@ impl InTab {
     }
 
     /// Whether its process has ended: the one sure sign that it is gone, whatever a look at the pane finds.
+    /// Nothing else says so: not a connection to the agent that closed, not a report that cannot be
+    /// read just now.
     fn has_ended(&self) -> bool {
         match self {
             InTab::Claude(found) => found.has_ended(),
-            InTab::Codex(found) => found.is_gone(),
-            InTab::Live(report) => report.again().is_none(),
+            InTab::Codex(found) => found.has_ended(),
+            InTab::Live(report) => report.has_ended(),
         }
     }
 }
@@ -260,7 +262,81 @@ enum Looked {
 /// The code of an answer that says nothing about the pane: the computer is busy.
 const UNSEEN: &str = "unavailable";
 
+/// What a look at the pane came to.
+enum Sought {
+    Found(InTab),
+    /// No agent is in the pane.
+    Nothing,
+    /// The process of an agent runs in the pane, but the agent cannot be asked just now (its server
+    /// does not answer). That says nothing about the agent.
+    Unread,
+}
+
+impl Sought {
+    fn now(&self) -> Now {
+        match self {
+            Sought::Found(_) => Now::Agent,
+            Sought::Nothing => Now::Nothing,
+            Sought::Unread => Now::Unread,
+        }
+    }
+
+    fn found(self) -> Found {
+        match self {
+            Sought::Found(found) => Some(found),
+            Sought::Nothing | Sought::Unread => None,
+        }
+    }
+}
+
+/// [`Sought`], without what was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Now {
+    Agent,
+    Nothing,
+    Unread,
+}
+
+/// What a new look at the pane means for the agent that was found before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Means {
+    /// What was found before stands.
+    Stays,
+    /// It stands, and this was one more look in a row that found nothing.
+    Missed,
+    /// What the look found is in the pane now: an agent, or none.
+    Changed,
+}
+
+/// Not known is not gone. `was` is `None` when no agent was found before, and otherwise says
+/// whether the process of that agent has ended; `misses` counts the looks in a row that found
+/// nothing. A look in between the regular ones (`regular` is false; made because the agent itself
+/// went quiet) does not count as one of them: three of those pass in a moment.
+fn means(was: Option<bool>, now: Now, misses: u32, regular: bool) -> Means {
+    match (now, was) {
+        (Now::Agent, _) => Means::Changed,
+        // Its process runs, the pane shows nothing of it: a record that is being written, a tmux
+        // that is slow. Only after some looks in a row is it gone from the pane.
+        (Now::Nothing, Some(false)) if misses < MISSES => {
+            if regular {
+                Means::Missed
+            } else {
+                Means::Stays
+            }
+        }
+        (Now::Nothing, _) => Means::Changed,
+        // The agent before has ended, and what is there now cannot be asked yet.
+        (Now::Unread, Some(true)) => Means::Changed,
+        (Now::Unread, _) => Means::Stays,
+    }
+}
+
+/// The agent in the pane, for a first look: one that cannot be asked just now is none yet.
 async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError> {
+    seek(pane, spawner).await.map(Sought::found)
+}
+
+async fn seek(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Sought, OpError> {
     let seen = chat::seen(pane, spawner).await?;
     let runs = tokio::task::spawn_blocking(move || {
         let look = Look::here()?;
@@ -292,15 +368,18 @@ async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError>
         )
     })?;
     Ok(match runs {
-        Looked::Here(which::Runs::Claude(record)) => {
-            claude::here(*record).map(|found| InTab::Claude(Box::new(found)))
-        }
-        Looked::Here(which::Runs::Codex(running)) => codex::find(running)
-            .await
-            .map(|found| InTab::Codex(Box::new(found))),
-        Looked::Here(which::Runs::Live(report)) => Some(InTab::Live(report)),
-        Looked::Far(found) => Some(InTab::Claude(found)),
-        Looked::Nothing => None,
+        Looked::Here(which::Runs::Claude(record)) => match claude::here(*record) {
+            Some(found) => Sought::Found(InTab::Claude(Box::new(found))),
+            None => Sought::Unread,
+        },
+        // Its process is there. A server that does not answer is not the same as no Codex.
+        Looked::Here(which::Runs::Codex(running)) => match codex::find(running).await {
+            Some(found) => Sought::Found(InTab::Codex(Box::new(found))),
+            None => Sought::Unread,
+        },
+        Looked::Here(which::Runs::Live(report)) => Sought::Found(InTab::Live(report)),
+        Looked::Far(found) => Sought::Found(InTab::Claude(found)),
+        Looked::Nothing => Sought::Nothing,
     })
 }
 
@@ -340,11 +419,11 @@ async fn look(found: Found) -> (Found, Option<Snapshot>) {
             (Some(InTab::Codex(found)), snapshot)
         }
         Some(InTab::Live(report)) => {
-            let Some(report) = report.again() else {
-                return (None, None);
-            };
+            // A report that cannot be read just now says nothing: what it said last stands.
+            // Whether the agent has ended, its process says (`has_ended`).
+            let report = report.again().map(Box::new).unwrap_or(report);
             let snapshot = report.snapshot();
-            (Some(InTab::Live(Box::new(report))), Some(snapshot))
+            (Some(InTab::Live(report)), Some(snapshot))
         }
     }
 }
@@ -370,32 +449,38 @@ async fn follow(
     loop {
         tokio::time::sleep(LOOK_INTERVAL).await;
         looks += 1;
-        // Whether it is gone, for an agent that says everything at once.
+        // Whether it went quiet, for an agent that says everything at once: the connection to it
+        // closed, its report cannot be read. That is a reason to look at the pane again soon,
+        // and no more than that.
         let told = match &found {
             Some(InTab::Codex(found)) => Some(found.is_gone()),
             Some(InTab::Live(report)) => Some(report.again().is_none()),
             _ => None,
         };
-        if looks % FIND_EVERY == 0 || told == Some(true) {
-            match find(&pane, &spawner).await {
-                Ok(None)
-                    if found.as_ref().is_some_and(|found| !found.has_ended())
-                        && misses < MISSES =>
-                {
-                    misses += 1;
-                }
-                Ok(now) => {
-                    misses = 0;
-                    let why = match (&now, &found) {
-                        (Some(_), _) => "found in the pane",
-                        (None, Some(found)) if found.has_ended() => "its process has ended",
-                        _ => "not found in the pane any more",
-                    };
-                    ended = now.is_none() && found.as_ref().map_or(ended, InTab::has_ended);
-                    let before = session_and_name(&found);
-                    found = carried_on(found, now);
-                    if before != session_and_name(&found) {
-                        log_as(&key, before, session_and_name(&found), why);
+        let regular = looks % FIND_EVERY == 0;
+        let soon = told == Some(true) && looks % READ_EVERY == 0;
+        if regular || soon {
+            match seek(&pane, &spawner).await {
+                Ok(sought) => {
+                    let was = found.as_ref().map(InTab::has_ended);
+                    match means(was, sought.now(), misses, regular) {
+                        Means::Stays => {}
+                        Means::Missed => misses += 1,
+                        Means::Changed => {
+                            let now = sought.found();
+                            misses = 0;
+                            let why = match (&now, was) {
+                                (Some(_), _) => "found in the pane",
+                                (None, Some(true)) => "its process has ended",
+                                _ => "not found in the pane any more",
+                            };
+                            ended = now.is_none() && was.unwrap_or(ended);
+                            let before = session_and_name(&found);
+                            found = carried_on(found, now);
+                            if before != session_and_name(&found) {
+                                log_as(&key, before, session_and_name(&found), why);
+                            }
+                        }
                     }
                 }
                 // It could not be told what runs: what was found before stands.
@@ -691,7 +776,37 @@ pub(super) async fn addon_op(args: Value) -> OpResult {
 
 #[cfg(test)]
 mod tests {
-    use super::AtWork;
+    use super::{AtWork, MISSES, Means, Now, means};
+
+    /// Not known is not gone: only its process says that an agent has ended.
+    #[test]
+    fn what_a_look_at_the_pane_means() {
+        let (runs, ended, none) = (Some(false), Some(true), None);
+        // An agent in the pane is what the pane shows, whatever was there before.
+        for was in [runs, ended, none] {
+            assert_eq!(means(was, Now::Agent, 0, true), Means::Changed);
+        }
+        // Nothing found while its process runs: it stays for some looks in a row.
+        for misses in 0..MISSES {
+            assert_eq!(means(runs, Now::Nothing, misses, true), Means::Missed);
+        }
+        assert_eq!(means(runs, Now::Nothing, MISSES, true), Means::Changed);
+        // A look in between, made because the agent went quiet, is not one of them.
+        assert_eq!(means(runs, Now::Nothing, 0, false), Means::Stays);
+        assert_eq!(means(runs, Now::Nothing, MISSES, false), Means::Changed);
+        // Its process has ended: gone at once.
+        assert_eq!(means(ended, Now::Nothing, 0, true), Means::Changed);
+        assert_eq!(means(ended, Now::Nothing, 0, false), Means::Changed);
+        assert_eq!(means(none, Now::Nothing, 0, true), Means::Changed);
+        // An agent that cannot be asked just now (the connection to it closed, its server is
+        // busy) is still there, for however many looks.
+        assert_eq!(means(runs, Now::Unread, 0, true), Means::Stays);
+        assert_eq!(means(runs, Now::Unread, MISSES + 5, true), Means::Stays);
+        assert_eq!(means(runs, Now::Unread, 0, false), Means::Stays);
+        assert_eq!(means(none, Now::Unread, 0, true), Means::Stays);
+        // The one before has ended and another is starting in its place.
+        assert_eq!(means(ended, Now::Unread, 0, true), Means::Changed);
+    }
 
     /// The second is refused at once, without letting go of what the first holds. (It waited for
     /// ever, and with it everything a phone asked for.)
