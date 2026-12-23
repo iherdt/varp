@@ -160,30 +160,57 @@ pub(super) async fn open(
                     Some(record) => record.session,
                     None => {
                         // Not a session of this Mac. The pane may show one of
-                        // the machine it is connected to.
-                        let name = on_screen.named.clone().ok_or_else(|| {
-                            OpError::not_found("no Claude Code session was found in this pane")
-                        })?;
-                        let route = shell
-                            .and_then(|shell| far::route(&look, shell, &on_screen))
-                            .ok_or_else(|| {
-                                OpError::not_found(format!(
-                                    "the session {name} does not run on this Mac, and the pane \
-                                     shows no ssh or mosh connection to follow"
-                                ))
-                            })?;
+                        // the machine it is connected to. Which one, is asked where it is
+                        // asked for every pane: while a question hides the name on the
+                        // screen, the session the pane showed last is it.
+                        let away = || {
+                            OpError::not_found(
+                                "the machine this pane is connected to did not answer (this \
+                                 Mac must be able to log in there with ssh without a password)",
+                            )
+                        };
+                        let shows = which::runs_far(&look, shell, &on_screen, far::sessions);
+                        let (record, route) = match shows {
+                            which::Far::Shows(record, route) => (record, route),
+                            // The list did not come. The call for the conversation asks the
+                            // machine once more itself.
+                            which::Far::Silent(Some(before)) => before,
+                            which::Far::Silent(None) => return Err(away()),
+                            which::Far::Nothing => {
+                                let name = on_screen.named.clone().ok_or_else(|| {
+                                    OpError::not_found(
+                                        "no Claude Code session was found in this pane",
+                                    )
+                                })?;
+                                let connected = shell
+                                    .and_then(|shell| far::route(&look, shell, &on_screen))
+                                    .is_some();
+                                return Err(OpError::not_found(if connected {
+                                    format!(
+                                        "no running session {name} was found on the machine \
+                                         this pane is connected to"
+                                    )
+                                } else {
+                                    format!(
+                                        "the session {name} does not run on this Mac, and the \
+                                         pane shows no ssh or mosh connection to follow"
+                                    )
+                                }));
+                            }
+                        };
+                        let record = *record;
+                        let name = record.name;
                         let (id, feed) =
-                            far::open(&route, &name).map_err(|missing| match missing {
-                                far::Missing::Machine => OpError::not_found(
-                                    "the machine this pane is connected to did not answer (this \
-                                     Mac must be able to log in there with ssh without a password)",
-                                ),
-                                far::Missing::Session => OpError::not_found(format!(
-                                    "no running session {name} was found on the machine this \
+                            far::open_session(&route, &record.session).map_err(|missing| {
+                                match missing {
+                                    far::Missing::Machine => away(),
+                                    far::Missing::Session => OpError::not_found(format!(
+                                        "no running session {name} was found on the machine this \
                                      pane is connected to"
-                                )),
-                                far::Missing::File => {
-                                    OpError::not_found("that session has no file on its machine")
+                                    )),
+                                    far::Missing::File => OpError::not_found(
+                                        "that session has no file on its machine",
+                                    ),
                                 }
                             })?;
                         let history =
@@ -508,12 +535,15 @@ pub(super) async fn earlier(source: Source, before: u64) -> OpResult {
     Ok(json!({ "items": items, "earlier": earlier }))
 }
 
-/// `_feed` keeps the copy of a far session's file growing for as long as it
-/// is followed.
+/// `feed` keeps the copy of a far session's file growing for as long as it
+/// is followed. The call that fills it may stop (the connection broke): it is started again,
+/// and the client is told nothing, since nothing has changed for it. Only when that keeps
+/// failing is the client told that the conversation is no longer followed, with the event a
+/// subscription to a pane ends with too, and why: `{"event":"closed","sub":KEY,"error":{...}}`.
 async fn follow(
     key: String,
     mut history: History,
-    _feed: Option<far::Feed>,
+    mut feed: Option<far::Feed>,
     out_tx: mpsc::Sender<String>,
 ) {
     let mut chunk = vec![0u8; 256 * 1024];
@@ -535,16 +565,78 @@ async fn follow(
                 items.extend(history.reader.items(&line));
             }
         }
-        if items.is_empty() {
-            continue;
+        if !items.is_empty() {
+            let event = json!({ "event": "chat", "sub": key, "items": items });
+            if out_tx.send(event.to_string()).await.is_err() {
+                return;
+            }
         }
-        let event = json!({ "event": "chat", "sub": key, "items": items });
-        if out_tx.send(event.to_string()).await.is_err() {
+        if !tended(&mut feed).await {
+            let _ = out_tx.send(lost(&key)).await;
             return;
         }
     }
 }
 
+/// Looks after the call that fills the copy of a far conversation, and starts it again when
+/// that is due. `false` when it has been given up: the copy grows no more.
+async fn tended(feed: &mut Option<far::Feed>) -> bool {
+    let Some(mut copy) = feed.take() else {
+        return true;
+    };
+    let copy = match copy.tend() {
+        far::Tend::Runs | far::Tend::Waits => copy,
+        // The far machine is asked: not on a thread that others wait for.
+        far::Tend::Due => {
+            let resumed = tokio::task::spawn_blocking(move || {
+                copy.resume();
+                copy
+            });
+            match resumed.await {
+                Ok(copy) => copy,
+                Err(_) => return false,
+            }
+        }
+        far::Tend::Lost => return false,
+    };
+    *feed = Some(copy);
+    true
+}
+
+/// What a client is told when a far conversation is no longer followed.
+fn lost(key: &str) -> String {
+    json!({
+        "event": "closed",
+        "sub": key,
+        "error": {
+            "code": "unavailable",
+            "message": "the machine this conversation runs on is not reached any more; \
+                        open the conversation again to go on",
+        },
+    })
+    .to_string()
+}
+
 pub(super) fn closed(was_open: bool) -> OpResult {
     Ok(json!({ "was_open": was_open }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A far conversation that is given up says so, under the key of its subscription and
+    /// with a reason a client can show.
+    #[test]
+    fn a_conversation_that_is_no_longer_followed_says_so() {
+        let said: Value = serde_json::from_str(&lost("chat:2:1")).unwrap();
+        assert_eq!(said["event"], "closed");
+        assert_eq!(said["sub"], "chat:2:1");
+        assert_eq!(said["error"]["code"], "unavailable");
+        assert!(
+            said["error"]["message"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
+    }
 }

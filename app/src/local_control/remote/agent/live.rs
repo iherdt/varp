@@ -148,9 +148,25 @@ fn question(value: &Value) -> Option<Question> {
     })
 }
 
+/// Whether `path` is in `folder` or below it: as it is written (never through `..`), and as it
+/// is once every link on the way is followed. A path that leads nowhere is in no folder.
+fn stays_in(folder: &Path, path: &Path) -> bool {
+    let climbs = path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir));
+    if climbs {
+        return false;
+    }
+    let (Ok(folder), Ok(real)) = (folder.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    real != folder && real.starts_with(&folder)
+}
+
 impl Report {
     fn read(file: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(file).ok()?;
+        // The file itself, in the folder of the reports: a link to a file elsewhere is none.
+        let meta = std::fs::symlink_metadata(file).ok()?;
         if !meta.is_file() || meta.len() > LARGEST {
             return None;
         }
@@ -169,19 +185,18 @@ impl Report {
         })
     }
 
-    /// A file it names. One without a folder is beside the report. Never through `..`,
-    /// and only a file of this user: a report cannot have a phone read another's file.
+    /// A file it names, beside the report: in the folder of the reports or below it, by its
+    /// name there or by its whole path. Never through `..` or through a link that leads out of
+    /// the folder, and only a file of this user: a report cannot have a phone read a file, or
+    /// write to a socket, that is not the agent's own.
     fn beside(&self, field: &str) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt as _;
         let name = self.said[field].as_str().filter(|name| !name.is_empty())?;
-        let path = Path::new(name);
-        if path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-        {
+        let folder = self.file.parent()?;
+        let path = folder.join(name);
+        if !stays_in(folder, &path) {
             return None;
         }
-        let path = self.file.parent()?.join(path);
         let owner = std::fs::symlink_metadata(&path).ok()?.uid();
         // SAFETY: getuid cannot fail.
         (owner == unsafe { libc::getuid() }).then_some(path)
@@ -307,9 +322,16 @@ impl Report {
         }
     }
 
-    /// The same report as it is now.
+    /// The same report as it is now. `None` when it cannot be read just now, which says nothing
+    /// about the agent (see `has_ended`).
     pub(super) fn again(&self) -> Option<Self> {
         Self::read(&self.file).filter(|now| now.pid == self.pid)
+    }
+
+    /// Whether its process has ended: the one sure sign that the agent is gone. The process
+    /// says it; a report that is missing or cannot be read does not.
+    pub(super) fn has_ended(&self) -> bool {
+        !is_its(sessions::started(self.pid), self.at)
     }
 
     /// The report in the words of the tab list.
@@ -447,6 +469,13 @@ async fn ask(socket: &Path, request: &Value) -> Result<(), OpError> {
     ))
 }
 
+/// Whether the process that has a report's number now is the one the report is about: it was
+/// started before the report was written at `at`. `started` is `None` when no process has
+/// that number.
+fn is_its(started: Option<u64>, at: u64) -> bool {
+    started.is_some_and(|started| started <= at.saturating_add(SAME_START))
+}
+
 /// The reports of the agents that run. What an agent left behind when it
 /// ended is removed.
 pub(in super::super) fn reports(home: &Path, processes: &Processes) -> Vec<Report> {
@@ -462,13 +491,10 @@ pub(in super::super) fn reports(home: &Path, processes: &Processes) -> Vec<Repor
         let Some(report) = Report::read(&file) else {
             continue;
         };
-        if processes.contains_key(&report.pid) {
-            // The number may have gone to another process since.
-            let started = sessions::started(report.pid);
-            if started.is_some_and(|started| started <= report.at + SAME_START) {
-                found.push(report);
-                continue;
-            }
+        // The number may have gone to another process since.
+        if processes.contains_key(&report.pid) && is_its(sessions::started(report.pid), report.at) {
+            found.push(report);
+            continue;
         }
         remove(&folder, &report);
     }

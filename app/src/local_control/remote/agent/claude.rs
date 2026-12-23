@@ -31,7 +31,7 @@ use super::super::sessions::{self, Record};
 use super::super::transcript;
 use super::{
     Choice, Choices, Doing, FORMAT_VERSION, Kind, Meter, Model, Session, Snapshot, Source, State,
-    addon, millis, now, screen::Screen,
+    addon, millis, now, screen::Screen, which,
 };
 
 /// How long the numbers of the account stand before they are read again.
@@ -167,25 +167,22 @@ pub(super) fn seen(snapshot: &mut Snapshot, rows: &[String], cols: usize) {
 /// The machine that a pane is connected to does not answer: what runs there is not known.
 pub(super) struct Silent;
 
-/// The session on the machine the pane is connected to.
+/// The session on the machine the pane is connected to. Which one that is, is asked where it
+/// is asked for every pane (`which`): the name on the screen says it, and while a question hides
+/// the name, the session the pane showed last stays.
 pub(super) fn find_far(
     look: &Look,
     shell: Option<u32>,
     seen: &Seen,
 ) -> Result<Option<Found>, Silent> {
-    let there = || Some((seen.named.as_ref()?, far::route(look, shell?, seen)?));
-    let Some((name, route)) = there() else {
-        return Ok(None);
-    };
-    let records = far::sessions(&route).ok_or(Silent)?;
-    let mut named = records.into_iter().filter(|record| record.name == *name);
-    Ok(match (named.next(), named.next()) {
-        (Some(record), None) => {
+    match which::runs_far(look, shell, seen, far::sessions) {
+        which::Far::Shows(record, route) => {
             let known = false;
-            Some(found(record, Place::Far { route, known }))
+            Ok(Some(found(*record, Place::Far { route, known })))
         }
-        _ => None,
-    })
+        which::Far::Nothing => Ok(None),
+        which::Far::Silent(_) => Err(Silent),
+    }
 }
 
 /// A session on this computer.
@@ -228,9 +225,10 @@ impl Found {
         &self.record.session
     }
 
-    /// Its process on this computer has ended. (Of another machine's that is not known.)
+    /// Its process on this computer has ended: it is gone, or its number has gone to another
+    /// process since. (Of another machine's that is not known.)
     pub(super) fn has_ended(&self) -> bool {
-        !self.is_far() && sessions::started(self.record.pid).is_none()
+        !self.is_far() && sessions::has_ended(&self.record)
     }
 
     /// Reads what has changed and puts the snapshot together.

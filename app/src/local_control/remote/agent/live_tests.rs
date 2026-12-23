@@ -161,6 +161,84 @@ fn what_an_ended_agent_left_is_removed() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// What a report names is beside it: a phone is not sent to a file or a socket elsewhere.
+#[test]
+fn what_a_report_names_stays_beside_it() {
+    let home = home("beside");
+    let reports = folder(&home);
+    let outside = home.join("secret.jsonl");
+    std::fs::write(&outside, "").unwrap();
+    std::fs::write(reports.join("chat.jsonl"), "").unwrap();
+    std::fs::create_dir_all(reports.join("shop")).unwrap();
+    std::fs::write(reports.join("shop").join("chat.jsonl"), "").unwrap();
+    std::os::unix::fs::symlink(&outside, reports.join("link.jsonl")).unwrap();
+    let chat = |name: &str| {
+        let mut said = small(7);
+        said["chat"] = json!(name);
+        let file = write(&home, "a.json", &said);
+        Report::read(&file).unwrap().chat()
+    };
+    assert_eq!(chat("chat.jsonl"), Some(reports.join("chat.jsonl")));
+    assert_eq!(
+        chat("shop/chat.jsonl"),
+        Some(reports.join("shop").join("chat.jsonl"))
+    );
+    // By its whole path too, as long as that is in the folder.
+    let whole = reports.join("chat.jsonl");
+    assert_eq!(chat(whole.to_str().unwrap()), Some(whole.clone()));
+    // Not a file elsewhere: by its path, through `..`, or through a link.
+    assert_eq!(chat(outside.to_str().unwrap()), None);
+    assert_eq!(chat("../../../secret.jsonl"), None);
+    assert_eq!(chat("shop/../../../../secret.jsonl"), None);
+    assert_eq!(chat("link.jsonl"), None);
+    // Nor what is not there, or the folder itself.
+    assert_eq!(chat("missing.jsonl"), None);
+    assert_eq!(chat("."), None);
+    assert!(stays_in(&reports, &whole));
+    assert!(!stays_in(&reports, &reports));
+    assert!(!stays_in(&reports, &outside));
+    assert!(!stays_in(&reports, &reports.join("link.jsonl")));
+
+    // A report that is a link to a file elsewhere is no report.
+    let elsewhere = home.join("elsewhere.json");
+    std::fs::write(&elsewhere, small(7).to_string()).unwrap();
+    let link = reports.join("b.json");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    assert!(Report::read(&elsewhere).is_some());
+    assert_eq!(Report::read(&link), None);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Whether an agent has ended, its process says. A report that cannot be read says nothing.
+#[test]
+fn a_report_that_cannot_be_read_does_not_say_that_its_agent_ended() {
+    let home = home("unread");
+    let me = std::process::id();
+    let file = write(&home, "a.json", &small(me));
+    let report = Report::read(&file).unwrap();
+    assert!(!report.has_ended());
+    // Half written, then gone: not known, and the process still runs.
+    std::fs::write(&file, "{\"v\": 1, \"pid\"").unwrap();
+    assert_eq!(report.again(), None);
+    assert!(!report.has_ended());
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(report.again(), None);
+    assert!(!report.has_ended());
+    // A process that is not there has ended, whatever its report says.
+    let file = write(&home, "b.json", &small(4_000_000));
+    let gone = Report::read(&file).unwrap();
+    assert!(gone.again().is_some());
+    assert!(gone.has_ended());
+
+    // The process a report is about was started before the report was written.
+    assert!(is_its(Some(1_000), 5_000));
+    assert!(is_its(Some(5_000 + SAME_START), 5_000));
+    // The number went to a process that was started later.
+    assert!(!is_its(Some(5_001 + SAME_START), 5_000));
+    assert!(!is_its(None, 5_000));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// An agent that takes requests: it answers each with the next of `answers`
 /// and gives back what it was asked.
 fn agent(socket: &Path, answers: Vec<Value>) -> tokio::task::JoinHandle<Vec<Value>> {

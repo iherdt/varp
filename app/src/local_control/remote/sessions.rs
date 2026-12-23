@@ -58,6 +58,43 @@ pub(super) struct Record {
     pub unwatched: bool,
     /// It was started ahead of time, for a session to come (`spare`).
     pub spare: bool,
+    /// When the session began in its process, in milliseconds since 1970 (`startedAt`). 0 when
+    /// the record does not say.
+    pub started: u64,
+}
+
+/// A process begins a moment before its session says so, by clocks that differ in how exact they
+/// are. A number that went to another process went there much later than this.
+const SAME_START: u64 = 5_000;
+
+/// Whether the system wrote down when a process began (macOS). Elsewhere that time is worked out
+/// from the clock as it is now, and a clock that was set since moves it.
+const START_IS_KEPT: bool = cfg!(target_os = "macos");
+
+/// The process that has the number of a record now.
+pub(super) struct Holder<'a> {
+    /// When it was started, in milliseconds since 1970, where that is known.
+    pub started: Option<u64>,
+    /// Whether that time is one the system wrote down (see [`START_IS_KEPT`]).
+    pub exact: bool,
+    /// The program it is, as `ps` names it.
+    pub program: &'a str,
+}
+
+/// Whether the number in a record has gone to another process: the session ended without its
+/// record being removed, and what has its number now was started after the record last changed.
+/// Where that time is not exact, a program that may be Claude Code (`claude`, or the `node` that
+/// runs it) is still taken for the session's own. A record that does not say when it began, or a
+/// process whose start is not known, says nothing: then the record counts as before.
+pub(super) fn went_to_another(record: &Record, holder: &Holder<'_>) -> bool {
+    let (Some(started), true) = (holder.started, record.started > 0) else {
+        return false;
+    };
+    let last = record.started.max(record.updated);
+    let may_be_claude = Path::new(holder.program)
+        .file_name()
+        .is_some_and(|name| name == "claude" || name == "node");
+    started > last.saturating_add(SAME_START) && (holder.exact || !may_be_claude)
 }
 
 impl Record {
@@ -123,6 +160,22 @@ pub(super) fn records(home: &Path, processes: &Processes) -> Vec<Record> {
     for folder in other_folders() {
         found.extend(records_in(&folder, Some(&folder)));
     }
+    // A session that ended without its record being removed leaves its number behind, and
+    // another process gets it later. Such a record says nothing about what runs now.
+    found.retain(|record| {
+        let Some((_, program)) = processes.get(&record.pid) else {
+            return true;
+        };
+        if record.started == 0 {
+            return true;
+        }
+        let holder = Holder {
+            started: started(record.pid),
+            exact: START_IS_KEPT,
+            program,
+        };
+        !went_to_another(record, &holder)
+    });
     if let Some(installed) = installed(home) {
         for record in &mut found {
             record.update = newer(&record.version, &installed);
@@ -248,6 +301,7 @@ pub(super) fn record(value: &Value) -> Option<Record> {
         parked: value["parkedJobId"].as_str().map(str::to_owned),
         unwatched: value["unwatched"].as_bool().unwrap_or_default(),
         spare: value["spare"].as_bool().unwrap_or_default(),
+        started: value["startedAt"].as_u64().unwrap_or_default(),
     })
 }
 
@@ -365,6 +419,29 @@ pub(super) fn started(pid: u32) -> Option<u64> {
     Some(system.process(sysinfo::Pid::from_u32(pid))?.start_time() * 1000)
 }
 
+/// Whether the session of a record has ended: its process is gone, or (where the time of a start
+/// is exact) its number has gone to another process. The one sure sign that an agent is gone.
+pub(super) fn has_ended(record: &Record) -> bool {
+    let holder = Holder {
+        started: started(record.pid),
+        exact: START_IS_KEPT,
+        // Not looked up here: without it only an exact time tells.
+        program: "claude",
+    };
+    holder.started.is_none() || went_to_another(record, &holder)
+}
+
+/// Whether a start that was noted before and the one found now are of the same process.
+fn same_start(was: u64, now: Option<u64>) -> bool {
+    now.is_some_and(|now| now.abs_diff(was) <= SAME_START)
+}
+
+/// Whether the process `pid` that was started at `started` (milliseconds since 1970) still runs:
+/// it has not ended, and its number has not gone to another process.
+pub(super) fn still_runs(pid: u32, started: u64) -> bool {
+    same_start(started, self::started(pid))
+}
+
 /// The folder a process is in, and when it was started.
 pub(super) fn folder_and_start(pid: u32) -> Option<(String, u64)> {
     let cwd = sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always);
@@ -398,7 +475,75 @@ mod tests {
             parked: None,
             unwatched: false,
             spare: false,
+            started: 0,
         }
+    }
+
+    /// A record whose session ended without removing it, and whose number another process has
+    /// by now, is not a running session.
+    #[test]
+    fn a_number_that_went_to_another_process() {
+        const BEGAN: u64 = 1_797_500_000_000;
+        let mut fern = record(700, "fern", "", "FERN");
+        fern.started = BEGAN;
+        fern.updated = BEGAN + 60_000;
+        let held = |started: Option<u64>, exact: bool, program: &'static str| {
+            went_to_another(
+                &fern,
+                &Holder {
+                    started,
+                    exact,
+                    program,
+                },
+            )
+        };
+        // Its own process began a moment before the session says so.
+        assert!(!held(Some(BEGAN - 1_000), true, "claude"));
+        assert!(!held(Some(BEGAN + 1_000), true, "claude"));
+        // Started after the record last changed: another process, whatever it is called.
+        assert!(held(Some(BEGAN + 3_600_000), true, "/usr/bin/vim"));
+        assert!(held(Some(BEGAN + 3_600_000), true, "claude"));
+        // After it began but before it last changed: the session wrote that itself.
+        assert!(!held(Some(BEGAN + 30_000), true, "/usr/bin/vim"));
+        // A time worked out from a clock that may have been set: a `claude` stays the session's.
+        assert!(held(Some(BEGAN + 3_600_000), false, "/usr/bin/vim"));
+        assert!(!held(
+            Some(BEGAN + 3_600_000),
+            false,
+            "/home/me/.local/bin/claude"
+        ));
+        assert!(!held(Some(BEGAN + 3_600_000), false, "node"));
+        // Not known is not gone.
+        assert!(!held(None, true, "/usr/bin/vim"));
+        fern.started = 0;
+        let holder = Holder {
+            started: Some(BEGAN + 3_600_000),
+            exact: true,
+            program: "/usr/bin/vim",
+        };
+        assert!(!went_to_another(&fern, &holder));
+    }
+
+    #[test]
+    fn the_record_says_when_its_session_began() {
+        let read = |text: &str| super::record(&serde_json::from_str(text).unwrap()).unwrap();
+        let said = read(r#"{"pid":52,"sessionId":"s","startedAt":1797500000000}"#);
+        assert_eq!(said.started, 1_797_500_000_000);
+        assert_eq!(read(r#"{"pid":52,"sessionId":"s"}"#).started, 0);
+    }
+
+    #[test]
+    fn a_process_is_known_again_by_its_start() {
+        assert!(same_start(1_000_000, Some(1_000_000)));
+        assert!(same_start(1_000_000, Some(1_002_000)));
+        // The number went to a process that was started later, or the process has ended.
+        assert!(!same_start(1_000_000, Some(1_900_000)));
+        assert!(!same_start(1_000_000, None));
+        // This very process.
+        let me = std::process::id();
+        let began = started(me).expect("this process runs");
+        assert!(still_runs(me, began));
+        assert!(!still_runs(me, began + 3_600_000));
     }
 
     #[test]
