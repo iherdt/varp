@@ -29,15 +29,15 @@ fn a_command_that_brought_the_conversation_back_does_it_again() {
         way(
             &in_tmux(start, args),
             ID,
-            "VARP",
+            "FERN",
             &on("claude-opus-5-6", "high"),
         )
     };
-    let wrapper = r#""CR_SAFE='' zsh -ic 'crb VARP; print; read -s -k 1 \"?[press any key]\"'""#;
+    let wrapper = r#""WK_SAFE='' zsh -ic 'wkb FERN; print; read -s -k 1 \"?[press any key]\"'""#;
     assert_eq!(
         way(
             wrapper,
-            &format!("claude --name VARP --model=opus --resume {ID}")
+            &format!("claude --name FERN --model=opus --resume {ID}")
         ),
         Ok(Way::Own)
     );
@@ -249,7 +249,7 @@ fn at_a_shell_it_is_typed() {
         );
     }
     for other in [
-        "zsh -ic crb VARP; print",
+        "zsh -ic wkb FERN; print",
         "sh ./start.sh",
         "node server.js",
         "bash -lc x",
@@ -269,11 +269,11 @@ fn at_a_shell_it_is_typed() {
 #[test]
 fn what_the_scripts_say() {
     let printed = format!(
-        "args=claude --resume {ID}\nparent=90203\nabove=zsh -ic crb VARP\ntmux=/opt/homebrew/bin/tmux\nsocket=/private/tmp/tmux-501/default\nroot=90203\nstart=\"A='' zsh -ic 'crb VARP'\"\npath=/opt/homebrew/bin:/Applications/Some App.app/bin\nstate=runs\n"
+        "args=claude --resume {ID}\nparent=90203\nabove=zsh -ic wkb FERN\ntmux=/opt/homebrew/bin/tmux\nsocket=/private/tmp/tmux-501/default\nroot=90203\nstart=\"A='' zsh -ic 'wkb FERN'\"\npath=/opt/homebrew/bin:/Applications/Some App.app/bin\nstate=runs\n"
     );
     let stands = Stands::read(&printed).unwrap();
     assert_eq!(stands.root, 90203);
-    assert_eq!(stands.start, "\"A='' zsh -ic 'crb VARP'\"");
+    assert_eq!(stands.start, "\"A='' zsh -ic 'wkb FERN'\"");
     assert!(stands.tmux.is_some() && stands.other.is_none());
     assert_eq!(
         stands.path,
@@ -358,9 +358,9 @@ fn only_a_pane_of_tmux_goes_into_a_script() {
         let value = json!({"pid": 1, "sessionId": ID, "tmux": tmux});
         pane_of(&super::super::super::super::sessions::record(&value).unwrap()).to_owned()
     };
-    assert_eq!(pane("VARP:@125.%125"), "%125");
+    assert_eq!(pane("FERN:@125.%125"), "%125");
     assert_eq!(pane("a.b:@1.%7"), "%7");
-    for none in ["", "VARP", "x:@1.%", "x:@1.%1;id", "x:@1.\"$(id)\""] {
+    for none in ["", "FERN", "x:@1.%", "x:@1.%1;id", "x:@1.\"$(id)\""] {
         assert_eq!(pane(none), "", "{none}");
     }
 }

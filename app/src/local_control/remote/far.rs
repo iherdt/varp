@@ -1083,26 +1083,26 @@ mod tests {
         let printed = concat!(
             "==file==\n",
             "\"timestamp\":\"2026-12-16T10:00:00.000Z\"\n",
-            "\"customTitle\":\"LINKS\"\n",
+            "\"customTitle\":\"ASPEN\"\n",
             "\"timestamp\":\"2026-12-16T11:00:00.000Z\"\n",
             "==file==\n",
             "\"timestamp\":\"2026-12-16T09:00:00.000Z\"\n",
             "==file==\n",
             "\"customTitle\":\"NO TIME\"\n",
             "==file==\n",
-            "\"customTitle\":\"POWER\"\n",
+            "\"customTitle\":\"CEDAR\"\n",
             "\"timestamp\":\"2026-12-16T10:00:00.000Z\"\n",
             "==named==\n",
         );
         assert_eq!(
             named_found(printed),
             Some(vec![
-                ("LINKS".to_owned(), 1_797_418_800_000),
-                ("POWER".to_owned(), 1_797_415_200_000),
+                ("ASPEN".to_owned(), 1_797_418_800_000),
+                ("CEDAR".to_owned(), 1_797_415_200_000),
             ])
         );
         // An answer that was cut off is none.
-        assert_eq!(named_found("==file==\n\"customTitle\":\"LINKS\"\n"), None);
+        assert_eq!(named_found("==file==\n\"customTitle\":\"ASPEN\"\n"), None);
         assert_eq!(named_found("==named==\n"), Some(Vec::new()));
         assert!(!NAMED.contains('\''));
     }

@@ -329,7 +329,7 @@ fn the_prompt_and_what_stands_in_it() {
     let text = "\
 ✻ Pondering… (1m 12s · ↓ 2.1k tokens)
 
-──────────────────────────────── VARP ─
+──────────────────────────────── FERN ─
 ❯ half a
   thought
 ─────────────────────────────────────
@@ -385,7 +385,7 @@ fn a_question_of_the_agents_own() {
 #[test]
 fn the_prompt_under_the_word_of_an_update() {
     let rows = rows_of(
-        "⏺ ok\n────────────\n❯ \n────────────\n  [ILMINI] Haiku 5.5  Low\n  • updated to 2.1.355 · /changelog · ↓ to see all",
+        "⏺ ok\n────────────\n❯ \n────────────\n  [STUDIO] Haiku 5.5  Low\n  • updated to 2.1.355 · /changelog · ↓ to see all",
     );
     let screen = screen(&rows, 80);
     assert!(screen.ready && screen.question.is_none() && screen.menu.is_none());

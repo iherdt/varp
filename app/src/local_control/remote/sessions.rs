@@ -454,8 +454,8 @@ mod tests {
         );
         // Fast mode puts its mark before the name.
         assert_eq!(
-            name_in_border("──────────────────── ↯  LCCS ─"),
-            Some("LCCS")
+            name_in_border("──────────────────── ↯  OAKS ─"),
+            Some("OAKS")
         );
         assert_eq!(
             name_in_border("──────── ↯  my session ─"),

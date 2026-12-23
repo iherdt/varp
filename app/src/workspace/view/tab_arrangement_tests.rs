@@ -108,17 +108,17 @@ fn by_date_days_go_by_the_calendar() {
 fn by_folder_one_home_is_the_other() {
     let tabs = vec![
         shell(0, None),
-        session(1, "idle", Some(Duration::hours(1)), "/Users/one/Base"),
-        shell(2, Some("/home/two/Base")),
+        session(1, "idle", Some(Duration::hours(1)), "/Users/one/Code"),
+        shell(2, Some("/home/two/Code")),
         shell(3, Some("/Users/one")),
-        shell(4, Some("/opt/Ace")),
+        shell(4, Some("/opt/Site")),
     ];
     assert_eq!(
         shown(tabs, VerticalTabsArrangement::Folder),
         expect(&[
-            ("/opt/Ace", &[4]),
+            ("/opt/Site", &[4]),
             ("~", &[3]),
-            ("~/Base", &[1, 2]),
+            ("~/Code", &[1, 2]),
             ("No folder", &[0]),
         ])
     );

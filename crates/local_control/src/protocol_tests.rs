@@ -204,9 +204,22 @@ fn direct_surface_actions_have_stable_names() {
     );
 }
 
+/// Varp: these open what only Warp's servers fill, so they are not offered.
+const NOT_OFFERED: [ActionKind; 5] = [
+    ActionKind::SurfaceWarpDriveOpen,
+    ActionKind::SurfaceWarpDriveToggle,
+    ActionKind::SurfaceResourceCenterToggle,
+    ActionKind::SurfaceAiAssistantToggle,
+    ActionKind::SurfaceAgentManagementOpen,
+];
+
 #[test]
 fn catalog_actions_share_uniform_authorization() {
     for kind in ActionKind::ALL {
+        if NOT_OFFERED.contains(kind) {
+            assert!(!kind.is_implemented());
+            continue;
+        }
         let metadata = kind.metadata();
         assert_eq!(
             metadata.implementation_status,
@@ -223,5 +236,10 @@ fn implemented_catalog_contains_all_retained_actions() {
         .into_iter()
         .map(|metadata| metadata.kind)
         .collect::<Vec<_>>();
-    assert_eq!(actions, ActionKind::ALL);
+    let offered = ActionKind::ALL
+        .iter()
+        .copied()
+        .filter(|kind| !NOT_OFFERED.contains(kind))
+        .collect::<Vec<_>>();
+    assert_eq!(actions, offered);
 }
