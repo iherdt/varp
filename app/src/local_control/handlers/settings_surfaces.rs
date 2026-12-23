@@ -265,6 +265,10 @@ fn rounded_u32(value: f32) -> Option<u32> {
 fn keybinding_summaries(ctx: &mut ModelContext<LocalControlBridge>) -> Vec<KeybindingSummary> {
     let mut keybindings = ctx
         .editable_bindings()
+        .filter(|binding| {
+            warp_core::channel::ChannelState::has_warp_server()
+                || !crate::search::action::data_source::needs_warp_server(binding.name)
+        })
         .map(|binding| {
             let keystroke = trigger_to_keystroke(binding.trigger);
             KeybindingSummary {
@@ -274,7 +278,9 @@ fn keybinding_summaries(ctx: &mut ModelContext<LocalControlBridge>) -> Vec<Keybi
                     .materialized(ctx)
                     .in_context(DescriptionContext::Default)
                     .to_owned(),
-                group: binding.group.map(str::to_owned),
+                group: binding
+                    .group
+                    .map(|group| group.trim_start_matches("warp_").to_owned()),
                 keystroke: keystroke.as_ref().map(|keystroke| keystroke.displayed()),
                 normalized_keystroke: keystroke.map(|keystroke| keystroke.normalized()),
             }

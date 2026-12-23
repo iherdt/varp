@@ -428,9 +428,9 @@ mod full_text_searcher {
     /// the full-text index misses but that match loosely:
     ///
     /// * the search term is contained in the session's string, in any case, also in the
-    ///   middle of a word (`sheet` finds `PrepSheet`), or
-    /// * the search term fuzzy-matches one of the session's custom names (`prsh` finds
-    ///   `PrepSheet`).
+    ///   middle of a word (`sheet` finds `PlanSheet`), or
+    /// * the search term fuzzy-matches one of the session's custom names (`plsh` finds
+    ///   `PlanSheet`).
     ///
     /// `custom_names` holds the custom tab and pane names of the session at the same index.
     pub(super) fn search_session_strings_loosely(

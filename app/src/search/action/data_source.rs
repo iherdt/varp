@@ -129,9 +129,15 @@ pub(crate) fn needs_warp_server(name: &str) -> bool {
         "workspace:link_to_",
     ];
     const NAMES: &[&str] = &[
+        "/cloud-agent",
+        "/manage-billing",
+        "/team",
+        "/upgrade",
         "input:clear_and_reset_ai_context_menu_query",
         "input:toggle_natural_language_command_search",
         "pane:share_pane_contents",
+        "terminal:cycle_next_orchestration_child_agent",
+        "terminal:cycle_previous_orchestration_child_agent",
         "terminal:generate_codebase_index",
         "terminal:jump_to_latest_agent_message",
         "terminal:load_agent_mode_conversation",
@@ -149,6 +155,7 @@ pub(crate) fn needs_warp_server(name: &str) -> bool {
         "workspace:uninstall_cli",
         "workspace:left_panel_warp_drive",
         "workspace:log_out",
+        "workspace:new_ambient_agent_tab",
         "workspace:open_agent_cli_launch_modal",
         "workspace:open_ai_fact_collection",
         "workspace:open_auto_handoff_sleep_modal",

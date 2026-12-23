@@ -663,7 +663,7 @@ mod tests {
 
     fn record() -> Record {
         sessions::record(&json!({
-            "pid": 1, "sessionId": "11111111-2222", "name": "VARP", "cwd": "/x",
+            "pid": 1, "sessionId": "11111111-2222", "name": "FERN", "cwd": "/x",
             "status": "busy", "statusUpdatedAt": NOW - 5,
         }))
         .unwrap()
