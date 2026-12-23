@@ -37,7 +37,7 @@ const LOOK: &str = r##"
         | sed -n "s/^TMUX=//p" | head -n 1);
     s=${v%%,*}; r=${v#*,}; r=${r%%,*}; b=;
     for x in "$(ps -o comm= -p "${r:-0}" 2>/dev/null)" "$(command -v tmux 2>/dev/null)"
-        /opt/homebrew/bin/tmux /usr/local/bin/tmux /opt/local/bin/tmux /usr/bin/tmux;
+        "$HOME/.local/bin/tmux" /opt/homebrew/bin/tmux /usr/local/bin/tmux /opt/local/bin/tmux /usr/bin/tmux;
     do case "$x" in /*) [ -x "$x" ] && { b=$x; break; };; esac; done;
     ask() { "$b" -S "$s" display-message -p -t "$t" "$1" 2>/dev/null; };
     root=; [ -n "$t" ] && [ -n "$s" ] && [ -n "$b" ] && root=$(ask "#{pane_pid}");

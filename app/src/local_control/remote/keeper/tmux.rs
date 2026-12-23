@@ -59,7 +59,11 @@ impl Tmux {
         Ask {
             whom: format!("tmux {whom}"),
             program,
-            args: server.iter().cloned().chain(words).collect(),
+            // Without a UTF-8 locale tmux writes the tabs between the fields as "_".
+            args: std::iter::once("-u".to_owned())
+                .chain(server.iter().cloned())
+                .chain(words)
+                .collect(),
             env: Vec::new(),
             from: None,
         }
