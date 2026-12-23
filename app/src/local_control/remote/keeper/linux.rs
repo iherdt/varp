@@ -48,7 +48,9 @@ fn bound<'a>(sockets: &'a str, inode: &str) -> Option<&'a str> {
     })
 }
 
-pub(super) const LISTED: &str = "pid=,ppid=,stat=,tty=,comm=";
+/// What `ps` is asked for, a column each. (All in one `-o pid=,ppid=` would be one column to
+/// procps: the process id under the heading ",ppid=".)
+pub(super) const LISTED: [&str; 5] = ["pid=", "ppid=", "stat=", "tty=", "comm="];
 
 pub(super) fn terminal(listed: &str) -> Option<String> {
     (!matches!(listed, "?" | "-")).then(|| listed.to_owned())

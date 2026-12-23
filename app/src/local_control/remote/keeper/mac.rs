@@ -112,9 +112,9 @@ pub(super) fn open_files(pid: u32) -> Vec<Open> {
     files.iter().filter_map(one).collect()
 }
 
-/// What `ps` is asked for. Not for a terminal's name: it looks each one up among all there are,
-/// which takes it a second where many tabs are open.
-pub(super) const LISTED: &str = "pid=,ppid=,stat=,tdev=,comm=";
+/// What `ps` is asked for, a column each. Not for a terminal's name: it looks each one up among
+/// all there are, which takes it a second where many tabs are open.
+pub(super) const LISTED: [&str; 5] = ["pid=", "ppid=", "stat=", "tdev=", "comm="];
 
 /// The name of a terminal from the number of its device: `16/3` is `ttys003`.
 pub(super) fn terminal(listed: &str) -> Option<String> {

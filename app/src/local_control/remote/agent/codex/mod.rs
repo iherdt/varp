@@ -224,9 +224,16 @@ pub(super) fn carried_on(before: Found, now: Found) -> Found {
 }
 
 impl Found {
-    /// The connection ended: the server was started again, most likely.
+    /// The connection ended: the server was started again, most likely, or the line broke for a
+    /// moment. A reason to connect again, and no sign that Codex has ended (see `has_ended`).
     pub(super) fn is_gone(&self) -> bool {
         !self.server.is_open()
+    }
+
+    /// Its process has ended: the one sure sign that this Codex is gone. The process says it, by
+    /// its number and when it was started; the connection to the server does not.
+    pub(super) fn has_ended(&self) -> bool {
+        !sessions::still_runs(self.running.pid, self.running.started)
     }
 
     pub(super) fn session(&self) -> Option<&str> {
