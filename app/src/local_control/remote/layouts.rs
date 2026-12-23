@@ -516,12 +516,12 @@ mod tests {
     #[test]
     fn a_folder_from_another_mac_is_found_under_this_home() {
         let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join("Base/code")).unwrap();
-        let here = home.path().join("Base");
+        std::fs::create_dir_all(home.path().join("Code/code")).unwrap();
+        let here = home.path().join("Code");
         assert_eq!(layout_folder(here.to_str(), home.path()), here);
         assert_eq!(
-            layout_folder(Some("/Users/someone-else/Base/code"), home.path()),
-            home.path().join("Base/code")
+            layout_folder(Some("/Users/someone-else/Code/code"), home.path()),
+            home.path().join("Code/code")
         );
         assert_eq!(
             layout_folder(Some("/Users/someone-else/nothing"), home.path()),
@@ -539,8 +539,8 @@ mod tests {
         let window = json!({
             "groups": [{"id": "g1", "name": "Agents", "color": "green", "collapsed": false, "pinned": true}],
             "tabs": [
-                {"custom_title": "VARP", "group": "g1", "color": "blue",
-                 "panes": [{"terminal": true, "focused": true, "busy": true, "cwd": "/Users/a/Base", "running_command": "cr VARP"}]},
+                {"custom_title": "FERN", "group": "g1", "color": "blue",
+                 "panes": [{"terminal": true, "focused": true, "busy": true, "cwd": "/Users/a/Code", "running_command": "wk FERN"}]},
                 {"title": "zsh",
                  "panes": [{"terminal": true, "focused": true, "busy": false, "cwd": "/Users/a/code", "last_command": "rm -rf build"}]},
                 {"custom_title": "DB",
@@ -551,9 +551,9 @@ mod tests {
         let (args, total, running) = args_from_window_state(&window, "Trip");
         assert_eq!((total, running), (3, 2));
         assert_eq!(args["groups"][0]["name"], "Agents");
-        assert_eq!(args["tabs"][0]["command"], "cr VARP");
+        assert_eq!(args["tabs"][0]["command"], "wk FERN");
         assert_eq!(args["tabs"][0]["group"], 0);
-        assert_eq!(args["tabs"][0]["title"], "VARP");
+        assert_eq!(args["tabs"][0]["title"], "FERN");
         assert!(args["tabs"][1].get("command").is_none());
         assert!(args["tabs"][1].get("title").is_none());
         assert!(args["tabs"][2].get("command").is_none());
@@ -568,11 +568,11 @@ mod tests {
 
     #[test]
     fn lines_of_a_session_that_goes_on_elsewhere() {
-        assert!(left_session("[detached (from session VARP)]"));
+        assert!(left_session("[detached (from session FERN)]"));
         assert!(left_session("  [detached]  "));
         assert!(left_session("[mosh is exiting.]"));
-        assert!(left_session("Connection to ilmini closed."));
-        assert!(left_session("Connection to ilmini closed by remote host."));
+        assert!(left_session("Connection to studio closed."));
+        assert!(left_session("Connection to studio closed by remote host."));
         for line in [
             "[detached from 22.api]",
             "[remote detached]",
@@ -631,13 +631,13 @@ mod tests {
             name("[detached (from session work)]", "vim notes"),
             some("work")
         );
-        assert_eq!(name("[mosh is exiting.]", "RING"), some("RING"));
-        assert_eq!(name("Connection to ilmini closed.", "RING"), some("RING"));
-        assert_eq!(name("Connection to ilmini closed.", ""), None);
-        assert_eq!(name("idle. resume with cr HSBC", "~/Base"), some("HSBC"));
+        assert_eq!(name("[mosh is exiting.]", "REED"), some("REED"));
+        assert_eq!(name("Connection to studio closed.", "REED"), some("REED"));
+        assert_eq!(name("Connection to studio closed.", ""), None);
+        assert_eq!(name("idle. resume with wk PINE", "~/Code"), some("PINE"));
         assert_eq!(
-            name("idle. resume with cr HSBC -op", "~/Base"),
-            some("HSBC")
+            name("idle. resume with wk PINE -op", "~/Code"),
+            some("PINE")
         );
         assert_eq!(name("Resume with tmux attach -t work.", ""), some("work"));
         assert_eq!(
@@ -674,16 +674,16 @@ mod tests {
             .with_ymd_and_hms(2026, 12, 21, 1, 41, 0)
             .unwrap();
         assert_eq!(
-            default_name("ilMini", 34, 12, when),
-            "ilMini · 34 tabs, 12 running · Dec 21, 01:41"
+            default_name("Studio", 34, 12, when),
+            "Studio · 34 tabs, 12 running · Dec 21, 01:41"
         );
         assert_eq!(
             default_name("Mac", 1, 0, when),
             "Mac · 1 tab, 0 running · Dec 21, 01:41"
         );
         assert_eq!(
-            file_name_for("ilMini · 34 tabs, 12 running · Dec 21, 01:41"),
-            "ilMini 34 tabs, 12 running Dec 21, 01 41"
+            file_name_for("Studio · 34 tabs, 12 running · Dec 21, 01:41"),
+            "Studio 34 tabs, 12 running Dec 21, 01 41"
         );
         assert_eq!(file_name_for("/:/"), "Layout");
     }

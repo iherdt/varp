@@ -402,7 +402,7 @@ fn what_is_typed_to_come_back() {
     for own in [
         "tmux attach -d -t x",
         "tmux attach -r -t x",
-        "cr x",
+        "wk x",
         "byobu",
     ] {
         assert_eq!(way_back(own, &tmux), own);
@@ -437,7 +437,7 @@ fn what_is_typed_to_come_back() {
         "work x || tail -f tmux"
     );
     assert!(leads_elsewhere("tmux") && leads_elsewhere("screen -S api"));
-    assert!(!leads_elsewhere("tmux attach -t x") && !leads_elsewhere("cr x"));
+    assert!(!leads_elsewhere("tmux attach -t x") && !leads_elsewhere("wk x"));
     // A value that is hidden is not typed with its asterisks.
     assert_eq!(way_back("KEY=**** tmux", &tmux), "tmux attach -t=x");
     // A tmux that was started in a screen, for example: not this one's.
@@ -451,7 +451,7 @@ fn what_is_typed_to_come_back() {
     assert!(
         is_keepers("TERM=xterm-256color tmux new") && !is_keepers("TERM=xterm-256color vim tmux")
     );
-    assert!(is_keepers("screen -S x") && !is_keepers("cr x") && !is_keepers(""));
+    assert!(is_keepers("screen -S x") && !is_keepers("wk x") && !is_keepers(""));
 }
 
 /// Neovim runs its server part without a terminal, and a terminal of its own below that.
