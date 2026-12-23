@@ -153,7 +153,8 @@ fn surface_list_rejects_target_selectors() {
 
 #[test]
 fn capabilities_advertises_the_complete_catalog() {
-    assert_eq!(capabilities().len(), 84);
+    // Varp: without the five that open what only Warp's servers fill.
+    assert_eq!(capabilities().len(), 84 - 5);
 }
 
 #[test]

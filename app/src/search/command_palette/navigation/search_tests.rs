@@ -230,9 +230,9 @@ fn lowercasing_keeps_char_positions() {
 fn custom_names_are_appended_after_the_hint_text() {
     let mut search_string = "~ Completed just now".to_string();
 
-    append_custom_names(&mut search_string, ["PrepSheet", "logs"].into_iter());
+    append_custom_names(&mut search_string, ["PlanSheet", "logs"].into_iter());
 
-    assert_eq!(search_string, "~ Completed just now PrepSheet logs");
+    assert_eq!(search_string, "~ Completed just now PlanSheet logs");
 }
 
 #[test]
@@ -248,10 +248,10 @@ fn no_custom_names_leaves_the_string_unchanged() {
 fn session_is_found_by_its_tab_name() {
     // Two idle sessions in the same directory that differ only in their tab name.
     let mut renamed = "~ Completed just now".to_string();
-    append_custom_names(&mut renamed, std::iter::once("PrepSheet"));
+    append_custom_names(&mut renamed, std::iter::once("PlanSheet"));
     let search_strings = vec!["~ Completed just now".to_string(), renamed];
 
-    let matches = search_session_strings(&search_strings, "prepsheet").unwrap();
+    let matches = search_session_strings(&search_strings, "plansheet").unwrap();
 
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].index, 1);
@@ -263,7 +263,7 @@ fn tab_name_match_does_not_highlight_the_command_or_hint_text() {
     let command = "ls";
     let hint_text = "Completed just now";
     let mut search_string = format!("{prompt} {command} {hint_text}");
-    append_custom_names(&mut search_string, std::iter::once("PrepSheet"));
+    append_custom_names(&mut search_string, std::iter::once("PlanSheet"));
 
     let prompt_end = prompt.chars().count();
     let command_start = prompt_end + 1;
@@ -272,7 +272,7 @@ fn tab_name_match_does_not_highlight_the_command_or_hint_text() {
     let hint_end = hint_start + hint_text.chars().count();
 
     let matches =
-        search_session_strings(std::slice::from_ref(&search_string), "prepsheet").unwrap();
+        search_session_strings(std::slice::from_ref(&search_string), "plansheet").unwrap();
     assert_eq!(matches.len(), 1);
 
     let highlight_indices = SessionHighlightIndices::new(
@@ -324,7 +324,7 @@ fn loosely_matched_indices(
 
 #[test]
 fn name_is_found_by_a_part_in_the_middle() {
-    let (search_strings, custom_names) = sessions_named(&[None, Some("PrepSheet")]);
+    let (search_strings, custom_names) = sessions_named(&[None, Some("PlanSheet")]);
 
     // Neither is a whole word or a prefix of one, so the full-text index finds nothing.
     assert!(
@@ -333,7 +333,7 @@ fn name_is_found_by_a_part_in_the_middle() {
             .is_empty()
     );
 
-    for search_term in ["sheet", "epsh", "SHEET", "pSheet"] {
+    for search_term in ["sheet", "ansh", "SHEET", "pSheet"] {
         assert_eq!(
             loosely_matched_indices(&search_strings, &custom_names, search_term),
             vec![1],
@@ -345,7 +345,7 @@ fn name_is_found_by_a_part_in_the_middle() {
 #[test]
 fn command_is_found_by_a_part_in_the_middle() {
     let search_strings = vec![
-        "~ cr PrepSheet Running...".to_string(),
+        "~ wk PlanSheet Running...".to_string(),
         "~ ls Completed just now".to_string(),
     ];
     let custom_names = vec![vec![], vec![]];
@@ -361,9 +361,9 @@ fn command_is_found_by_a_part_in_the_middle() {
 #[test]
 fn name_is_found_by_a_fuzzy_match() {
     let (search_strings, custom_names) =
-        sessions_named(&[None, Some("PrepSheet"), Some("billing")]);
+        sessions_named(&[None, Some("PlanSheet"), Some("billing")]);
 
-    for search_term in ["prsh", "ppsheet", "prep sheet", "PSH"] {
+    for search_term in ["plsh", "pnsheet", "plan sheet", "PSH"] {
         assert_eq!(
             loosely_matched_indices(&search_strings, &custom_names, search_term),
             vec![1],
@@ -375,7 +375,7 @@ fn name_is_found_by_a_fuzzy_match() {
 #[test]
 fn fuzzy_matching_only_applies_to_names() {
     // "cnw" is a subsequence of "Completed just now", which every session has.
-    let (search_strings, custom_names) = sessions_named(&[None, Some("PrepSheet")]);
+    let (search_strings, custom_names) = sessions_named(&[None, Some("PlanSheet")]);
 
     assert!(loosely_matched_indices(&search_strings, &custom_names, "cnw").is_empty());
 }
@@ -383,14 +383,14 @@ fn fuzzy_matching_only_applies_to_names() {
 #[test]
 fn whole_word_matches_rank_before_contained_and_fuzzy_matches() {
     let (search_strings, custom_names) = sessions_named(&[
-        Some("ShipPrep"),     // contains "prep" at the end of a word
-        Some("PrepSheet"),    // prefix of a word: found by the full-text index
-        Some("MealPrepping"), // contains "prep" in the middle of a word
-        Some("prep"),         // the whole word
+        Some("ShipPlan"),     // contains "plan" at the end of a word
+        Some("PlanSheet"),    // prefix of a word: found by the full-text index
+        Some("MealPlanning"), // contains "plan" in the middle of a word
+        Some("plan"),         // the whole word
         None,
     ]);
 
-    let indices = loosely_matched_indices(&search_strings, &custom_names, "prep");
+    let indices = loosely_matched_indices(&search_strings, &custom_names, "plan");
 
     // Every named session is found, the unnamed one is not.
     assert_eq!(indices.len(), 4);
@@ -403,10 +403,10 @@ fn whole_word_matches_rank_before_contained_and_fuzzy_matches() {
 
 #[test]
 fn every_word_of_the_term_must_be_contained() {
-    let (search_strings, custom_names) = sessions_named(&[Some("PrepSheet"), Some("SheetMusic")]);
+    let (search_strings, custom_names) = sessions_named(&[Some("PlanSheet"), Some("SheetMusic")]);
 
     assert_eq!(
-        loosely_matched_indices(&search_strings, &custom_names, "sheet rep"),
+        loosely_matched_indices(&search_strings, &custom_names, "sheet lan"),
         vec![0]
     );
 }

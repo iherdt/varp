@@ -7,17 +7,17 @@ fn the_end_of_a_conversation_says_its_name_and_its_last_time() {
         "\n",
         r#"{"type":"user","timestamp":"2026-12-16T10:00:00.000Z","message":{"content":"a"}}"#,
         "\n",
-        r#"{"type":"custom-title","customTitle":"HSBC","sessionId":"1"}"#,
+        r#"{"type":"custom-title","customTitle":"PINE","sessionId":"1"}"#,
         "\n",
         r#"{"type":"assistant","timestamp":"2026-12-16T10:00:05.250Z","message":{}}"#,
         "\n",
-        r#"{"type":"agent-name","agentName":"HSBC","sessionId":"1"}"#,
+        r#"{"type":"agent-name","agentName":"PINE","sessionId":"1"}"#,
         "\n",
     );
     assert_eq!(
         said(text.as_bytes()),
         Some(Said {
-            name: "HSBC".to_owned(),
+            name: "PINE".to_owned(),
             at: Some(1_797_415_205_250),
         })
     );
@@ -45,11 +45,11 @@ fn words_in_a_message_are_not_the_name() {
 fn what_another_machine_lists_is_read_the_same_way() {
     let text = concat!(
         "\"timestamp\":\"2026-12-16T10:00:00.000Z\"\n",
-        "\"customTitle\":\"LINKS\"\n",
+        "\"customTitle\":\"ASPEN\"\n",
         "\"timestamp\":\"2026-12-16T11:00:00.000Z\"\n",
     );
     let found = said(text.as_bytes()).expect("a name");
-    assert_eq!(found.name, "LINKS");
+    assert_eq!(found.name, "ASPEN");
     assert_eq!(found.at, Some(1_797_418_800_000));
 }
 

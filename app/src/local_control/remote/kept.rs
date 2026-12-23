@@ -429,10 +429,10 @@ mod tests {
     #[test]
     fn a_session_runs_again_and_the_rest_waits_as_it_was() {
         let window = json!({"groups": [], "tabs": [
-            tab(Some("VARP"), json!({"busy": true, "running_command": "cr VARP"})),
+            tab(Some("FERN"), json!({"busy": true, "running_command": "wk FERN"})),
             // Moved to the other Mac: not taken back.
-            tab(Some("SETUP"), json!({"last_command": "cr SETUP", "last_line": "[detached (from session SETUP)]"})),
-            tab(Some("HSBC"), json!({"last_command": "echo \"idle. resume with cr HSBC\"", "last_line": "idle. resume with cr HSBC"})),
+            tab(Some("MAPLE"), json!({"last_command": "wk MAPLE", "last_line": "[detached (from session MAPLE)]"})),
+            tab(Some("PINE"), json!({"last_command": "echo \"idle. resume with wk PINE\"", "last_line": "idle. resume with wk PINE"})),
             tab(None, json!({"last_command": "rm -rf build", "last_line": "done"})),
             tab(None, json!({"last_command": "x", "last_line": "resume with $(rm -rf ~)"})),
             tab(None, json!({"busy": true, "running_command": "psql ****", "running_command_secret": true})),
@@ -441,9 +441,9 @@ mod tests {
         assert_eq!(
             commands(window),
             [
-                text("cr VARP"),
-                text("echo \"idle. resume with cr SETUP\""),
-                text("echo \"idle. resume with cr HSBC\""),
+                text("wk FERN"),
+                text("echo \"idle. resume with wk MAPLE\""),
+                text("echo \"idle. resume with wk PINE\""),
                 None,
                 None,
                 None
@@ -470,7 +470,7 @@ mod tests {
             // Another process has its number now, or none.
             later(json!(me), json!(started + 5000)),
             later(json!(4_000_000), json!(started)),
-            tab(None, json!({"busy": true, "running_command": "cr VARP"})),
+            tab(None, json!({"busy": true, "running_command": "wk FERN"})),
         ]});
         let found: Vec<String> = commands(window).into_iter().flatten().collect();
         assert_eq!(
@@ -479,7 +479,7 @@ mod tests {
                 "screen -x 22.api",
                 "screen -S api",
                 "screen -S api",
-                "cr VARP"
+                "wk FERN"
             ]
         );
     }
@@ -518,20 +518,20 @@ mod tests {
     fn a_tab_that_waits_for_a_session_open_in_another() {
         let named = |id: &str, more: Value| json!({"id": id, "panes": [pane(more)]});
         let window = json!({"tabs": [
-            named("1", json!({"last_command": "echo", "last_line": "idle. resume with cr SETUP"})),
-            named("2", json!({"last_command": "cr RING", "last_line": "[detached (from session RING)]"})),
-            named("3", json!({"last_command": "echo", "last_line": "idle. resume with cr HSBC"})),
+            named("1", json!({"last_command": "echo", "last_line": "idle. resume with wk MAPLE"})),
+            named("2", json!({"last_command": "wk REED", "last_line": "[detached (from session REED)]"})),
+            named("3", json!({"last_command": "echo", "last_line": "idle. resume with wk PINE"})),
             named("4", json!({"last_command": "ls", "last_line": "a.txt"})),
-            named("5", json!({"busy": true, "running_command": "cr SETUP"})),
-            named("6", json!({"busy": true, "running_command": "cr RING"})),
-            named("7", json!({"last_command": "echo", "last_line": "idle. resume with cr SETUP"})),
+            named("5", json!({"busy": true, "running_command": "wk MAPLE"})),
+            named("6", json!({"busy": true, "running_command": "wk REED"})),
+            named("7", json!({"last_command": "echo", "last_line": "idle. resume with wk MAPLE"})),
             {"id": "8", "panes": [
-                pane(json!({"last_command": "echo", "last_line": "idle. resume with cr SETUP"})),
+                pane(json!({"last_command": "echo", "last_line": "idle. resume with wk MAPLE"})),
                 pane(json!({}))]},
         ]});
         let pairs = twins(&window);
         let pairs: Vec<(&str, &str)> = pairs.iter().map(|(a, b)| (&**a, &**b)).collect();
-        // HSBC is open nowhere; what has a second pane is more than a tab that waits.
+        // PINE is open nowhere; what has a second pane is more than a tab that waits.
         assert_eq!(pairs, [("1", "5"), ("2", "6"), ("7", "5")]);
     }
 

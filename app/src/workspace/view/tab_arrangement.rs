@@ -149,7 +149,7 @@ fn rank(title: &str, arrangement: VerticalTabsArrangement) -> u8 {
     }
 }
 
-/// "/Users/me/Base" is "~/Base", on whichever machine the folder is.
+/// "/Users/me/Code" is "~/Code", on whichever machine the folder is.
 fn short_folder(folder: &str) -> String {
     for homes in ["/Users/", "/home/"] {
         let Some(rest) = folder.strip_prefix(homes) else {

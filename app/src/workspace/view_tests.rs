@@ -5959,7 +5959,7 @@ fn test_vertical_tabs_arranged_by_session_status() {
                         .lock()
                         .simulate_long_running_block("claude", "");
                     let place = SessionPlace {
-                        folder: "/Users/me/Base".to_owned(),
+                        folder: "/Users/me/Code".to_owned(),
                         status: status.to_owned(),
                         updated: chrono::DateTime::from_timestamp(updated, 0),
                     };
@@ -6133,8 +6133,8 @@ fn test_remote_merge_of_windows() {
                 workspace.activate_tab_internal(1, ctx);
             });
         };
-        fill(&mut app, &one, &[("SETUP", Some("Work")), ("HSBC", Some("Work")), ("loose", None)]);
-        fill(&mut app, &two, &[("live", None), ("RING", Some("Work")), ("Fable", Some("Own"))]);
+        fill(&mut app, &one, &[("MAPLE", Some("Work")), ("PINE", Some("Work")), ("loose", None)]);
+        fill(&mut app, &two, &[("live", None), ("REED", Some("Work")), ("Fable", Some("Own"))]);
         let row = |app: &App, workspace: &ViewHandle<Workspace>| {
             workspace.read(app, |workspace, ctx| {
                 workspace
@@ -6162,14 +6162,14 @@ fn test_remote_merge_of_windows() {
         // Its group is here already: it joins it. The other brings its group.
         assert_eq!(
             row(&app, &one),
-            ["SETUP/Work", "HSBC/Work", "RING/Work", "loose/", "live/", "Fable/Own"]
+            ["MAPLE/Work", "PINE/Work", "REED/Work", "loose/", "live/", "Fable/Own"]
         );
         let front = |app: &App| one.read(app, |workspace, ctx| {
             workspace.tabs[workspace.active_tab_index].pane_group.as_ref(ctx).custom_title(ctx)
         });
-        assert_eq!(front(&app).as_deref(), Some("HSBC"));
+        assert_eq!(front(&app).as_deref(), Some("PINE"));
 
-        // "SETUP" waits for what runs in "live": that one gets its place and group.
+        // "MAPLE" waits for what runs in "live": that one gets its place and group.
         let id = |app: &App, name: &str| one.read(app, |workspace, ctx| {
             workspace
                 .tabs
@@ -6179,14 +6179,14 @@ fn test_remote_merge_of_windows() {
                 .unwrap()
         });
         let pairs = [
-            (id(&app, "SETUP"), id(&app, "live")),
-            (id(&app, "HSBC"), id(&app, "live")),
+            (id(&app, "MAPLE"), id(&app, "live")),
+            (id(&app, "PINE"), id(&app, "live")),
         ];
         let closed = one.update(&mut app, |workspace, ctx| {
             workspace.remote_replace_waiting_tabs(&pairs, ctx)
         });
         assert_eq!(closed, 2);
-        assert_eq!(row(&app, &one), ["live/Work", "RING/Work", "loose/", "Fable/Own"]);
+        assert_eq!(row(&app, &one), ["live/Work", "REED/Work", "loose/", "Fable/Own"]);
         assert_eq!(front(&app).as_deref(), Some("live"));
     });
 }
