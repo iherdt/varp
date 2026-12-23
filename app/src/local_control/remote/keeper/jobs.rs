@@ -35,7 +35,8 @@ fn kept(job: &Record) -> Option<Kept> {
     Some(Kept {
         by: NAME,
         name: job.name.clone(),
-        back: format!("claude attach {}", job.job.as_deref()?),
+        // The id is read from a file that other programs can write: typed as one word.
+        back: format!("claude attach {}", super::quoted(job.job.as_deref()?)),
         server: None,
     })
 }

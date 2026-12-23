@@ -83,6 +83,8 @@ struct State {
     /// Wrong short codes by address: one address that keeps guessing is no longer heard,
     /// without closing pairing for the person's own phone.
     misses_by: Vec<(Option<std::net::IpAddr>, u8)>,
+    /// How many phones were told the Mac's random value since pairing opened (`MOST_EXCHANGES`).
+    exchanges: u8,
     /// Counts pairings opened and requests made; the pairing open now and the requests
     /// carry their number, so a request that ends late never closes a newer pairing.
     round: u64,
@@ -97,6 +99,14 @@ const TYPED_TRIES: u8 = 10;
 
 /// Wrong short codes one address may type while pairing is open.
 const TYPED_TRIES_EACH: u8 = 3;
+
+/// How many phones that found the Mac themselves are told its random value while pairing is
+/// open. One that asks, sees the digits would not match, leaves and asks again gets this
+/// many tries at one in a million.
+const MOST_EXCHANGES: u8 = 8;
+
+/// How long a phone has to say the value it promised.
+const EXCHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long phones found on the network are refused after one was turned away.
 const NEARBY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -272,6 +282,7 @@ pub fn open_pairing() -> Result<Invite, String> {
     state.typed = invite::new_typed_code();
     state.typed_misses = 0;
     state.misses_by.clear();
+    state.exchanges = 0;
     state.away = Vec::new();
     drop(state);
     // A name lookup can take a moment: off the main thread.
@@ -444,55 +455,84 @@ fn drop_live(id: u64) {
     state().live.retain(|(live, _, _)| *live != id);
 }
 
+/// How a phone asks to pair.
+enum Way {
+    /// It scanned the code: it knows the secret in it, and the Mac's key from it.
+    Scanned([u8; 16]),
+    /// It found the Mac on the network. It promised a random value (`invite::commitment`).
+    Nearby([u8; 32]),
+    /// The short code was typed there. The same promise.
+    Typed(String, [u8; 32]),
+}
+
+/// What a phone from before the promise hears, which shows it after "Pairing did not work:".
+const OLD_PHONE: &str = "update Varp on the phone, or scan the QR code";
+
 /// Checks a pair request and waits for the person's answer. The answer line
-/// for the phone.
-async fn pair(
+/// for the phone. `stream` is the phone's channel: a phone that found the Mac itself is
+/// told the Mac's random value there and says its own, before any digits are shown.
+pub(super) async fn pair<S>(
     command: &str,
     phone_key: String,
     phone_blob: Vec<u8>,
     host_blob: Vec<u8>,
     peer: Option<std::net::IpAddr>,
-) -> String {
+    stream: &mut S,
+) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let fail = |error: &str| serde_json::json!({ "ok": false, "error": error }).to_string();
     // A phone with the code the Mac shows, or one that found the Mac on the
     // network: that one needs no code, the six digits alone decide.
-    // A phone where the short code was typed is checked like one with the
-    // whole code, and both derive the secret from the digits.
-    let (token, name, nearby, typed) =
-        if let Some((token, name)) = invite::parse_pair_command(command) {
-            (token, name, false, None)
-        } else if let Some(name) = invite::parse_nearby_command(command) {
-            (invite::NEARBY, name, true, None)
-        } else if let Some((digits, name)) = invite::parse_code_command(command) {
-            (invite::typed_token(&digits), name, false, Some(digits))
-        } else {
-            return fail("request");
+    // A phone where the short code was typed is let ask because of the digits; the six
+    // matching digits decide there too.
+    let (way, name) = if let Some((token, name)) = invite::parse_pair_command(command) {
+        (Way::Scanned(token), name)
+    } else if let Some((name, promised)) = invite::parse_nearby_command(command) {
+        let Some(promised) = promised else {
+            return fail(OLD_PHONE);
         };
-    let (receiver, expires, round, opened) = {
+        (Way::Nearby(promised), name)
+    } else if let Some((digits, name, promised)) = invite::parse_code_command(command) {
+        let Some(promised) = promised else {
+            return fail(OLD_PHONE);
+        };
+        (Way::Typed(digits, promised), name)
+    } else {
+        return fail("request");
+    };
+    let nearby = matches!(way, Way::Nearby(_));
+    let opened = {
         let mut state = state();
-        let expires = {
-            // A phone that found the Mac nearby has no code: it is heard only while the
-            // person has pairing open, and only from this Mac's own network.
-            if nearby {
-                if state
-                    .nearby_refused
-                    .is_some_and(|at| at.elapsed() < NEARBY_PAUSE)
-                {
-                    return fail("denied");
-                }
-                if !peer.is_some_and(on_own_network) {
-                    log::info!("pairing: a phone asked from outside this Mac's network: {peer:?}");
-                    return fail("closed");
-                }
+        // A phone that found the Mac nearby has no code: it is heard only while the
+        // person has pairing open, and only from this Mac's own network.
+        if nearby {
+            if state
+                .nearby_refused
+                .is_some_and(|at| at.elapsed() < NEARBY_PAUSE)
+            {
+                return fail("denied");
             }
-            let Some(invite) = state.invite.as_ref() else {
+            if !peer.is_some_and(on_own_network) {
+                log::info!("pairing: a phone asked from outside this Mac's network: {peer:?}");
                 return fail("closed");
-            };
-            if invite.is_expired(SystemTime::now()) {
-                return fail("expired");
             }
-            let expires = invite.expires;
-            if let Some(digits) = &typed {
+        }
+        let Some(invite) = state.invite.as_ref() else {
+            return fail("closed");
+        };
+        if invite.is_expired(SystemTime::now()) {
+            return fail("expired");
+        }
+        match &way {
+            Way::Scanned(token) => {
+                if !same(token, &invite.token) {
+                    return fail("token");
+                }
+            }
+            Way::Nearby(_) => {}
+            Way::Typed(digits, _) => {
                 let peer_misses = state
                     .misses_by
                     .iter()
@@ -522,18 +562,57 @@ async fn pair(
                     }
                     return fail("code");
                 }
-            } else if !nearby && !same(&token, &invite.token) {
-                return fail("token");
             }
-            expires
-        };
+        }
         if let Some(request) = state.request.as_mut() {
             // Someone else has the code too: the person is warned.
             request.contested = true;
             return fail("busy");
         }
+        if !matches!(way, Way::Scanned(_)) {
+            // Whoever asks learns the Mac's random value and could leave, to ask again until
+            // the digits come out as wanted: only so many get that far while pairing is open.
+            if state.exchanges >= MOST_EXCHANGES {
+                log::info!(
+                    "pairing: too many phones asked and left; only the QR code is taken now"
+                );
+                return fail("closed");
+            }
+            state.exchanges += 1;
+        }
+        state.invite_round
+    };
+    let code = match &way {
+        Way::Scanned(token) => invite::code(&host_blob, &phone_blob, token),
+        Way::Nearby(promised) | Way::Typed(_, promised) => {
+            match exchange(stream, &host_blob, &phone_blob, promised).await {
+                Some(code) => code,
+                None => {
+                    log::info!("pairing: a phone did not keep its promise, or left");
+                    return fail("late");
+                }
+            }
+        }
+    };
+    let (receiver, expires, round) = {
+        let mut state = state();
+        // The exchange took a moment: pairing may have ended, or another phone got there first.
+        let Some(invite) = state
+            .invite
+            .as_ref()
+            .filter(|_| state.invite_round == opened)
+        else {
+            return fail("closed");
+        };
+        if invite.is_expired(SystemTime::now()) {
+            return fail("expired");
+        }
+        let expires = invite.expires;
+        if let Some(request) = state.request.as_mut() {
+            request.contested = true;
+            return fail("busy");
+        }
         let (sender, receiver) = oneshot::channel();
-        let code = invite::code(&host_blob, &phone_blob, &token);
         state.round += 1;
         let round = state.round;
         state.request = Some(Request {
@@ -544,7 +623,7 @@ async fn pair(
             round,
             answer: Some(sender),
         });
-        (receiver, expires, round, state.invite_round)
+        (receiver, expires, round)
     };
     log::info!("pairing: \u{201c}{name}\u{201d} showed the code and waits");
     notice::tell(notice::Notice::Asking(name.clone()));
@@ -601,6 +680,51 @@ async fn pair(
             fail("save")
         }
     }
+}
+
+/// The Mac says its random value, the phone says the one it promised: the six digits for
+/// both screens, or `None` when the phone left, took too long or said another value than
+/// it promised.
+async fn exchange<S>(
+    stream: &mut S,
+    host_blob: &[u8],
+    phone_blob: &[u8],
+    promised: &[u8; 32],
+) -> Option<String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut mine = [0u8; invite::NONCE];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut mine).ok()?;
+    let said = serde_json::json!({ "nonce": invite::hex(&mine) });
+    stream
+        .write_all(format!("{said}\n").as_bytes())
+        .await
+        .ok()?;
+    stream.flush().await.ok()?;
+    let line = tokio::time::timeout(EXCHANGE_WAIT, async {
+        // One short line; a phone that sends more is not waited for.
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while line.len() <= invite::NONCE * 2 + 2 {
+            if stream.read(&mut byte).await.ok()? == 0 {
+                return None;
+            }
+            if byte[0] == b'\n' {
+                return String::from_utf8(line).ok();
+            }
+            line.push(byte[0]);
+        }
+        None
+    })
+    .await
+    .ok()??;
+    let theirs = invite::unhex::<{ invite::NONCE }>(line.trim())?;
+    if !same(&invite::commitment(phone_blob, &theirs), promised) {
+        return None;
+    }
+    Some(invite::matched_code(host_blob, phone_blob, &theirs, &mine))
 }
 
 /// Equal in constant time.

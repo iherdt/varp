@@ -133,7 +133,7 @@ impl Keeper for Zellij {
         let panes = look.children(server).iter().copied().filter(in_pane);
         let panes: Vec<u32> = panes.collect();
         Some(View {
-            kept: session.kept(typed(client), server),
+            kept: session.kept(&typed(client), server),
             shows: match panes.as_slice() {
                 [] => Shows::Nothing,
                 [only] => Shows::Window(*only),

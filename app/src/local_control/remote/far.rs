@@ -372,7 +372,14 @@ fn ssh(route: &Route, script: &str) -> Command {
 
 /// As [`ssh`], with more options of this module's own in front.
 fn ssh_with(route: &Route, script: &str, options: &[&str]) -> Command {
-    debug_assert!(!script.contains('\''));
+    // It goes to the far shell inside single quotes. No script of this module holds one;
+    // should one get here all the same, nothing is run there.
+    let script = if script.contains('\'') {
+        log::warn!("a script for another machine was not run: it holds a quote");
+        "exit 64"
+    } else {
+        script
+    };
     let mut command = Command::new(SSH);
     command
         .args(options)
@@ -755,10 +762,10 @@ pub(super) fn lines_between(
 
 /// The records of the session `@ID@` that may hold a picture of the item
 /// `@ITEM@`: looked for from the end of its file, then in all of it.
-const PICTURE: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; for n in 64000000 4000000000; do tail -c $n "$f" | LC_ALL=C grep -F "@ITEM@" | LC_ALL=C grep -F "\"base64\"" | LC_ALL=C grep -v "^{\"type\":\"api-request" | tail -n 3 | grep . && exit 0; done; exit 0"#;
+const PICTURE: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; for n in 64000000 4000000000; do tail -c $n "$f" | LC_ALL=C grep -F -e "@ITEM@" | LC_ALL=C grep -F "\"base64\"" | LC_ALL=C grep -v "^{\"type\":\"api-request" | tail -n 3 | grep . && exit 0; done; exit 0"#;
 
 /// The same for the step `@ITEM@`: its call and what came back, without the data of pictures.
-const STEP: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; bare() { if command -v perl >/dev/null 2>&1; then perl -pe "s/[A-Za-z0-9+\/=]{4000,}//g"; else cat; fi; }; for n in 64000000 4000000000; do tail -c $n "$f" | LC_ALL=C grep -F "@ITEM@" | LC_ALL=C grep -F "\"message\"" | LC_ALL=C grep -v "^{\"type\":\"api-request" | tail -n 6 | bare | grep . && exit 0; done; exit 0"#;
+const STEP: &str = r#"f=$(ls -t "$HOME"/.claude/projects/*/@ID@.jsonl 2>/dev/null | head -n 1); [ -n "$f" ] || exit 44; bare() { if command -v perl >/dev/null 2>&1; then perl -pe "s/[A-Za-z0-9+\/=]{4000,}//g"; else cat; fi; }; for n in 64000000 4000000000; do tail -c $n "$f" | LC_ALL=C grep -F -e "@ITEM@" | LC_ALL=C grep -F "\"message\"" | LC_ALL=C grep -v "^{\"type\":\"api-request" | tail -n 6 | bare | grep . && exit 0; done; exit 0"#;
 
 fn picture_script(id: &str, item: &str) -> Option<String> {
     item_script(PICTURE, id, item)

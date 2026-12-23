@@ -96,6 +96,64 @@ pub fn code(host_key_blob: &[u8], phone_key_blob: &[u8], token: &[u8]) -> String
     format!("{} {}", &digits[..3], &digits[3..])
 }
 
+/// What a phone that found the Mac itself sends first: SHA-256 over its key and a random
+/// value it keeps to itself until the Mac has said its own. A machine in between that
+/// passes the request on has to say its value before it knows the phone's, so it cannot
+/// pick one that makes the two screens show the same digits.
+pub fn commitment(phone_key_blob: &[u8], phone_nonce: &[u8; NONCE]) -> [u8; 32] {
+    let mut input = b"varp-pair-commit-v2".to_vec();
+    measured(&mut input, phone_key_blob);
+    input.extend_from_slice(phone_nonce);
+    let mut commitment = [0u8; 32];
+    commitment.copy_from_slice(digest(&SHA256, &input).as_ref());
+    commitment
+}
+
+/// The six digits both screens show when the phone found the Mac itself, by its name on the
+/// network or with the typed code: from both keys and a random value of each side, the
+/// phone's promised with `commitment` before the Mac said its own.
+pub fn matched_code(
+    host_key_blob: &[u8],
+    phone_key_blob: &[u8],
+    phone_nonce: &[u8; NONCE],
+    mac_nonce: &[u8; NONCE],
+) -> String {
+    let mut input = b"varp-pair-v2".to_vec();
+    measured(&mut input, host_key_blob);
+    measured(&mut input, phone_key_blob);
+    input.extend_from_slice(phone_nonce);
+    input.extend_from_slice(mac_nonce);
+    let hash = digest(&SHA256, &input);
+    let value = u32::from_be_bytes(hash.as_ref()[..4].try_into().expect("four bytes")) % 1_000_000;
+    let digits = format!("{value:06}");
+    format!("{} {}", &digits[..3], &digits[3..])
+}
+
+/// How long each side's random value is.
+pub const NONCE: usize = 16;
+
+/// A part with its length in front, so that no two sets of parts read the same.
+fn measured(input: &mut Vec<u8>, part: &[u8]) {
+    input.extend_from_slice(&(part.len() as u32).to_be_bytes());
+    input.extend_from_slice(part);
+}
+
+/// Bytes from hex of exactly that length; `None` for anything else.
+pub fn unhex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() != N * 2 || !hex.is_ascii() {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// A code short enough to type: six random digits, shown next to the QR code
 /// while pairing is open.
 pub fn new_typed_code() -> Option<String> {
@@ -104,29 +162,24 @@ pub fn new_typed_code() -> Option<String> {
     Some(format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000))
 }
 
-/// The secret that stands in for a code's in the six matching digits when
-/// the phone typed the short code: both sides derive it from what was typed.
-pub fn typed_token(digits: &str) -> [u8; 16] {
-    let mut input = b"varp-pair-typed-v1".to_vec();
-    input.extend_from_slice(digits.as_bytes());
-    let mut token = [0u8; 16];
-    token.copy_from_slice(&digest(&SHA256, &input).as_ref()[..16]);
-    token
-}
-
-/// `pair-code <six digits> <name as base64url>`: a phone where the person
-/// typed the short code → the digits and the phone's name.
-pub fn parse_code_command(command: &str) -> Option<(String, String)> {
+/// `pair-code <six digits> <name as base64url> <commitment as hex>`: a phone where the
+/// person typed the short code → the digits, the phone's name and what it promises
+/// (`commitment`). Without the last part it is a phone from before the promise.
+pub fn parse_code_command(command: &str) -> Option<(String, String, Option<[u8; 32]>)> {
     let mut parts = command.split(' ');
     if parts.next()? != "pair-code" {
         return None;
     }
     let digits = parts.next()?;
     let name = parts.next().unwrap_or("");
+    let promised = match parts.next() {
+        Some(hex) => Some(unhex(hex)?),
+        None => None,
+    };
     if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_digit()) || parts.next().is_some() {
         return None;
     }
-    Some((digits.to_owned(), phone_name(name)))
+    Some((digits.to_owned(), phone_name(name), promised))
 }
 
 /// `pair <token as hex> <name as base64url>` → the token and the phone's name.
@@ -137,32 +190,30 @@ pub fn parse_pair_command(command: &str) -> Option<([u8; 16], String)> {
     }
     let hex = parts.next()?;
     let name = parts.next().unwrap_or("");
-    if hex.len() != 32 || parts.next().is_some() {
+    if parts.next().is_some() {
         return None;
     }
-    let mut token = [0u8; 16];
-    for (index, byte) in token.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
+    let token = unhex(hex)?;
     Some((token, phone_name(name)))
 }
 
-/// The secret that stands in for a code's in the six digits when a phone
-/// found the Mac on the network instead of scanning its code.
-pub const NEARBY: [u8; 16] = [0; 16];
-
-/// `pair-nearby <name as base64url>`: a phone that found this Mac on the
-/// network asks to pair → the phone's name.
-pub fn parse_nearby_command(command: &str) -> Option<String> {
+/// `pair-nearby <name as base64url> <commitment as hex>`: a phone that found this Mac on
+/// the network asks to pair → the phone's name and what it promises (`commitment`).
+/// Without the last part it is a phone from before the promise.
+pub fn parse_nearby_command(command: &str) -> Option<(String, Option<[u8; 32]>)> {
     let mut parts = command.split(' ');
     if parts.next()? != "pair-nearby" {
         return None;
     }
     let name = parts.next().unwrap_or("");
+    let promised = match parts.next() {
+        Some(hex) => Some(unhex(hex)?),
+        None => None,
+    };
     if parts.next().is_some() {
         return None;
     }
-    Some(phone_name(name))
+    Some((phone_name(name), promised))
 }
 
 fn phone_name(encoded: &str) -> String {
@@ -171,7 +222,12 @@ fn phone_name(encoded: &str) -> String {
         .decode(encoded)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map(|name| name.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+        .map(|name| {
+            name.chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+        })
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Phone".to_owned())
 }
@@ -184,12 +240,21 @@ mod tests {
     fn a_typed_code_is_six_digits_and_a_name() {
         assert_eq!(
             parse_code_command("pair-code 482913 aVBob25l"),
-            Some(("482913".to_owned(), "iPhone".to_owned()))
+            Some(("482913".to_owned(), "iPhone".to_owned(), None))
+        );
+        let promised = "ab".repeat(32);
+        assert_eq!(
+            parse_code_command(&format!("pair-code 482913 aVBob25l {promised}")),
+            Some(("482913".to_owned(), "iPhone".to_owned(), Some([0xab; 32])))
+        );
+        assert_eq!(parse_code_command("pair-code 482913 aVBob25l abab"), None);
+        assert_eq!(
+            parse_code_command(&format!("pair-code 482913 aVBob25l {promised} x")),
+            None
         );
         assert_eq!(parse_code_command("pair-code 48291 aVBob25l"), None);
         assert_eq!(parse_code_command("pair-code 48291x aVBob25l"), None);
         assert_eq!(parse_code_command("pair 482913 aVBob25l"), None);
-        assert_ne!(typed_token("482913"), typed_token("482914"));
         let code = new_typed_code().expect("randomness");
         assert!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()));
     }
@@ -201,7 +266,11 @@ mod tests {
             port: 8278,
             expires: UNIX_EPOCH + Duration::from_secs(1_800_000_000),
             name: "Studio".to_owned(),
-            addresses: vec!["192.168.4.20".into(), "100.80.1.2".into(), "studio.local".into()],
+            addresses: vec![
+                "192.168.4.20".into(),
+                "100.80.1.2".into(),
+                "studio.local".into(),
+            ],
         }
     }
 
@@ -209,7 +278,11 @@ mod tests {
     fn the_text_is_the_one_the_phone_reads() {
         // The same invite as the phone's PairingTests: both sides must agree byte for byte.
         assert_eq!(invite().text(), EXPECTED_TEXT);
-        assert!(EXPECTED_TEXT.chars().all(|c| "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:".contains(c)));
+        assert!(
+            EXPECTED_TEXT
+                .chars()
+                .all(|c| "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:".contains(c))
+        );
     }
 
     #[test]
@@ -217,21 +290,71 @@ mod tests {
         assert_eq!(code(b"host", b"phone", &[7u8; 16]), "102 954");
     }
 
+    /// The same values as the phone's PairingTests: both sides must agree digit for digit.
+    #[test]
+    fn the_matched_code_and_the_promise_match_the_phone() {
+        assert_eq!(
+            matched_code(b"host", b"phone", &[7u8; 16], &[9u8; 16]),
+            "738 510"
+        );
+        assert_eq!(
+            hex(&commitment(b"phone", &[7u8; 16])),
+            "d84b9d8b15a936b09a48c39b962c3e1ab0e608d007160a3f8ab12570bf235244"
+        );
+        // Another value of either side, or another key, gives other digits.
+        assert_ne!(
+            matched_code(b"host", b"phone", &[7u8; 16], &[8u8; 16]),
+            matched_code(b"host", b"phone", &[7u8; 16], &[9u8; 16])
+        );
+        assert_ne!(
+            commitment(b"phone", &[7u8; 16]),
+            commitment(b"phonf", &[7u8; 16])
+        );
+        // Where one key ends and the next begins is part of what is hashed.
+        assert_ne!(
+            matched_code(b"ho", b"stphone", &[7u8; 16], &[9u8; 16]),
+            matched_code(b"host", b"phone", &[7u8; 16], &[9u8; 16])
+        );
+        assert_eq!(unhex::<2>("0aff"), Some([10, 255]));
+        assert_eq!(unhex::<2>("0af"), None);
+        assert_eq!(unhex::<2>("0afg"), None);
+        assert_eq!(unhex::<2>("0aff00"), None);
+    }
+
     #[test]
     fn the_pair_command() {
-        let (token, name) = parse_pair_command(
-            "pair c8c9cacbcccdcecfd0d1d2d3d4d5d6d7 SWxqYeKAmXMgaVBob25lPw",
-        )
-        .unwrap();
+        let (token, name) =
+            parse_pair_command("pair c8c9cacbcccdcecfd0d1d2d3d4d5d6d7 SWxqYeKAmXMgaVBob25lPw")
+                .unwrap();
         assert_eq!(token, invite().token);
         assert_eq!(name, "Ilja\u{2019}s iPhone?");
         assert_eq!(parse_pair_command("pair c8c9 x"), None);
         assert_eq!(parse_pair_command("ls -la"), None);
-        assert_eq!(parse_nearby_command("pair-nearby aVBob25l").as_deref(), Some("iPhone"));
-        assert_eq!(parse_nearby_command("pair-nearby").as_deref(), Some("Phone"));
+        assert_eq!(
+            parse_nearby_command("pair-nearby aVBob25l"),
+            Some(("iPhone".to_owned(), None))
+        );
+        assert_eq!(
+            parse_nearby_command("pair-nearby"),
+            Some(("Phone".to_owned(), None))
+        );
+        let promised = "cd".repeat(32);
+        assert_eq!(
+            parse_nearby_command(&format!("pair-nearby aVBob25l {promised}")),
+            Some(("iPhone".to_owned(), Some([0xcd; 32])))
+        );
         assert_eq!(parse_nearby_command("pair-nearby a b"), None);
+        assert_eq!(
+            parse_nearby_command(&format!("pair-nearby a {promised} b")),
+            None
+        );
         assert_eq!(parse_nearby_command("pair aVBob25l"), None);
-        assert_eq!(parse_pair_command("pair c8c9cacbcccdcecfd0d1d2d3d4d5d6d7").unwrap().1, "Phone");
+        assert_eq!(
+            parse_pair_command("pair c8c9cacbcccdcecfd0d1d2d3d4d5d6d7")
+                .unwrap()
+                .1,
+            "Phone"
+        );
     }
 
     const EXPECTED_TEXT: &str = "VARP:1/AEAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7SGJZLF4ZTOOZ7INDUWT2TK5NVZAKZVUTUQAAZJXI5LENFXQGDBRHEZC4MJWHAXDILRSGAFDCMBQFY4DALRRFYZAY43UOVSGS3ZONRXWGYLM";
