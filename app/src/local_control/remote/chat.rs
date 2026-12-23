@@ -15,11 +15,12 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::agent::which::{self, Runs};
 use super::agent::{codex, live};
 use super::keeper::{self, Look};
 use super::ops::PaneRef;
 use super::transcript::{self, History, Lines, Places};
-use super::{BridgeSpawner, OpError, OpResult, far, mirror, pictures, sessions};
+use super::{BridgeSpawner, OpError, OpResult, far, mirror, pictures};
 use warp_terminal::model::TermMode;
 
 /// How often the session file is looked at for new lines.
@@ -103,37 +104,44 @@ pub(super) async fn open(
     let unseen = || OpError::new("unavailable", "the pane could not be looked at");
     let seen = match seen {
         Some(seen) => {
-            let (look, on_screen, running, report) = tokio::task::spawn_blocking(move || {
+            let (look, on_screen, runs) = tokio::task::spawn_blocking(move || {
                 let look = Look::here()?;
                 let on_screen = seen.on_screen();
                 let reports = dirs::home_dir()
                     .map(|home| live::reports(&home, &look.processes))
                     .unwrap_or_default();
-                let report = live::in_pane(&look, seen.shell, &on_screen, &reports);
-                let running = match report {
-                    Some(_) => None,
-                    None => codex::running(&look, seen.shell, &on_screen),
-                };
-                Some((look, (seen.shell, on_screen), running, report))
+                let runs = which::runs_here(&look, seen.shell, &on_screen, &reports);
+                // A tmux that does not answer is not the same as no agent.
+                let silent = |shell| look.silent_in(shell, &on_screen).is_some();
+                if runs.is_none() && seen.shell.is_some_and(silent) {
+                    return None;
+                }
+                Some((look, (seen.shell, on_screen), runs))
             })
             .await
             .ok()
             .flatten()
             .ok_or_else(unseen)?;
-            if let Some(report) = report {
-                let file = report.chat().ok_or_else(|| {
-                    OpError::not_found("the agent in this pane gives no conversation")
-                })?;
-                return open_reported(report.session(), file, key, out_tx).await;
-            }
-            if let Some(running) = running {
-                let thread = codex::conversation(running).await.ok_or_else(|| {
-                    OpError::not_found("the conversation of the Codex in this pane is not known")
-                })?;
-                let (answer, task, past) = codex::open_chat(thread, key, out_tx).await?;
-                return Ok((answer, task, Source::Codex(past)));
-            }
-            Some((look, on_screen))
+            let record = match runs {
+                Some(Runs::Live(report)) => {
+                    let file = report.chat().ok_or_else(|| {
+                        OpError::not_found("the agent in this pane gives no conversation")
+                    })?;
+                    return open_reported(report.session(), file, key, out_tx).await;
+                }
+                Some(Runs::Codex(running)) => {
+                    let thread = codex::conversation(running).await.ok_or_else(|| {
+                        OpError::not_found(
+                            "the conversation of the Codex in this pane is not known",
+                        )
+                    })?;
+                    let (answer, task, past) = codex::open_chat(thread, key, out_tx).await?;
+                    return Ok((answer, task, Source::Codex(past)));
+                }
+                Some(Runs::Claude(record)) => Some(record),
+                None => None,
+            };
+            Some((look, on_screen, record))
         }
         None => None,
     };
@@ -147,8 +155,8 @@ pub(super) async fn open(
         };
         let id = match (target, seen) {
             (Target::Session(id), _) => id,
-            (Target::Pane(_), Some((look, (shell, on_screen)))) => {
-                match sessions::resolve(&look, shell, &on_screen) {
+            (Target::Pane(_), Some((look, (shell, on_screen), record))) => {
+                match record {
                     Some(record) => record.session,
                     None => {
                         // Not a session of this Mac. The pane may show one of
