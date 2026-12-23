@@ -19,7 +19,8 @@ tree is still rewritten from a build that died, `apply` restores it first.
 What is rewritten: the word "Warp" (also "Warpify", "Warpified",
 "Warpifying", "Warping") inside string literals of the Rust sources of the
 app and its crates, when the literal is prose (it contains a space), plus a
-short list of one-word labels. What is left alone: identifiers, paths, URLs,
+short list of one-word labels, and the help of varpctrl, which stands in doc
+comments. What is left alone: identifiers, paths, URLs,
 header names, environment variables, anything joined to the word by a
 character that marks a name (`/`, `.`, `_`, `-X`, `:`, `@`), byte strings,
 test files, telemetry event names, legal notices, and text the code compares
@@ -72,6 +73,7 @@ EXACT = {
         "The terminal for your computer, on your phone too.",
     ("app/src/terminal/view.rs", "A terminal program tried to write to your clipboard. This is disabled by default for security reasons, to protect against malicious software."):
         "A terminal program tried to write to your clipboard. Your settings do not allow that, to protect you against malicious software.",
+    ("crates/warp_cli/src/local_control/mod.rs", "WARP_OUTPUT_FORMAT"): "VARP_OUTPUT_FORMAT",
     ("app/src/util/tooltips.rs", "This won't be included in any AI conversations or shared blocks."): "Hidden on the screen.",
     ("app/src/util/tooltips.rs", "This wasn't included in the AI conversation."): "Hidden on the screen.",
 }
@@ -135,7 +137,7 @@ def source_files():
 
 
 # "Warpify" is Warp's name for its shell integration in subshells and SSH
-# sessions. Varp calls it "Varpify" (Ilja, 2026-12-20); the name rule turns
+# sessions. Varp calls it "Varpify" (2026-12-20); the name rule turns
 # Warpify, Warpified and Warpifying into Varp's words. Only "Warpification",
 # which that rule does not reach, is named here.
 SHELL_INTEGRATION = (
@@ -161,6 +163,9 @@ CONTROL_FILES = {
     "app/src/workspace/mod.rs",
 }
 CONTROL = re.compile(r"(?<![\w\-:/.])warpctrl(?![\w])")
+# The help of varpctrl is written in doc comments; no other comment is ever rewritten.
+CONTROL_HELP = "crates/warp_cli/src/local_control/"
+CONTROL_IN_HELP = re.compile(r"(?<![\w\-])warpctrl(?![\w])")
 
 
 def rename_in_body(body, raw):
@@ -222,6 +227,12 @@ def rewrite(rel, text, changes):
             if match.group(0).startswith("b"):
                 return match.group(0)
             body, raw = match.group("raw_body"), True
+        elif rel.startswith(CONTROL_HELP) and match.group(0).startswith("///"):
+            comment = match.group(0)
+            renamed = CONTROL_IN_HELP.sub("varpctrl", NAME.sub("Varp", comment))
+            if renamed != comment:
+                changes.append((rel, comment, renamed))
+            return renamed
         else:
             return match.group(0)
         if DOCS_LINK.search(body):
