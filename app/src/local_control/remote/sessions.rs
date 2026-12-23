@@ -61,6 +61,10 @@ pub(super) struct Record {
     /// When the session began in its process, in milliseconds since 1970 (`startedAt`). 0 when
     /// the record does not say.
     pub started: u64,
+    /// For a session of another machine that runs in tmux: whether a client of that tmux shows
+    /// its pane now. `None` when that was not asked or cannot be told (it is not in tmux, its
+    /// tmux did not answer). Claude Code does not write this: the list of a far machine adds it.
+    pub on_client: Option<bool>,
 }
 
 /// A process begins a moment before its session says so, by clocks that differ in how exact they
@@ -69,7 +73,7 @@ const SAME_START: u64 = 5_000;
 
 /// Whether the system wrote down when a process began (macOS). Elsewhere that time is worked out
 /// from the clock as it is now, and a clock that was set since moves it.
-const START_IS_KEPT: bool = cfg!(target_os = "macos");
+pub(super) const START_IS_KEPT: bool = cfg!(target_os = "macos");
 
 /// The process that has the number of a record now.
 pub(super) struct Holder<'a> {
@@ -302,6 +306,7 @@ pub(super) fn record(value: &Value) -> Option<Record> {
         unwatched: value["unwatched"].as_bool().unwrap_or_default(),
         spare: value["spare"].as_bool().unwrap_or_default(),
         started: value["startedAt"].as_u64().unwrap_or_default(),
+        on_client: None,
     })
 }
 
@@ -431,15 +436,50 @@ pub(super) fn has_ended(record: &Record) -> bool {
     holder.started.is_none() || went_to_another(record, &holder)
 }
 
+/// The name of the program a process runs, as the system has it.
+pub(super) fn program(pid: u32) -> Option<String> {
+    let system = look_at(pid, sysinfo::ProcessRefreshKind::nothing());
+    let name = system.process(sysinfo::Pid::from_u32(pid))?.name();
+    Some(name.to_string_lossy().into_owned())
+}
+
 /// Whether a start that was noted before and the one found now are of the same process.
 fn same_start(was: u64, now: Option<u64>) -> bool {
     now.is_some_and(|now| now.abs_diff(was) <= SAME_START)
 }
 
-/// Whether the process `pid` that was started at `started` (milliseconds since 1970) still runs:
-/// it has not ended, and its number has not gone to another process.
-pub(super) fn still_runs(pid: u32, started: u64) -> bool {
-    same_start(started, self::started(pid))
+/// Whether what has a number now is the process that had it before. `started` and `program`
+/// are what was noted of it then, `now` what the number has now: when it was started (`None`
+/// when no process has the number) and the program it is.
+///
+/// Where the system wrote down when a process began (`exact`), that time says it. Elsewhere the
+/// time is worked out from the clock as it is now, and a clock that is set anew moves the start
+/// of every process: there the program says it, and the time is not compared at all. A program
+/// that is not known says nothing, and then the process counts as the same.
+fn same_process(
+    exact: bool,
+    (started, program): (u64, Option<&str>),
+    now: (Option<u64>, Option<&str>),
+) -> bool {
+    match now {
+        (None, _) => false,
+        (now, _) if exact => same_start(started, now),
+        (Some(_), Some(now)) => program.is_none_or(|program| program == now),
+        (Some(_), None) => true,
+    }
+}
+
+/// Whether the process `pid` still runs that was started at `started` (milliseconds since 1970)
+/// and was the program `program` (see [`program`]) then: it has not ended, and its number has
+/// not gone to another process.
+pub(super) fn still_runs(pid: u32, started: u64, program: Option<&str>) -> bool {
+    let now = self::started(pid);
+    // Only asked for where it decides.
+    let is = match START_IS_KEPT {
+        true => None,
+        false => self::program(pid),
+    };
+    same_process(START_IS_KEPT, (started, program), (now, is.as_deref()))
 }
 
 /// The folder a process is in, and when it was started.
@@ -476,6 +516,7 @@ mod tests {
             unwatched: false,
             spare: false,
             started: 0,
+            on_client: None,
         }
     }
 
@@ -542,8 +583,60 @@ mod tests {
         // This very process.
         let me = std::process::id();
         let began = started(me).expect("this process runs");
-        assert!(still_runs(me, began));
-        assert!(!still_runs(me, began + 3_600_000));
+        let name = program(me);
+        assert!(name.as_deref().is_some_and(|name| !name.is_empty()));
+        assert!(still_runs(me, began, name.as_deref()));
+        assert!(still_runs(me, began, None));
+        // Another start: another process where that time is exact, and the same program where
+        // it is not.
+        let later = still_runs(me, began + 3_600_000, name.as_deref());
+        assert_eq!(later, !START_IS_KEPT);
+    }
+
+    /// Where the time a process began is worked out from the clock as it is now, a clock that
+    /// is set anew moves it. That must not end every agent that is followed: there the program
+    /// says whether it is still the same process.
+    #[test]
+    fn a_clock_that_is_set_anew_does_not_end_a_process() {
+        const BEGAN: u64 = 1_797_500_000_000;
+        const HOUR: u64 = 3_600_000;
+        let codex = (BEGAN, Some("codex"));
+        // The system wrote the time down: it says it, whatever the program is called.
+        assert!(same_process(true, codex, (Some(BEGAN), Some("codex"))));
+        assert!(same_process(true, codex, (Some(BEGAN), None)));
+        assert!(!same_process(
+            true,
+            codex,
+            (Some(BEGAN + HOUR), Some("codex"))
+        ));
+        // It did not: the clock was set an hour on or back, and the process is the same.
+        assert!(same_process(
+            false,
+            codex,
+            (Some(BEGAN + HOUR), Some("codex"))
+        ));
+        assert!(same_process(
+            false,
+            codex,
+            (Some(BEGAN - HOUR), Some("codex"))
+        ));
+        // Another program has the number now.
+        assert!(!same_process(false, codex, (Some(BEGAN), Some("sleep"))));
+        assert!(!same_process(
+            false,
+            codex,
+            (Some(BEGAN + HOUR), Some("sleep"))
+        ));
+        // Not known what it was, or what it is: not known is not gone.
+        assert!(same_process(
+            false,
+            (BEGAN, None),
+            (Some(BEGAN + HOUR), Some("sleep"))
+        ));
+        assert!(same_process(false, codex, (Some(BEGAN + HOUR), None)));
+        // No process has the number: it has ended, on every system.
+        assert!(!same_process(false, codex, (None, None)));
+        assert!(!same_process(true, codex, (None, None)));
     }
 
     #[test]

@@ -187,17 +187,26 @@ pub(super) struct Found {
     thread: Option<(String, By)>,
     joined: Option<Joined>,
     tried: Option<Instant>,
+    /// The program its process was when it was found: with it the process is known again
+    /// where the time it began is not exact (`sessions::still_runs`).
+    program: Option<String>,
 }
 
 pub(super) async fn find(running: Running) -> Option<Found> {
     let server = server::connect().await?;
     let thread = shown(server.state().shown(), &running).map(|(t, by)| (t.id.clone(), by));
+    // Only where it is needed to know the process again.
+    let program = match sessions::START_IS_KEPT {
+        true => None,
+        false => sessions::program(running.pid),
+    };
     Some(Found {
         running,
         server,
         thread,
         joined: None,
         tried: None,
+        program,
     })
 }
 
@@ -233,11 +242,16 @@ impl Found {
     /// Its process has ended: the one sure sign that this Codex is gone. The process says it, by
     /// its number and when it was started; the connection to the server does not.
     pub(super) fn has_ended(&self) -> bool {
-        !sessions::still_runs(self.running.pid, self.running.started)
+        !sessions::still_runs(self.running.pid, self.running.started, self.program.as_deref())
     }
 
     pub(super) fn session(&self) -> Option<&str> {
         self.thread.as_ref().map(|(thread, _)| thread.as_str())
+    }
+
+    /// Its process.
+    pub(super) fn pid(&self) -> u32 {
+        self.running.pid
     }
 
     async fn join(&mut self) {
@@ -537,6 +551,7 @@ fn snapshot(said: &Said, thread: &Thread, by: By) -> Snapshot {
         effort: thread.effort.clone(),
         tokens: thread.usage.map(|usage| usage.tokens),
         meters: meters(said, thread),
+        unseen: None,
         screen: Some(Screen {
             ready: doing != Some(Doing::Asking),
             activity: thread.activity(),
