@@ -406,15 +406,15 @@ pub enum SurfaceCommand {
     Keybindings(SurfaceOpenCommand),
 
     /// Open or toggle Warp Drive.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     WarpDrive(SurfaceOpenToggleCommand),
 
     /// Toggle the resource center.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     ResourceCenter(SurfaceToggleCommand),
 
     /// Toggle the AI assistant.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     AiAssistant(SurfaceToggleCommand),
 
     /// Open or toggle code review.
@@ -446,7 +446,7 @@ pub enum SurfaceCommand {
     VerticalTabs(SurfaceOpenToggleCommand),
 
     /// Open agent management.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     AgentManagement(SurfaceOpenCommand),
 }
 
