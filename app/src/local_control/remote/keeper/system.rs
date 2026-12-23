@@ -107,7 +107,7 @@ impl Here {
     /// when that is not known, which is not the same as nothing running.
     pub fn processes() -> Option<Vec<Process>> {
         let mut ps = Command::new("/bin/ps");
-        ps.args(["-axo", own::LISTED]);
+        ps.args(listed());
         let listing = printed(ps, Duration::from_secs(20)).ok()?;
         let all: Vec<Process> = listing.lines().filter_map(Process::read).collect();
         let own = std::process::id();
@@ -133,6 +133,22 @@ impl Here {
         });
         Some(command)
     }
+}
+
+/// What `ps` is called with to list every process: each column in an `-o` of its own, without a
+/// heading. The procps of Linux reads `-o pid=,ppid=` as one column, the process id under the
+/// heading ",ppid=", so the columns are never joined with commas.
+pub(super) fn listing_args(columns: &[&'static str]) -> Vec<&'static str> {
+    let mut args = vec!["-ax"];
+    for column in columns {
+        args.extend(["-o", *column]);
+    }
+    args
+}
+
+/// What this computer's `ps` is called with.
+pub(super) fn listed() -> Vec<&'static str> {
+    listing_args(&own::LISTED)
 }
 
 /// A process as `ps` lists it.

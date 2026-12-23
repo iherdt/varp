@@ -390,13 +390,13 @@ pub(super) fn here(session: &str, now: u64) -> Option<bool> {
 /// conversations of the sessions that have an activity: run it where that may
 /// take a moment.
 pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
-    let mut all = activities();
     // A far conversation is copied from the start, so that the copy has caught up
-    // by the time there is something to tell.
-    for activity in all.iter_mut() {
-        if let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) {
-            follow_far(activity, seen, now);
-        } else {
+    // by the time there is something to tell. Before the activities are taken: the far
+    // machine is waited for, and a phone's own request needs them meanwhile.
+    follow_far(sessions, now);
+    let mut all = activities();
+    for activity in all.iter() {
+        if !sessions.iter().any(|seen| seen.id == activity.session) {
             trace(format!("unseen {} (missing {})", short(&activity.session), activity.missing));
         }
     }
@@ -409,7 +409,7 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
             continue;
         };
         let seen = sessions.iter().find(|seen| seen.id == activity.session);
-        if let Some((data, shown)) = seen.and_then(|seen| show(activity, seen, tell.phase, &host, now)) {
+        if let Some((data, shown)) = seen.and_then(|seen| show(activity, seen, tell.phase, &host)) {
             tell.data = Some(data);
             activity.shown = Some(shown);
             activity.shown_at = now;
@@ -437,7 +437,7 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
             continue;
         }
         let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) else { continue };
-        let Some((data, shown)) = show(activity, seen, activity.told, &host, now) else { continue };
+        let Some((data, shown)) = show(activity, seen, activity.told, &host) else { continue };
         if activity.shown.as_ref() == Some(&shown) {
             continue;
         }
@@ -464,44 +464,96 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
     tells
 }
 
+/// What is to be done about the copy of a far conversation, for one activity.
+enum Far {
+    /// It is opened: over this road, for the session of this name.
+    Open(Route, String),
+    /// The call that fills it has stopped and is started again.
+    Resume(far::Feed),
+}
+
+/// Whether the copy of the activity's far conversation is to be opened now: there is none,
+/// there is a key to seal what it shows with, and the last try is long enough ago.
+fn opens_far(has_feed: bool, has_key: bool, far_failed: u64, now: u64) -> bool {
+    !has_feed && has_key && (far_failed == 0 || now.saturating_sub(far_failed) >= FAR_AGAIN)
+}
+
 /// Another machine's session: its conversation is copied here over the road the
 /// pane took, for as long as the activity lasts. Opened once; a failure is tried
-/// again after [`FAR_AGAIN`].
-fn follow_far(activity: &mut Activity, seen: &Seen, now: u64) {
-    let Some((route, name)) = &seen.far else { return };
-    if activity.feed.is_some() || activity.key.is_none() {
-        return;
-    }
-    if activity.far_failed != 0 && now.saturating_sub(activity.far_failed) < FAR_AGAIN {
-        return;
-    }
-    match far::open(route, name) {
-        Ok((id, feed)) if id == activity.session => {
-            let mut progress = Progress::of(feed.path().to_owned());
-            progress.read();
-            activity.progress = Some(progress);
-            activity.feed = Some(feed);
-            trace(format!("far open {} ok", short(&activity.session)));
+/// again after [`FAR_AGAIN`]. A copy whose call has stopped is taken up again, and one
+/// that is given up is let go, to be opened afresh later.
+///
+/// The far machine may take long to answer. The activities are held only to see what is to
+/// be done and to put down what came of it, never while it is waited for: a phone that hands
+/// over an activity meanwhile is answered at once.
+fn follow_far(sessions: &[Seen], now: u64) {
+    let mut wanted: Vec<(String, String, Far)> = Vec::new();
+    {
+        let mut all = activities();
+        for activity in all.iter_mut() {
+            let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) else { continue };
+            let Some((route, name)) = &seen.far else { continue };
+            let what = match activity.feed.as_mut().map(far::Feed::tend) {
+                Some(far::Tend::Due) => activity.feed.take().map(Far::Resume),
+                Some(far::Tend::Lost) => {
+                    trace(format!("far copy of {} given up", short(&activity.session)));
+                    activity.feed = None;
+                    activity.far_failed = now.max(1);
+                    None
+                }
+                Some(far::Tend::Runs | far::Tend::Waits) => None,
+                None if opens_far(false, activity.key.is_some(), activity.far_failed, now) => Some(Far::Open(route.clone(), name.clone())),
+                None => None,
+            };
+            if let Some(what) = what {
+                wanted.push((activity.address.clone(), activity.session.clone(), what));
+            }
         }
-        Ok((id, _)) => {
-            trace(format!("far open {} other session {}", short(&activity.session), short(&id)));
-            activity.far_failed = now.max(1);
+    }
+    for (address, session, what) in wanted {
+        // Waited for with nothing held.
+        let (done, opened) = match what {
+            Far::Open(route, name) => (far::open(&route, &name), true),
+            Far::Resume(mut feed) => {
+                feed.resume();
+                (Ok((session.clone(), feed)), false)
+            }
+        };
+        let mut all = activities();
+        // An activity that ended meanwhile needs no copy: it goes as `done` does.
+        let Some(activity) = all.iter_mut().find(|activity| activity.address == address && activity.session == session) else { continue };
+        if activity.feed.is_some() {
+            continue;
         }
-        Err(error) => {
-            trace(format!("far open {} failed: {error:?}", short(&activity.session)));
-            activity.far_failed = now.max(1);
+        match done {
+            Ok((id, feed)) if id == activity.session => {
+                // A copy that was taken up again is read on from where it was.
+                if opened {
+                    let mut progress = Progress::of(feed.path().to_owned());
+                    progress.read();
+                    activity.progress = Some(progress);
+                    trace(format!("far open {} ok", short(&activity.session)));
+                }
+                activity.feed = Some(feed);
+            }
+            Ok((id, _)) => {
+                trace(format!("far open {} other session {}", short(&activity.session), short(&id)));
+                activity.far_failed = now.max(1);
+            }
+            Err(error) => {
+                trace(format!("far open {} failed: {error:?}", short(&activity.session)));
+                activity.far_failed = now.max(1);
+            }
         }
     }
 }
 
 /// What the activity shows now, sealed, and as it is.
-fn show(activity: &mut Activity, seen: &Seen, phase: Phase, host: &str, now: u64) -> Option<(String, Shown)> {
+fn show(activity: &mut Activity, seen: &Seen, phase: Phase, host: &str) -> Option<(String, Shown)> {
     let key = activity.key.clone()?;
     let source = match (&seen.far, &seen.words) {
-        (Some(_), _) => {
-            follow_far(activity, seen, now);
-            Source::ClaudeFile(activity.feed.as_ref()?.path().to_owned())
-        }
+        // The copy is opened before the activities are looked at (`follow_far`).
+        (Some(_), _) => Source::ClaudeFile(activity.feed.as_ref()?.path().to_owned()),
         (None, Source::Claude(session)) => {
             if activity.progress.is_none() {
                 let file = super::super::transcript::session_file(&dirs::home_dir()?, session)?;
@@ -597,9 +649,8 @@ pub(super) async fn send(tell: Tell, now: u64) {
             "data": tell.data,
         },
     });
-    static CLIENT: OnceLock<http_client::Client> = OnceLock::new();
-    let client = CLIENT.get_or_init(http_client::Client::new_external);
-    let sent = client
+    // The relay's own client: it follows no redirect.
+    let sent = super::relay_client()
         .post(format!("{}/v1/send", tell.relay))
         .timeout(RELAY_ANSWERS)
         .json(&body)
@@ -731,5 +782,17 @@ mod tests {
         assert!(covers("phone-x", "s-9"));
         forget(&[], "ssh-ed25519 AAAAPHONE");
         assert!(!covers("phone-x", "s-9"));
+    }
+
+    #[test]
+    fn a_far_copy_is_opened_once_and_tried_again_later() {
+        // No copy yet, and a key to seal what it shows with.
+        assert!(opens_far(false, true, 0, 5_000));
+        // Without a key only the phase is told: nothing is read.
+        assert!(!opens_far(false, false, 0, 5_000));
+        assert!(!opens_far(true, true, 0, 5_000));
+        // The last try failed: not again before a while has passed.
+        assert!(!opens_far(false, true, 5_000, 5_000 + FAR_AGAIN - 1));
+        assert!(opens_far(false, true, 5_000, 5_000 + FAR_AGAIN));
     }
 }

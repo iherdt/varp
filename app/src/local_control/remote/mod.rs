@@ -63,8 +63,8 @@ use std::collections::HashMap;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -309,16 +309,38 @@ async fn accept_loop(listener: tokio::net::UnixListener, spawner: BridgeSpawner)
     }
 }
 
+/// What one client follows. Requests that take a while are answered while the client goes on
+/// (see [`later`]), so this is shared with them. It is held only to look something up or to
+/// put something down, never while anything is waited for.
+#[derive(Default)]
+struct Open {
+    subscriptions: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Where the files of the conversations are that this client has open.
+    chats: HashMap<String, chat::Source>,
+    /// The client has gone: what opens from now on is closed at once.
+    gone: bool,
+}
+
+type Opened = Arc<Mutex<Open>>;
+
+fn opened(open: &Opened) -> MutexGuard<'_, Open> {
+    open.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The key under which the `push.` requests of a client wait for each other.
+const PUSH: &str = "push";
+
 /// Everything one client has running besides plain requests.
 #[derive(Default)]
 struct ConnectionTasks {
-    subscriptions: HashMap<String, tokio::task::JoinHandle<()>>,
+    open: Opened,
+    /// The last of the requests that are answered one after the other while the client goes
+    /// on, by what they are about: the key of a subscription, or [`PUSH`].
+    pending: HashMap<String, tokio::task::JoinHandle<()>>,
     watch: Option<tokio::task::JoinHandle<()>>,
     /// Panes this client asked to use its own size. They get their size back
     /// when the client says so or goes away.
     resized: HashMap<String, ops::PaneRef>,
-    /// Where the files of the conversations are that this client has open.
-    chats: HashMap<String, chat::Source>,
     /// Files this client has begun to send.
     uploads: HashMap<String, files::Upload>,
     /// The look for the sessions the panes show, while it runs.
@@ -327,10 +349,45 @@ struct ConnectionTasks {
     sessions_again: Arc<AtomicBool>,
 }
 
+impl ConnectionTasks {
+    /// Starts `work` and answers the request `id` with what comes of it, while the client goes
+    /// on. What was started before under the same `key` is finished first: requests about one
+    /// thing (a conversation that is opened, then closed) keep their order, and nothing else
+    /// waits for them.
+    fn after_the_last<W>(&mut self, key: &str, id: Value, out_tx: &mpsc::Sender<String>, work: W)
+    where
+        W: std::future::Future<Output = OpResult> + Send + 'static,
+    {
+        self.pending.retain(|_, task| !task.is_finished());
+        let before = self.pending.remove(key);
+        let out_tx = out_tx.clone();
+        let task = tokio::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            let result = work.await;
+            let _ = out_tx.send(response_line(&id, result)).await;
+        });
+        self.pending.insert(key.to_owned(), task);
+    }
+}
+
 impl Drop for ConnectionTasks {
     fn drop(&mut self) {
-        for (_, task) in self.subscriptions.drain() {
-            task.abort();
+        for (key, task) in self.pending.drain() {
+            // What a phone registered for notifications is put down also when the phone has
+            // gone meanwhile. Nothing else is of use without the client.
+            if key != PUSH {
+                task.abort();
+            }
+        }
+        {
+            let mut open = opened(&self.open);
+            open.gone = true;
+            for (_, task) in open.subscriptions.drain() {
+                task.abort();
+            }
+            open.chats.clear();
         }
         if let Some(task) = self.watch.take() {
             task.abort();
@@ -340,6 +397,196 @@ impl Drop for ConnectionTasks {
         }
         files::discard(&mut self.uploads);
     }
+}
+
+/// `chat.open`, when its turn has come.
+async fn chat_open(
+    args: Value,
+    open: Opened,
+    spawner: BridgeSpawner,
+    out_tx: mpsc::Sender<String>,
+) -> OpResult {
+    let target = chat::Target::from_args(&args)?;
+    let key = target.key();
+    {
+        let mut open = opened(&open);
+        if let Some(task) = open.subscriptions.remove(&key) {
+            task.abort();
+        }
+        open.chats.remove(&key);
+    }
+    let (answer, task, source) = chat::open(target, key.clone(), spawner, out_tx).await?;
+    let mut open = opened(&open);
+    if open.gone {
+        task.abort();
+    } else {
+        open.subscriptions.insert(key.clone(), task);
+        open.chats.insert(key, source);
+    }
+    Ok(answer)
+}
+
+/// `agent.open`, when its turn has come.
+async fn agent_open(
+    args: Value,
+    open: Opened,
+    spawner: BridgeSpawner,
+    out_tx: mpsc::Sender<String>,
+) -> OpResult {
+    let (pane, key) = agent::key(&args)?;
+    let before = opened(&open).subscriptions.remove(&key);
+    if let Some(task) = before {
+        task.abort();
+    }
+    let (answer, task) = agent::open(pane, key.clone(), spawner, out_tx).await?;
+    let mut open = opened(&open);
+    if open.gone {
+        task.abort();
+    } else {
+        open.subscriptions.insert(key, task);
+    }
+    Ok(answer)
+}
+
+/// `chat.close` and `agent.close`: ends what is followed under `key`.
+fn close(open: &Opened, key: &str) -> OpResult {
+    let mut open = opened(open);
+    open.chats.remove(key);
+    let was_open = match open.subscriptions.remove(key) {
+        Some(task) => {
+            task.abort();
+            true
+        }
+        None => false,
+    };
+    chat::closed(was_open)
+}
+
+/// What became of a request that was looked at by [`later`].
+enum Later {
+    /// It was started, and is answered when it is done.
+    Started,
+    /// It is answered now, with this.
+    Answered(OpResult),
+    /// It is none of these: answered in line, as it comes.
+    No(Request),
+}
+
+/// Starts what may take a while and lets the client go on meanwhile: a conversation or an
+/// agent that is looked for (another machine may have to answer), a part of a conversation
+/// that is read, a file that is passed on to another machine, what the relay is asked. Each
+/// answer carries the id of its request, so a client tells them apart in whatever order they
+/// come. One slow request must not keep a phone's whole connection waiting.
+///
+/// What a person types stays in line and so in order (`pane.write`, `pane.run`, keys, and
+/// `pane.detach`, which presses keys too), and so do the pieces of a file: only the last
+/// step of `file.put`, passing the stored file on, is waited for here.
+fn later(
+    request: Request,
+    spawner: &BridgeSpawner,
+    out_tx: &mpsc::Sender<String>,
+    tasks: &mut ConnectionTasks,
+    phone: Option<&str>,
+) -> Later {
+    let id = request.id.clone();
+    // Its own copy of the name: the request itself goes along with what is started.
+    let op = request.op.clone();
+    match op.as_str() {
+        "agent.do" => {
+            // Takes as long as the agent's screen does, and the client goes on
+            // meanwhile. It is finished also when the client goes away: not
+            // left in the middle of a menu.
+            let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
+            tokio::spawn(async move {
+                let result = agent::do_op(&request.args, spawner).await;
+                let _ = out_tx.send(response_line(&id, result)).await;
+            });
+        }
+        "chat.picture" | "chat.file" | "chat.step" | "chat.earlier" => {
+            // Read meanwhile: the conversation it stands in goes on.
+            let source = chat::Target::from_args(&request.args)
+                .map(|target| opened(&tasks.open).chats.get(&target.key()).cloned());
+            let out_tx = out_tx.clone();
+            tokio::spawn(async move {
+                let result = match source {
+                    Ok(Some(source)) => match request.op.as_str() {
+                        "chat.file" => previews::file(source, request.args).await,
+                        "chat.step" => steps::step(source, request.args).await,
+                        "chat.earlier" => chat_earlier(source, &request.args).await,
+                        _ => pictures::picture(source, request.args).await,
+                    },
+                    Ok(None) => Err(OpError::not_found(
+                        "that conversation is not open: chat.open comes first",
+                    )),
+                    Err(err) => Err(err),
+                };
+                let _ = out_tx.send(response_line(&id, result)).await;
+            });
+        }
+        "chat.open" | "chat.close" => {
+            let key = match chat::Target::from_args(&request.args) {
+                Ok(target) => target.key(),
+                Err(error) => return Later::Answered(Err(error)),
+            };
+            let (open, spawner, sender) = (tasks.open.clone(), spawner.clone(), out_tx.clone());
+            let closes = key.clone();
+            tasks.after_the_last(&key, id, out_tx, async move {
+                match request.op.as_str() {
+                    "chat.open" => chat_open(request.args, open, spawner, sender).await,
+                    _ => close(&open, &closes),
+                }
+            });
+        }
+        "agent.open" | "agent.close" => {
+            let key = match agent::key(&request.args) {
+                Ok((_, key)) => key,
+                Err(error) => return Later::Answered(Err(error)),
+            };
+            let (open, spawner, sender) = (tasks.open.clone(), spawner.clone(), out_tx.clone());
+            let closes = key.clone();
+            tasks.after_the_last(&key, id, out_tx, async move {
+                match request.op.as_str() {
+                    "agent.open" => agent_open(request.args, open, spawner, sender).await,
+                    _ => close(&open, &closes),
+                }
+            });
+        }
+        "agent.addon" => {
+            tasks.after_the_last("agent.addon", id, out_tx, agent::addon_op(request.args));
+        }
+        name if name.starts_with("push.") => {
+            let phone = phone.map(str::to_owned);
+            tasks.after_the_last(PUSH, id, out_tx, async move {
+                push::op(&request.op, &request.args, phone.as_deref()).await
+            });
+        }
+        "file.put" => {
+            let answer = match files::put(&request.args, &mut tasks.uploads) {
+                Ok(answer) => answer,
+                Err(error) => return Later::Answered(Err(error)),
+            };
+            // Only a whole file that is meant for a pane may have to go further.
+            if answer.get("path").is_none() || request.args.get("tab").is_none() {
+                return Later::Answered(Ok(answer));
+            }
+            let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
+            tokio::spawn(async move {
+                let result = files::pass_on(answer, &request.args, &spawner).await;
+                let _ = out_tx.send(response_line(&id, result)).await;
+            });
+        }
+        _ => return Later::No(request),
+    }
+    Later::Started
+}
+
+/// `chat.earlier`, for a conversation that is open.
+async fn chat_earlier(source: chat::Source, args: &Value) -> OpResult {
+    let before = args
+        .get("before")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| OpError::bad_request("before: the place an answer gave as earlier"))?;
+    chat::earlier(source, before).await
 }
 
 async fn serve_connection(
@@ -421,44 +668,11 @@ async fn serve_stream(
             }
         };
         let id = request.id.clone();
-        if request.op == "agent.do" {
-            // Takes as long as the agent's screen does, and the client goes on
-            // meanwhile. It is finished also when the client goes away: not
-            // left in the middle of a menu.
-            let (spawner, out_tx) = (spawner.clone(), out_tx.clone());
-            tokio::spawn(async move {
-                let result = agent::do_op(&request.args, spawner).await;
-                let _ = out_tx.send(response_line(&id, result)).await;
-            });
-            continue;
-        }
-        if matches!(
-            request.op.as_str(),
-            "chat.picture" | "chat.file" | "chat.step"
-        ) {
-            // Read meanwhile: the conversation it stands in goes on.
-            let source = chat::Target::from_args(&request.args)
-                .map(|target| tasks.chats.get(&target.key()).cloned());
-            let out_tx = out_tx.clone();
-            tokio::spawn(async move {
-                let result = match source {
-                    Ok(Some(source)) if request.op == "chat.file" => {
-                        previews::file(source, request.args).await
-                    }
-                    Ok(Some(source)) if request.op == "chat.step" => {
-                        steps::step(source, request.args).await
-                    }
-                    Ok(Some(source)) => pictures::picture(source, request.args).await,
-                    Ok(None) => Err(OpError::not_found(
-                        "that conversation is not open: chat.open comes first",
-                    )),
-                    Err(err) => Err(err),
-                };
-                let _ = out_tx.send(response_line(&id, result)).await;
-            });
-            continue;
-        }
-        let result = handle_request(request, &spawner, &out_tx, &mut tasks, phone.as_deref()).await;
+        let result = match later(request, &spawner, &out_tx, &mut tasks, phone.as_deref()) {
+            Later::Started => continue,
+            Later::Answered(result) => result,
+            Later::No(request) => handle_request(request, &spawner, &out_tx, &mut tasks).await,
+        };
         if out_tx.send(response_line(&id, result)).await.is_err() {
             break;
         }
@@ -476,28 +690,32 @@ async fn serve_stream(
     Ok(())
 }
 
+/// The requests that are answered in line, each before the next one is read: what a person
+/// types has to arrive in the order it was typed. None of them waits for another machine or
+/// for the relay (see [`later`] for those).
 async fn handle_request(
     request: Request,
     spawner: &BridgeSpawner,
     out_tx: &mpsc::Sender<String>,
     tasks: &mut ConnectionTasks,
-    phone: Option<&str>,
 ) -> OpResult {
     match request.op.as_str() {
         "pane.subscribe" => {
             let pane = ops::PaneRef::from_args(&request.args)?;
             let key = pane.key();
-            if let Some(task) = tasks.subscriptions.remove(&key) {
+            let before = opened(&tasks.open).subscriptions.remove(&key);
+            if let Some(task) = before {
                 task.abort();
             }
             let (snapshot, task) =
                 mirror::subscribe(pane, key.clone(), spawner.clone(), out_tx.clone()).await?;
-            tasks.subscriptions.insert(key, task);
+            opened(&tasks.open).subscriptions.insert(key, task);
             Ok(snapshot)
         }
         "pane.unsubscribe" => {
             let key = ops::PaneRef::from_args(&request.args)?.key();
-            let was_subscribed = match tasks.subscriptions.remove(&key) {
+            let before = opened(&tasks.open).subscriptions.remove(&key);
+            let was_subscribed = match before {
                 Some(task) => {
                     task.abort();
                     true
@@ -525,76 +743,10 @@ async fn handle_request(
                 .await
                 .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?
         }
-        "chat.open" => {
-            let target = chat::Target::from_args(&request.args)?;
-            let key = target.key();
-            if let Some(task) = tasks.subscriptions.remove(&key) {
-                task.abort();
-            }
-            tasks.chats.remove(&key);
-            let (answer, task, source) =
-                chat::open(target, key.clone(), spawner.clone(), out_tx.clone()).await?;
-            tasks.subscriptions.insert(key.clone(), task);
-            tasks.chats.insert(key, source);
-            Ok(answer)
-        }
-        "agent.open" => {
-            let (pane, key) = agent::key(&request.args)?;
-            if let Some(task) = tasks.subscriptions.remove(&key) {
-                task.abort();
-            }
-            let (answer, task) =
-                agent::open(pane, key.clone(), spawner.clone(), out_tx.clone()).await?;
-            tasks.subscriptions.insert(key, task);
-            Ok(answer)
-        }
-        "agent.close" => {
-            let (_, key) = agent::key(&request.args)?;
-            let was_open = match tasks.subscriptions.remove(&key) {
-                Some(task) => {
-                    task.abort();
-                    true
-                }
-                None => false,
-            };
-            chat::closed(was_open)
-        }
-        "agent.addon" => agent::addon_op(request.args).await,
         "client.note" => agent::note(&request.args),
         "agent.many" => agent::many::start(&request.args, spawner.clone()),
         "agent.many.state" => agent::many::state(&request.args),
         "agent.many.stop" => agent::many::stop(&request.args),
-        op if op.starts_with("push.") => push::op(op, &request.args, phone).await,
-        "chat.earlier" => {
-            let key = chat::Target::from_args(&request.args)?.key();
-            let before = request
-                .args
-                .get("before")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    OpError::bad_request("before: the place an answer gave as earlier")
-                })?;
-            let source = tasks.chats.get(&key).cloned().ok_or_else(|| {
-                OpError::not_found("that conversation is not open: chat.open comes first")
-            })?;
-            chat::earlier(source, before).await
-        }
-        "chat.close" => {
-            let key = chat::Target::from_args(&request.args)?.key();
-            tasks.chats.remove(&key);
-            let was_open = match tasks.subscriptions.remove(&key) {
-                Some(task) => {
-                    task.abort();
-                    true
-                }
-                None => false,
-            };
-            chat::closed(was_open)
-        }
-        "file.put" => {
-            let answer = files::put(&request.args, &mut tasks.uploads)?;
-            files::pass_on(answer, &request.args, &spawner).await
-        }
         // Leaves the session of tmux, screen or the like that the pane shows. It goes on.
         "pane.detach" => {
             let pane = ops::PaneRef::from_args(&request.args)?;
@@ -718,5 +870,107 @@ async fn watch_state(spawner: BridgeSpawner, out_tx: mpsc::Sender<String>) {
         if out_tx.send(line).await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    async fn answered(out_rx: &mut mpsc::Receiver<String>) -> (Value, Value) {
+        let line = out_rx.recv().await.expect("an answer");
+        let answer: Value = serde_json::from_str(&line).expect("a line of JSON");
+        (answer["id"].clone(), answer["data"].clone())
+    }
+
+    /// One slow request does not keep the others waiting, and requests about the same
+    /// thing are still answered in the order they came.
+    #[tokio::test]
+    async fn a_slow_request_holds_up_only_what_is_about_the_same_thing() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
+        let mut tasks = ConnectionTasks::default();
+        let (let_go, held) = oneshot::channel::<()>();
+        tasks.after_the_last("chat:FERN", json!(1), &out_tx, async move {
+            let _ = held.await;
+            Ok(json!("opened"))
+        });
+        tasks.after_the_last("chat:FERN", json!(2), &out_tx, async {
+            Ok(json!("closed"))
+        });
+        tasks.after_the_last("chat:PINE", json!(3), &out_tx, async { Ok(json!("other")) });
+        // The one about another conversation is answered while the first still waits.
+        assert_eq!(answered(&mut out_rx).await, (json!(3), json!("other")));
+        let _ = let_go.send(());
+        assert_eq!(answered(&mut out_rx).await, (json!(1), json!("opened")));
+        assert_eq!(answered(&mut out_rx).await, (json!(2), json!("closed")));
+        // An error is an answer like any other, under the id of its request.
+        tasks.after_the_last("chat:FERN", json!(4), &out_tx, async {
+            Err(OpError::not_found("no such conversation"))
+        });
+        let line = out_rx.recv().await.expect("an answer");
+        let answer: Value = serde_json::from_str(&line).expect("a line of JSON");
+        assert_eq!(answer["id"], 4);
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["error"]["code"], "not_found");
+    }
+
+    /// What a client follows ends with the client, also what finishes opening only after it
+    /// has gone.
+    #[tokio::test]
+    async fn a_client_that_goes_takes_along_what_it_followed() {
+        let tasks = ConnectionTasks::default();
+        let open = tasks.open.clone();
+        let (alive, ended) = oneshot::channel::<()>();
+        let follows = tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        });
+        opened(&open)
+            .subscriptions
+            .insert("chat:FERN".to_owned(), follows);
+        let idle = tokio::spawn(std::future::pending::<()>());
+        opened(&open)
+            .subscriptions
+            .insert("agent:PINE".to_owned(), idle);
+        assert_eq!(
+            close(&open, "chat:MAPLE").expect("answered"),
+            json!({ "was_open": false })
+        );
+        assert_eq!(
+            close(&open, "agent:PINE").expect("answered"),
+            json!({ "was_open": true })
+        );
+        assert!(!opened(&open).gone);
+        drop(tasks);
+        assert!(opened(&open).gone);
+        assert!(opened(&open).subscriptions.is_empty());
+        // The task that followed was ended: what it held is let go.
+        assert!(ended.await.is_err());
+    }
+
+    /// Requests that wait for their turn are not begun once the client has gone. What a
+    /// phone registers for notifications is the exception: it is put down all the same.
+    #[tokio::test]
+    async fn what_waits_for_its_turn_ends_with_the_client() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
+        let mut tasks = ConnectionTasks::default();
+        let (let_go, held) = oneshot::channel::<()>();
+        let (let_register, registering) = oneshot::channel::<()>();
+        tasks.after_the_last("chat:FERN", json!(1), &out_tx, async move {
+            let _ = held.await;
+            Ok(json!("opened"))
+        });
+        tasks.after_the_last(PUSH, json!(2), &out_tx, async move {
+            let _ = registering.await;
+            Ok(json!("registered"))
+        });
+        drop(tasks);
+        let _ = let_go.send(());
+        let _ = let_register.send(());
+        assert_eq!(answered(&mut out_rx).await, (json!(2), json!("registered")));
+        drop(out_tx);
+        assert_eq!(out_rx.recv().await, None);
     }
 }
