@@ -495,6 +495,59 @@ async fn tell(
     result.map_err(|(_, error)| error)
 }
 
+/// The most of a relay's answer that is read: it says a word, and a reason at most.
+const RELAY_SAYS_MOST: usize = 16 * 1024;
+
+/// The client for the relay. It follows no redirect: what is handed over carries a phone's
+/// address, and goes to the relay that phone named and nowhere a relay points to.
+fn relay_client() -> &'static http_client::Client {
+    static CLIENT: OnceLock<http_client::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        http_client::Client::from_client_builder(builder).unwrap_or_else(|_| http_client::Client::new_external())
+    })
+}
+
+/// What the relay said, when it is not more than [`RELAY_SAYS_MOST`]: a relay that goes on and
+/// on is not listened to, and its answer says nothing.
+async fn said_by(response: http_client::Response) -> Value {
+    use futures::StreamExt as _;
+
+    let mut parts = std::pin::pin!(response.bytes_stream());
+    let mut said: Vec<u8> = Vec::new();
+    while let Some(Ok(part)) = parts.next().await {
+        if !fits(said.len(), part.len()) {
+            return Value::Null;
+        }
+        said.extend_from_slice(&part);
+    }
+    serde_json::from_slice(&said).unwrap_or_default()
+}
+
+/// Whether `more` bytes still fit into an answer of which `read` bytes were read.
+fn fits(read: usize, more: usize) -> bool {
+    read.checked_add(more).is_some_and(|all| all <= RELAY_SAYS_MOST)
+}
+
+/// What an answer of the relay that is not "taken" means: whether the address is of no use
+/// any more, and what to say about it.
+fn refusal(status: u16, said: &Value) -> (bool, String) {
+    let failed = |text: &str| (false, text.to_owned());
+    let word = said["error"].as_str().unwrap_or_default();
+    match word {
+        "gone" => (true, "the phone no longer takes notifications".to_owned()),
+        "expired" | "bad_address" => (true, "the phone's address is no longer good".to_owned()),
+        "rate" => failed("too many notifications at once"),
+        "too_large" => failed("the message was too long"),
+        "upstream" => {
+            let reason = said["reason"].as_str().filter(|reason| !reason.is_empty());
+            let reason = reason.map_or(String::new(), |reason| format!(" ({reason})"));
+            (false, format!("the push service did not take it{reason}"))
+        }
+        _ => (false, format!("the relay answered {status}")),
+    }
+}
+
 /// The error is whether the address is of no use any more, and what the
 /// relay said.
 async fn hand_over(
@@ -513,9 +566,7 @@ async fn hand_over(
     if let Some(collapse) = collapse {
         body["collapse"] = json!(collapse);
     }
-    static CLIENT: OnceLock<http_client::Client> = OnceLock::new();
-    let client = CLIENT.get_or_init(http_client::Client::new_external);
-    let request = client
+    let request = relay_client()
         .post(format!("{}/v1/send", device.relay))
         .timeout(RELAY_ANSWERS)
         .json(&body)
@@ -527,20 +578,8 @@ async fn hand_over(
     if status == 200 {
         return Ok(());
     }
-    let said: Value = response.json().await.unwrap_or_default();
-    let word = said["error"].as_str().unwrap_or_default();
-    Err(match word {
-        "gone" => (true, "the phone no longer takes notifications".to_owned()),
-        "expired" | "bad_address" => (true, "the phone's address is no longer good".to_owned()),
-        "rate" => failed("too many notifications at once"),
-        "too_large" => failed("the message was too long"),
-        "upstream" => {
-            let reason = said["reason"].as_str().filter(|reason| !reason.is_empty());
-            let reason = reason.map_or(String::new(), |reason| format!(" ({reason})"));
-            (false, format!("the push service did not take it{reason}"))
-        }
-        _ => (false, format!("the relay answered {status}")),
-    })
+    let said = said_by(response).await;
+    Err(refusal(status, &said))
 }
 
 #[cfg(test)]
@@ -646,6 +685,34 @@ mod tests {
         let unreachable = runtime.block_on(hand_over(&phone, &message, None, 60));
         println!("{unreachable:?}");
         assert!(matches!(unreachable, Err((false, _))));
+    }
+
+    #[test]
+    fn what_a_relay_that_refuses_means() {
+        // The address is of no use any more: the phone is forgotten.
+        assert!(refusal(410, &json!({ "error": "gone" })).0);
+        assert!(refusal(400, &json!({ "error": "expired" })).0);
+        assert!(refusal(400, &json!({ "error": "bad_address" })).0);
+        // Anything else may work the next time.
+        assert_eq!(refusal(429, &json!({ "error": "rate" })), (false, "too many notifications at once".to_owned()));
+        assert_eq!(
+            refusal(502, &json!({ "error": "upstream", "reason": "BadDeviceToken" })),
+            (false, "the push service did not take it (BadDeviceToken)".to_owned())
+        );
+        // A relay that points elsewhere is not followed there: that is an answer like any
+        // other, and never a reason to forget the phone.
+        assert_eq!(refusal(302, &Value::Null), (false, "the relay answered 302".to_owned()));
+        // Nor is an answer that is too long to be the relay's, or no JSON.
+        assert_eq!(refusal(500, &json!("gone")), (false, "the relay answered 500".to_owned()));
+    }
+
+    #[test]
+    fn a_long_answer_of_the_relay_is_not_read() {
+        assert!(fits(0, 200));
+        assert!(fits(RELAY_SAYS_MOST - 1, 1));
+        assert!(!fits(RELAY_SAYS_MOST, 1));
+        assert!(!fits(0, RELAY_SAYS_MOST + 1));
+        assert!(!fits(usize::MAX, 2));
     }
 
     #[test]
