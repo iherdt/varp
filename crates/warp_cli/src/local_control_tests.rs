@@ -259,7 +259,7 @@ fn generated_bash_completions_include_mutating_command_groups() {
         generate_completion_string(Shell::Bash).expect("bash completions render to UTF-8");
     assert!(completions.contains("surface"));
     assert!(completions.contains("command-palette"));
-    assert!(completions.contains("warp-drive"));
+    assert!(!completions.contains("warp-drive"));
     assert!(completions.contains("resource-center"));
     assert!(completions.contains("activate"));
     assert!(completions.contains("split"));
@@ -523,11 +523,11 @@ fn retained_action_examples() -> Vec<(ActionKind, Vec<&'static str>)> {
         ),
         (
             ActionKind::SurfaceWarpDriveOpen,
-            vec!["warpctrl", "surface", "warp-drive", "open"],
+            vec!["warpctrl", "surface", "drive", "open"],
         ),
         (
             ActionKind::SurfaceWarpDriveToggle,
-            vec!["warpctrl", "surface", "warp-drive", "toggle"],
+            vec!["warpctrl", "surface", "drive", "toggle"],
         ),
         (
             ActionKind::SurfaceResourceCenterToggle,

@@ -406,7 +406,7 @@ pub enum SurfaceCommand {
     Keybindings(SurfaceOpenCommand),
 
     /// Open or toggle Warp Drive.
-    #[command(subcommand, hide = true)]
+    #[command(subcommand, hide = true, name = "drive")]
     WarpDrive(SurfaceOpenToggleCommand),
 
     /// Toggle the resource center.
