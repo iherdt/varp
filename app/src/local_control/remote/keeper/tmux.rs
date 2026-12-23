@@ -134,7 +134,7 @@ impl Keeper for Tmux {
         let windows: Vec<u32> = std::iter::once(found.pane).chain(popups).collect();
         Some(View {
             kept: Self::kept(
-                typed(client),
+                &typed(client),
                 &named,
                 found.server,
                 &found.id,
