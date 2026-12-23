@@ -469,3 +469,23 @@ fn a_program_without_a_terminal_in_between() {
         TAB.to_owned() + "21 20 S+ ttys001 tmux\n22 21 Ss ?? tmux\n23 22 Ss+ ttys002 agent\n";
     assert_eq!(agent(&look(&server, &system)), None);
 }
+
+/// Each column in an `-o` of its own. The procps of Linux reads `-o pid=,ppid=` as one column,
+/// the process id under the heading ",ppid=": nothing was found on Linux that way.
+#[test]
+fn ps_is_asked_for_each_column_by_itself() {
+    let args = super::system::listing_args(&["pid=", "ppid=", "comm="]);
+    assert_eq!(args, ["-ax", "-o", "pid=", "-o", "ppid=", "-o", "comm="]);
+    let own = super::system::listed();
+    assert_eq!(own.len(), 11);
+    assert!(own.iter().all(|arg| !arg.contains(',')));
+    let columns = own.iter().filter(|arg| arg.ends_with('='));
+    assert_eq!(columns.count(), 5);
+    // This computer's own `ps` takes them, and lists this very process below its parent.
+    let all = super::system::Here::processes().expect("ps lists what runs");
+    let me = std::process::id();
+    assert!(
+        all.iter()
+            .any(|process| process.pid == me && process.parent > 0)
+    );
+}
