@@ -31,6 +31,7 @@ pub(super) mod many;
 mod opencode;
 pub(crate) mod reports;
 mod screen;
+pub(super) mod which;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -198,7 +199,18 @@ pub(super) async fn open(
     spawner: BridgeSpawner,
     out_tx: mpsc::Sender<String>,
 ) -> Result<(Value, tokio::task::JoinHandle<()>), OpError> {
-    let (found, mut snapshot) = look(find(&pane, &spawner).await?).await;
+    // A computer that is busy just now is asked again before that is the answer.
+    let mut tries = 0;
+    let found = loop {
+        match find(&pane, &spawner).await {
+            Err(err) if err.code == UNSEEN && tries < MISSES => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            found => break found?,
+        }
+    };
+    let (found, mut snapshot) = look(found).await;
     let (rows, cols) = InPane::new(&pane, &spawner).look().await?;
     if let Some(snapshot) = &mut snapshot {
         found_seen(&found, snapshot, &rows, cols);
@@ -218,11 +230,31 @@ enum InTab {
 /// The session in the pane, as far as it is known.
 type Found = Option<InTab>;
 
-/// What runs in a pane.
-enum Runs {
-    Claude(Box<claude::Found>),
-    Codex(codex::Running),
-    Live(Box<live::Report>),
+impl InTab {
+    /// For the log.
+    fn name(&self) -> String {
+        match self {
+            InTab::Claude(_) => "claude".to_owned(),
+            InTab::Codex(_) => "codex".to_owned(),
+            InTab::Live(report) => report.snapshot().agent.id.into_owned(),
+        }
+    }
+
+    /// Whether its process has ended: the one sure sign that it is gone, whatever a look at the pane finds.
+    fn has_ended(&self) -> bool {
+        match self {
+            InTab::Claude(found) => found.has_ended(),
+            InTab::Codex(found) => found.is_gone(),
+            InTab::Live(report) => report.again().is_none(),
+        }
+    }
+}
+
+/// A look at the pane that found an agent, or none, or could not tell.
+enum Looked {
+    Here(which::Runs),
+    Far(Box<claude::Found>),
+    Nothing,
 }
 
 /// The code of an answer that says nothing about the pane: the computer is busy.
@@ -236,15 +268,19 @@ async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError>
         let reports = dirs::home_dir()
             .map(|home| live::reports(&home, &look.processes))
             .unwrap_or_default();
-        if let Some(report) = live::in_pane(&look, seen.shell, &on_screen, &reports) {
-            return Some(Some(Runs::Live(Box::new(report))));
+        if let Some(runs) = which::runs_here(&look, seen.shell, &on_screen, &reports) {
+            return Some(Looked::Here(runs));
         }
-        let codex = codex::running(&look, seen.shell, &on_screen);
-        Some(match codex {
-            Some(running) => Some(Runs::Codex(running)),
-            None => claude::find(&look, seen.shell, &on_screen)
-                .map(|found| Runs::Claude(Box::new(found))),
-        })
+        // What does not answer (the other machine, a tmux) is not the same as nothing there.
+        match claude::find_far(&look, seen.shell, &on_screen) {
+            Ok(Some(found)) => return Some(Looked::Far(Box::new(found))),
+            Ok(None) => {}
+            Err(claude::Silent) => return None,
+        }
+        let silent = seen
+            .shell
+            .and_then(|shell| look.silent_in(shell, &on_screen));
+        silent.is_none().then_some(Looked::Nothing)
     })
     .await
     .ok()
@@ -256,12 +292,15 @@ async fn find(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Found, OpError>
         )
     })?;
     Ok(match runs {
-        Some(Runs::Claude(found)) => Some(InTab::Claude(found)),
-        Some(Runs::Codex(running)) => codex::find(running)
+        Looked::Here(which::Runs::Claude(record)) => {
+            claude::here(*record).map(|found| InTab::Claude(Box::new(found)))
+        }
+        Looked::Here(which::Runs::Codex(running)) => codex::find(running)
             .await
             .map(|found| InTab::Codex(Box::new(found))),
-        Some(Runs::Live(report)) => Some(InTab::Live(report)),
-        None => None,
+        Looked::Here(which::Runs::Live(report)) => Some(InTab::Live(report)),
+        Looked::Far(found) => Some(InTab::Claude(found)),
+        Looked::Nothing => None,
     })
 }
 
@@ -320,6 +359,11 @@ async fn follow(
 ) {
     let here = InPane::new(&pane, &spawner);
     let mut looks = 0;
+    // Looks in a row that found nothing, though the agent's process still runs.
+    let mut misses = 0;
+    // Its process has ended: not only nothing found.
+    let mut ended = false;
+    log_change(&key, &None, &found, "the first look");
     // What the files said last, and the rows that went with it.
     let mut said = sent.clone();
     let mut shown = Vec::new();
@@ -334,7 +378,26 @@ async fn follow(
         };
         if looks % FIND_EVERY == 0 || told == Some(true) {
             match find(&pane, &spawner).await {
-                Ok(now) => found = carried_on(found, now),
+                Ok(None)
+                    if found.as_ref().is_some_and(|found| !found.has_ended())
+                        && misses < MISSES =>
+                {
+                    misses += 1;
+                }
+                Ok(now) => {
+                    misses = 0;
+                    let why = match (&now, &found) {
+                        (Some(_), _) => "found in the pane",
+                        (None, Some(found)) if found.has_ended() => "its process has ended",
+                        _ => "not found in the pane any more",
+                    };
+                    ended = now.is_none() && found.as_ref().map_or(ended, InTab::has_ended);
+                    let before = session_and_name(&found);
+                    found = carried_on(found, now);
+                    if before != session_and_name(&found) {
+                        log_as(&key, before, session_and_name(&found), why);
+                    }
+                }
                 // It could not be told what runs: what was found before stands.
                 Err(err) if err.code == UNSEEN => {}
                 // The pane is gone, or the app closes: nothing more to say.
@@ -359,12 +422,49 @@ async fn follow(
         if snapshot == sent {
             continue;
         }
-        let event = json!({ "event": "agent", "sub": key, "data": { "agent": snapshot } });
+        let mut data = json!({ "agent": snapshot });
+        if snapshot.is_none() && ended {
+            data["ended"] = json!(true);
+        }
+        let event = json!({ "event": "agent", "sub": key, "data": data });
         sent = snapshot;
         if out_tx.send(event.to_string()).await.is_err() {
             return;
         }
     }
+}
+
+/// How many looks in a row may find nothing while the agent's process still runs, before it counts as
+/// gone from the pane: a record that is being written, a tmux that is slow.
+const MISSES: u32 = 2;
+
+fn session_and_name(found: &Found) -> Option<(String, String)> {
+    let name = found.as_ref()?.name();
+    Some((name, session_of(found).unwrap_or_default()))
+}
+
+fn log_change(key: &str, before: &Found, now: &Found, why: &str) {
+    log_as(key, session_and_name(before), session_and_name(now), why);
+}
+
+/// Every change of what a phone is told about the agent in a tab, with its reason.
+fn log_as(key: &str, before: Option<(String, String)>, now: Option<(String, String)>, why: &str) {
+    let said = |agent: Option<(String, String)>| match agent {
+        Some((name, session)) => format!("{name} {}", session.get(..8).unwrap_or(&session)),
+        None => "no agent".to_owned(),
+    };
+    log::info!("phone, tab {key}: {} -> {}, {why}", said(before), said(now));
+}
+
+/// A line from a phone for the log (`client.note`): why it changed between the conversation and the
+/// terminal.
+pub(super) fn note(args: &Value) -> OpResult {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+    let line: String = text.chars().filter(|c| !c.is_control()).take(300).collect();
+    if !line.is_empty() {
+        log::info!("phone says: {line}");
+    }
+    Ok(json!({}))
 }
 
 /// A pane of this app.
