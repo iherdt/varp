@@ -201,6 +201,45 @@ fn layout_folder(cwd: Option<&str>, home: &Path) -> PathBuf {
     home.to_path_buf()
 }
 
+/// Where `layout.open` opens its tabs: what its argument `into` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Where {
+    /// In a new window: without the argument, as it always was.
+    NewWindow,
+    /// In the window in front, `"front"`. A new window when there is none.
+    Front,
+    /// In the window with this id (from `state`).
+    Window(String),
+}
+
+/// Reads `into` of `layout.open`.
+pub(super) fn where_to(args: &Value) -> Result<Where, String> {
+    match args.get("into") {
+        None | Some(Value::Null) => Ok(Where::NewWindow),
+        Some(Value::String(into)) if into == "front" => Ok(Where::Front),
+        Some(Value::String(into)) if !into.trim().is_empty() => Ok(Where::Window(into.clone())),
+        Some(_) => Err("into is \"front\" or the id of a window".to_owned()),
+    }
+}
+
+/// The window in front, of the `windows` that hold tabs: the active one; with the app in the
+/// background, as it mostly is when a phone asks, the one that was active last; else the one
+/// the system has in front (`ordered`, front to back); else any of them. `None` only when
+/// there is no such window at all.
+pub(super) fn in_front<W: Copy + PartialEq>(
+    windows: &[W],
+    active: Option<W>,
+    active_last: Option<W>,
+    ordered: &[W],
+) -> Option<W> {
+    let holds = |window: &W| windows.contains(window);
+    active
+        .filter(holds)
+        .or_else(|| active_last.filter(holds))
+        .or_else(|| ordered.iter().copied().find(holds))
+        .or_else(|| windows.first().copied())
+}
+
 /// What `root_view:open_launch_config` takes to open a layout in a new window.
 pub(crate) fn open_arg(launch_config: LaunchConfig) -> crate::root_view::OpenLaunchConfigArg {
     crate::root_view::OpenLaunchConfigArg {
@@ -512,6 +551,46 @@ pub(crate) fn save_window_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_a_layout_opens() {
+        let tabs = json!([{}]);
+        // Without `into` it is a new window, as for a phone that does not know of it.
+        assert_eq!(where_to(&json!({ "tabs": tabs })), Ok(Where::NewWindow));
+        assert_eq!(
+            where_to(&json!({ "tabs": tabs, "into": null })),
+            Ok(Where::NewWindow)
+        );
+        assert_eq!(
+            where_to(&json!({ "tabs": tabs, "into": "front" })),
+            Ok(Where::Front)
+        );
+        assert_eq!(
+            where_to(&json!({ "tabs": tabs, "into": "7" })),
+            Ok(Where::Window("7".to_owned()))
+        );
+        // Not guessed at.
+        assert!(where_to(&json!({ "into": 7 })).is_err());
+        assert!(where_to(&json!({ "into": "" })).is_err());
+        assert!(where_to(&json!({ "into": true })).is_err());
+    }
+
+    #[test]
+    fn the_window_in_front() {
+        // Windows 1, 2 and 3 hold tabs; 9 is a window without (settings, say).
+        let windows = [1, 2, 3];
+        // The active one.
+        assert_eq!(in_front(&windows, Some(2), Some(3), &[3, 2, 1]), Some(2));
+        // The app is in the background: the one that was active last.
+        assert_eq!(in_front(&windows, None, Some(3), &[1, 2, 3]), Some(3));
+        // A window without tabs is not it, though it is the active one.
+        assert_eq!(in_front(&windows, Some(9), Some(9), &[9, 2, 1]), Some(2));
+        // The system does not say the order: any window with tabs.
+        assert_eq!(in_front(&windows, None, None, &[]), Some(1));
+        // No window holds tabs: none is in front, and a new one is opened.
+        assert_eq!(in_front::<u32>(&[], Some(9), Some(9), &[9]), None);
+        assert_eq!(in_front::<u32>(&[], None, None, &[]), None);
+    }
 
     #[test]
     fn a_folder_from_another_mac_is_found_under_this_home() {

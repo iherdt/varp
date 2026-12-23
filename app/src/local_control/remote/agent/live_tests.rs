@@ -178,14 +178,20 @@ fn what_a_report_names_stays_beside_it() {
         let file = write(&home, "a.json", &said);
         Report::read(&file).unwrap().chat()
     };
-    assert_eq!(chat("chat.jsonl"), Some(reports.join("chat.jsonl")));
+    // What comes back is where the file really is: the folder for temporary files may itself
+    // be reached through a link (`/var` on a Mac).
+    let real = reports.canonicalize().unwrap();
+    assert_eq!(chat("chat.jsonl"), Some(real.join("chat.jsonl")));
     assert_eq!(
         chat("shop/chat.jsonl"),
-        Some(reports.join("shop").join("chat.jsonl"))
+        Some(real.join("shop").join("chat.jsonl"))
     );
     // By its whole path too, as long as that is in the folder.
     let whole = reports.join("chat.jsonl");
-    assert_eq!(chat(whole.to_str().unwrap()), Some(whole.clone()));
+    assert_eq!(chat(whole.to_str().unwrap()), Some(real.join("chat.jsonl")));
+    // A link in the folder that leads to a file in the folder: the file it leads to.
+    std::os::unix::fs::symlink(reports.join("chat.jsonl"), reports.join("same.jsonl")).unwrap();
+    assert_eq!(chat("same.jsonl"), Some(real.join("chat.jsonl")));
     // Not a file elsewhere: by its path, through `..`, or through a link.
     assert_eq!(chat(outside.to_str().unwrap()), None);
     assert_eq!(chat("../../../secret.jsonl"), None);
@@ -194,10 +200,10 @@ fn what_a_report_names_stays_beside_it() {
     // Nor what is not there, or the folder itself.
     assert_eq!(chat("missing.jsonl"), None);
     assert_eq!(chat("."), None);
-    assert!(stays_in(&reports, &whole));
-    assert!(!stays_in(&reports, &reports));
-    assert!(!stays_in(&reports, &outside));
-    assert!(!stays_in(&reports, &reports.join("link.jsonl")));
+    assert_eq!(kept_in(&reports, &whole), Some(real.join("chat.jsonl")));
+    assert_eq!(kept_in(&reports, &reports), None);
+    assert_eq!(kept_in(&reports, &outside), None);
+    assert_eq!(kept_in(&reports, &reports.join("link.jsonl")), None);
 
     // A report that is a link to a file elsewhere is no report.
     let elsewhere = home.join("elsewhere.json");
@@ -236,6 +242,67 @@ fn a_report_that_cannot_be_read_does_not_say_that_its_agent_ended() {
     // The number went to a process that was started later.
     assert!(!is_its(Some(5_001 + SAME_START), 5_000));
     assert!(!is_its(None, 5_000));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Where the time a process began is worked out from the clock as it is now, a clock that is
+/// set forward moves it past every report. A report that was taken for its process stays its
+/// for as long as the same program has the number.
+#[test]
+fn a_clock_that_is_set_forward_does_not_end_an_agent_that_reports() {
+    const HOUR: u64 = 3_600_000;
+    // As ever while the times fit.
+    assert!(is_its_still(Some(1_000), 5_000, None, Some("oak")));
+    // The clock went an hour on: the same program has the number, as when it was taken.
+    assert!(is_its_still(
+        Some(1_000 + HOUR),
+        5_000,
+        Some("oak"),
+        Some("oak")
+    ));
+    // Another program has it now, or the report was never taken for this process.
+    assert!(!is_its_still(
+        Some(1_000 + HOUR),
+        5_000,
+        Some("oak"),
+        Some("sleep")
+    ));
+    assert!(!is_its_still(Some(1_000 + HOUR), 5_000, None, Some("oak")));
+    assert!(!is_its_still(Some(1_000 + HOUR), 5_000, None, None));
+    // No process has the number: it has ended.
+    assert!(!is_its_still(None, 5_000, Some("oak"), None));
+    assert!(!is_its_still(None, 5_000, Some("oak"), Some("oak")));
+}
+
+/// A conversation that an agent names is opened as the file it is, and never through a link
+/// that was put in its place after it was checked.
+#[test]
+fn a_conversation_is_not_read_through_a_link_put_in_its_place() {
+    use super::super::super::transcript::{self, Lines, Places};
+
+    let home = home("swapped");
+    let reports = folder(&home);
+    let secret = home.join("secret.jsonl");
+    std::fs::write(
+        &secret,
+        "{\"t\":\"text\",\"id\":\"1\",\"text\":\"not for a phone\"}\n",
+    )
+    .unwrap();
+    let chat = reports.join("chat.jsonl");
+    std::fs::write(&chat, "{\"t\":\"text\",\"id\":\"1\",\"text\":\"hello\"}\n").unwrap();
+    let mut said = small(7);
+    said["chat"] = json!("chat.jsonl");
+    let named = Report::read(&write(&home, "a.json", &said))
+        .unwrap()
+        .chat()
+        .unwrap();
+    assert!(transcript::history(&named, Lines::Items, Places::Own).is_ok());
+    assert!(transcript::lines_between(&named, Lines::Items, 0, 1_000).is_ok());
+    // The file is taken away and a link to a file elsewhere stands where it was.
+    std::fs::remove_file(&chat).unwrap();
+    std::os::unix::fs::symlink(&secret, &chat).unwrap();
+    assert!(transcript::history(&named, Lines::Items, Places::Own).is_err());
+    assert!(transcript::lines_between(&named, Lines::Items, 0, 1_000).is_err());
     std::fs::remove_dir_all(home).unwrap();
 }
 

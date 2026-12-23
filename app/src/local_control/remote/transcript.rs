@@ -299,6 +299,20 @@ impl Lines {
     }
 }
 
+/// Opens a file of lines to read. The file of an agent that reports itself is named by that
+/// agent's report, and was checked to be the agent's own (`agent::live`, `Report::chat`): it is
+/// opened as the file it was then, never through a link that was put in its place since.
+fn open(path: &Path, kind: Lines) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    if kind == Lines::Items {
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
 /// The lines of the session file that begin at `from` or later and before
 /// `before`, each with its place; and the place of the first of them (which
 /// is `before` or more when there is none).
@@ -308,7 +322,7 @@ pub(super) fn lines_between(
     from: u64,
     before: u64,
 ) -> std::io::Result<(u64, Vec<(u64, Vec<u8>)>)> {
-    let mut buffered = BufReader::new(File::open(path)?);
+    let mut buffered = BufReader::new(open(path, kind)?);
     let mut place = from;
     if from > 0 {
         // The line that holds the byte before `from` belongs to what is
@@ -434,7 +448,7 @@ fn last_of(mut items: Vec<Value>, count: usize, floor: Option<u64>) -> (Vec<Valu
 }
 
 pub(super) fn history(path: &Path, kind: Lines, places: Places) -> std::io::Result<History> {
-    let mut file = File::open(path)?;
+    let mut file = open(path, kind)?;
     let size = file.metadata()?.len();
     let mut buffered = BufReader::new(&mut file);
     let mut place = 0;
