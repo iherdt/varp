@@ -576,8 +576,21 @@ fn resume_command(args: &str, id: &str, now: &Settings) -> Result<String, String
     let mut command = vec!["claude".to_owned(), "--resume".to_owned(), id.to_owned()];
     while let Some(word) = words.next() {
         if !word.starts_with('-') {
-            // The message it was started with, said long ago.
-            continue;
+            // The message it was started with, said long ago. Where its words end is not
+            // known here: a word in it that reads like an option may be one, written after
+            // the message, or part of what was said. It is not repeated on a guess, which
+            // could start the session with permissions it never had.
+            let named = words.find(|word| {
+                let name = word.split('=').next().unwrap_or(word);
+                ALONE.contains(word) || WITH_VALUE.contains(&name)
+            });
+            if let Some(word) = named {
+                let name = word.split('=').next().unwrap_or(word);
+                return Err(format!(
+                    "it was started with a message, and Varp cannot tell whether {name} after it is an option"
+                ));
+            }
+            break;
         }
         let name = word.split('=').next().unwrap_or(word);
         if DROPPED.contains(&word) {
@@ -649,10 +662,15 @@ fn script(template: &str, values: &[(&str, &str)]) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    values.iter().fold(line, |script, (key, value)| {
-        debug_assert!(!value.contains('\''));
-        script.replace(key, value)
-    })
+    // The script goes to a shell inside single quotes. Every value is checked where it
+    // comes from; should one with a quote get here all the same, nothing is run.
+    if values.iter().any(|(_, value)| value.contains('\'')) {
+        log::warn!("a script was not run: one of its values holds a quote");
+        return "exit 64".to_owned();
+    }
+    values
+        .iter()
+        .fold(line, |script, (key, value)| script.replace(key, value))
 }
 
 /// The pane a record names: `session:@window.%pane`.

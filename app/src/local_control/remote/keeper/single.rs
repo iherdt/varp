@@ -65,7 +65,7 @@ impl Keeper for Single {
     fn view(&self, client: &Client, look: &Look) -> Option<View> {
         let server = look.server_of(self, client)?;
         Some(View {
-            kept: self.kept(typed(client), server, look)?,
+            kept: self.kept(&typed(client), server, look)?,
             shows: match look.children(server) {
                 [only] => Shows::Window(*only),
                 _ => Shows::Nothing,
