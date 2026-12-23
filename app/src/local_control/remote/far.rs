@@ -111,6 +111,9 @@ const FEED_STEADY: Duration = Duration::from_secs(60);
 /// each try waits for it.
 const FEED_AGAIN: [u64; 7] = [2, 4, 8, 16, 32, 60, 60];
 
+/// How far below [`FEED_MOST_BYTES`] a copy counts as full.
+const FEED_FULL_SHORT: u64 = 1024 * 1024;
+
 /// How much of the start of a copy is looked through for the end of its history: the
 /// history is at most [`HISTORY_BYTES`] of the far file, with a place in front of each line.
 const HISTORY_MOST_BYTES: u64 = 4 * HISTORY_BYTES;
@@ -160,7 +163,21 @@ const INSTALLED: &str = "==claude==";
 /// running processes. (No single quote in here: it is sent inside a pair.)
 /// First the version of Claude Code installed there: its native installer links
 /// `claude` to a file named by the version.
-const LIST: &str = r#"echo "==claude==$(readlink "$HOME/.local/bin/claude" 2>/dev/null)"; for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && cat "$f" && echo; done; echo ==running==; ps -axo pid="#;
+///
+/// Last, between [`TMUX_SAYS`] and [`TMUX_END`], what the tmux servers of that user say
+/// (the ones whose sockets are where tmux puts them): after a line [`TMUX_SERVER`] for each,
+/// a line `c @window.%pane` for the pane each of its clients shows and a line
+/// `p @window.%pane` for every pane it has. With that it is known whether somebody looks at
+/// a session that runs in a tmux there (`Record::on_client`). A server is asked with its
+/// socket named, never by what the environment says, and is given two seconds: one that
+/// hangs must not keep the list from coming.
+const LIST: &str = r##"echo "==claude==$(readlink "$HOME/.local/bin/claude" 2>/dev/null)"; for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && cat "$f" && echo; done; echo ==running==; ps -axo pid=; echo ==tmux==; m=; for p in tmux /opt/homebrew/bin/tmux /usr/local/bin/tmux; do command -v "$p" >/dev/null 2>&1 && m=$p && break; done; d="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; [ -n "$m" ] && for x in $(ls "$d" 2>/dev/null); do [ -S "$d/$x" ] || continue; echo ==server==; "$m" -S "$d/$x" list-clients -F "c #{window_id}.#{pane_id}" ";" list-panes -a -F "p #{window_id}.#{pane_id}" </dev/null 2>/dev/null & y=$!; ( sleep 2; kill $y ) </dev/null >/dev/null 2>&1 & z=$!; wait $y 2>/dev/null; kill $z 2>/dev/null; wait $z 2>/dev/null; done; echo ==tmux-end=="##;
+
+/// Around what the tmux servers of a far machine say in the answer to [`LIST`], and in front
+/// of what each of them says.
+const TMUX_SAYS: &str = "==tmux==";
+const TMUX_END: &str = "==tmux-end==";
+const TMUX_SERVER: &str = "==server==";
 
 /// Stores what comes in as the file `NAME` in `~/.varp/uploads` (under a free
 /// name), removes files there that are older than 14 days, and prints the
@@ -235,6 +252,14 @@ fn stops_now(before: u32, ran: Duration) -> u32 {
 fn wait_after(stops: u32) -> Option<Duration> {
     let at = (stops as usize).checked_sub(1)?;
     FEED_AGAIN.get(at).copied().map(Duration::from_secs)
+}
+
+/// Whether a copy of this length has reached what it may hold ([`FEED_MOST_BYTES`]; the last
+/// piece that would not fit whole is not written, so it may stop a little short of that).
+// The limit is in the system's own type, which is not `u64` everywhere.
+#[allow(clippy::unnecessary_cast)]
+fn is_full(length: u64) -> bool {
+    length.saturating_add(FEED_FULL_SHORT) >= FEED_MOST_BYTES as u64
 }
 
 /// The length the far file had when its history was cut, in what a call said aside.
@@ -373,6 +398,11 @@ impl Feed {
         if matches!(self.child.try_wait(), Ok(None)) {
             return Tend::Runs;
         }
+        // A copy that is full takes no more: the system ends every call that writes to it, each
+        // time after it ran for a while, so by its stops alone it would be tried for ever.
+        if std::fs::metadata(&self.path).is_ok_and(|copy| is_full(copy.len())) {
+            return Tend::Lost;
+        }
         self.stops = stops_now(self.stops, now.duration_since(self.started));
         match wait_after(self.stops) {
             Some(wait) => {
@@ -421,14 +451,13 @@ impl Feed {
                 at
             }
         };
-        let length = std::fs::metadata(&self.path)
-            .map_err(|_| Missing::File)?
-            .len();
-        let from = resume_from(cut, follows_from, length).ok_or(Missing::File)?;
-        let script = resume_script(&self.session, from);
-        let (route, path) = (&self.route, &self.path);
+        let (route, path, session) = (&self.route, &self.path, &self.session);
         reach(route, false, |options, timeout| {
-            resume_with(route, &script, path, options, timeout)
+            // Worked out for each try, when the call before has ended and is waited for: what
+            // that one still added is in the copy, and is not asked for again.
+            let length = std::fs::metadata(path).map_err(|_| Missing::File)?.len();
+            let from = resume_from(cut, follows_from, length).ok_or(Missing::File)?;
+            resume_with(route, &resume_script(session, from), path, options, timeout)
         })
     }
 }
@@ -726,7 +755,12 @@ fn temporary_file(kind: &str) -> std::io::Result<(File, PathBuf)> {
 /// The records of the sessions that run on the far machine, from the answer
 /// to [`LIST`].
 fn running(listing: &str) -> Vec<Record> {
-    let (records, running) = listing.split_once(RUNNING).unwrap_or((listing, ""));
+    let (records, rest) = listing.split_once(RUNNING).unwrap_or((listing, ""));
+    let (running, tmux) = match rest.split_once(TMUX_SAYS) {
+        Some((running, tmux)) => (running, Some(tmux)),
+        None => (rest, None),
+    };
+    let servers = tmux.and_then(tmux_servers);
     let installed = records
         .lines()
         .find_map(|line| line.strip_prefix(INSTALLED))
@@ -745,9 +779,55 @@ fn running(listing: &str) -> Vec<Record> {
         .filter(|record: &Record| running.contains(&record.pid) && record.is_live())
         .map(|mut record| {
             record.update = sessions::newer(&record.version, &installed);
+            record.on_client = servers
+                .as_deref()
+                .and_then(|servers| on_client(&record.tmux, servers));
             record
         })
         .collect()
+}
+
+/// A tmux server of a far machine: the panes it has, and the panes its clients show, each as
+/// `@window.%pane`.
+type TmuxServer<'a> = (HashSet<&'a str>, HashSet<&'a str>);
+
+/// What the tmux servers said in the answer to [`LIST`] (the part after [`TMUX_SAYS`]). `None`
+/// when that part is not whole: then nothing is known about them.
+fn tmux_servers(said: &str) -> Option<Vec<TmuxServer<'_>>> {
+    let (said, _) = said.split_once(TMUX_END)?;
+    let mut servers: Vec<TmuxServer<'_>> = Vec::new();
+    for line in said.lines().map(str::trim) {
+        if line == TMUX_SERVER {
+            servers.push((HashSet::new(), HashSet::new()));
+            continue;
+        }
+        let Some((panes, shown)) = servers.last_mut() else {
+            continue;
+        };
+        if let Some(pane) = line.strip_prefix("p ") {
+            panes.insert(pane);
+        } else if let Some(pane) = line.strip_prefix("c ") {
+            shown.insert(pane);
+        }
+    }
+    Some(servers)
+}
+
+/// Whether a client shows the pane a record names (`session:@window.%pane`; the ids say which
+/// one it is, a session may have got another name since). `None` when the record names none, or
+/// no server that answered has that pane: then it is not known. A server that has the pane and
+/// no client on it says that nobody looks at it.
+fn on_client(tmux: &str, servers: &[TmuxServer<'_>]) -> Option<bool> {
+    let pane = tmux
+        .rsplit(':')
+        .next()
+        .filter(|pane| pane.starts_with('@') && pane.contains(".%"))?;
+    let mut has = servers
+        .iter()
+        .filter(|(panes, _)| panes.contains(pane))
+        .peekable();
+    has.peek()?;
+    Some(has.any(|(_, shown)| shown.contains(pane)))
 }
 
 /// The session ids of the running sessions on the far machine that carry
@@ -1762,6 +1842,8 @@ mod tests {
         let mut child = Command::new("/bin/sh")
             .args(["-c", &feed_script()])
             .env("HOME", home)
+            // No tmux of this machine is asked by a test: no socket is found in there.
+            .env("TMUX_TMPDIR", home)
             .stdin(Stdio::piped())
             .stdout(out)
             .stderr(list)
@@ -2080,6 +2162,8 @@ mod tests {
         let mut child = Command::new("/bin/sh")
             .args(["-c", &feed_script()])
             .env("HOME", &home)
+            // No tmux of this machine is asked by a test: no socket is found in there.
+            .env("TMUX_TMPDIR", &home)
             .stdin(Stdio::piped())
             .stdout(out)
             .stderr(list)
@@ -2166,6 +2250,122 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&list_path);
         let _ = std::fs::remove_file(&said_path);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A copy that has reached what it may hold is given up: no call can add to it.
+    #[test]
+    #[allow(clippy::unnecessary_cast)]
+    fn a_copy_that_is_full_is_given_up() {
+        let most = FEED_MOST_BYTES as u64;
+        assert!(!is_full(0));
+        assert!(!is_full(HISTORY_BYTES));
+        assert!(!is_full(most - FEED_FULL_SHORT - 1));
+        // The last piece did not fit whole: a little short of the limit is full too.
+        assert!(is_full(most - 4096));
+        assert!(is_full(most));
+        assert!(is_full(u64::MAX));
+    }
+
+    /// What the tmux servers of a far machine say goes into the records of its sessions.
+    #[test]
+    fn a_far_session_in_tmux_says_whether_a_client_shows_it() {
+        let listing = format!(
+            "{{\"pid\":10,\"sessionId\":\"a\",\"name\":\"FERN\",\"tmux\":\"FERN:@1.%1\"}}\n\
+             {{\"pid\":11,\"sessionId\":\"b\",\"name\":\"PINE\",\"tmux\":\"PINE:@2.%4\"}}\n\
+             {{\"pid\":12,\"sessionId\":\"c\",\"name\":\"MAPLE\"}}\n\
+             {{\"pid\":13,\"sessionId\":\"d\",\"name\":\"OAK\",\"tmux\":\"OAK:@8.%9\"}}\n\
+             {RUNNING}\n10\n11\n12\n13\n\
+             {TMUX_SAYS}\n{TMUX_SERVER}\nc @1.%1\np @1.%1\np @2.%4\n{TMUX_SERVER}\n{TMUX_END}\n"
+        );
+        let shown = |listing: &str| {
+            running(listing)
+                .into_iter()
+                .map(|record| (record.name, record.on_client))
+                .collect::<Vec<_>>()
+        };
+        let all = |on_client: [Option<bool>; 4]| {
+            ["FERN", "PINE", "MAPLE", "OAK"]
+                .into_iter()
+                .map(str::to_owned)
+                .zip(on_client)
+                .collect::<Vec<_>>()
+        };
+        // A client shows FERN, none shows PINE; MAPLE runs in no tmux, and no server that
+        // answered has the pane of OAK (its server hangs, or its socket is elsewhere).
+        assert_eq!(shown(&listing), all([Some(true), Some(false), None, None]));
+        // An answer that ends early, or a machine that says nothing about tmux: not known.
+        assert_eq!(shown(&listing.replace(TMUX_END, "")), all([None; 4]));
+        let (before, _) = listing.split_once(TMUX_SAYS).unwrap();
+        assert_eq!(shown(before), all([None; 4]));
+
+        // Two servers may count their panes alike: one that has the pane and shows it is
+        // enough, one that does not have it says nothing.
+        let said = format!(
+            "{TMUX_SERVER}\np @1.%1\n{TMUX_SERVER}\nc @1.%1\np @1.%1\n{TMUX_SERVER}\n{TMUX_END}"
+        );
+        let servers = tmux_servers(&said).unwrap();
+        assert_eq!(servers.len(), 3);
+        assert_eq!(on_client("FERN:@1.%1", &servers), Some(true));
+        assert_eq!(on_client("FERN:@1.%2", &servers), None);
+        assert_eq!(on_client("FERN", &servers), None);
+        assert_eq!(on_client("", &servers), None);
+    }
+
+    /// The list itself, run by this machine's own shell with a stand-in for tmux and a socket
+    /// made for the test: never the real program, and never a server of this machine (a server
+    /// is only ever asked by its socket, and the sockets are looked for in the test's folder).
+    #[test]
+    fn the_list_asks_the_tmux_servers_what_their_clients_show() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = std::env::temp_dir().join(format!("vt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // SAFETY: getuid cannot fail.
+        let sockets = home.join(format!("tmux-{}", unsafe { libc::getuid() }));
+        std::fs::create_dir_all(&sockets).unwrap();
+        let _server = std::os::unix::net::UnixListener::bind(sockets.join("default")).unwrap();
+        // What is no socket is no server.
+        std::fs::write(sockets.join("note"), "").unwrap();
+        let stand_in = bin.join("tmux");
+        std::fs::write(
+            &stand_in,
+            "#!/bin/sh\n[ \"$1\" = -S ] || exit 9\nprintf \"c @1.%%1\\nc @3.%%7\\np @1.%%1\\np @2.%%4\\np @3.%%7\\n\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut call = Command::new("/bin/sh");
+        call.args(["-c", LIST])
+            .env("HOME", &home)
+            .env("TMUX_TMPDIR", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env_remove("TMUX")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let listing = printed(call, Duration::from_secs(10)).expect("the list");
+        let (_, said) = listing.split_once(TMUX_SAYS).expect("what tmux says");
+        let servers = tmux_servers(said).expect("all of it");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(on_client("FERN:@3.%7", &servers), Some(true));
+        assert_eq!(on_client("PINE:@2.%4", &servers), Some(false));
+        assert_eq!(on_client("MAPLE:@9.%9", &servers), None);
+
+        // No socket there: nothing is asked, and the answer is whole all the same.
+        let empty = home.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let mut call = Command::new("/bin/sh");
+        call.args(["-c", LIST])
+            .env("HOME", &home)
+            .env("TMUX_TMPDIR", &empty)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env_remove("TMUX")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let listing = printed(call, Duration::from_secs(10)).expect("the list");
+        let (_, said) = listing.split_once(TMUX_SAYS).expect("what tmux says");
+        assert_eq!(tmux_servers(said).map(|servers| servers.len()), Some(0));
         let _ = std::fs::remove_dir_all(&home);
     }
 
