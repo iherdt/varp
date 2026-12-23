@@ -752,9 +752,9 @@ fn quoted(word: &str) -> String {
     }
 }
 
-/// The program as it was typed.
-fn typed(client: &Client) -> &str {
-    client.args.split_whitespace().next().unwrap_or_default()
+/// The program as it was typed, as one word for a shell: a process names itself as it likes.
+fn typed(client: &Client) -> String {
+    quoted(client.args.split_whitespace().next().unwrap_or_default())
 }
 
 /// The program that a server was started from, as somebody types it: by its name where that is
