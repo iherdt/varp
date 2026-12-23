@@ -17,12 +17,13 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use warpui::AppContext;
 
+use super::agent::which::{self, Runs};
 use super::agent::{codex, live};
 use super::far::{self, Route};
 use super::keeper::{self, Look, Seen, memory};
 use super::mirror;
 use super::named;
-use super::sessions::{self, Record};
+use super::sessions::Record;
 use super::state;
 use crate::workspace::Workspace;
 
@@ -285,17 +286,20 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
                 silent,
             },
         });
-        if let Some(report) = live::in_pane(&look, pane.shell, &seen, &reports) {
-            let mut place = place(pane.tab, pane.pane, report.listed());
-            place.chat = report.chat();
-            found.push(place);
-            continue;
-        }
-        if let Some(running) = codex::running(&look, pane.shell, &seen) {
-            codex.push((pane.tab, pane.pane, running));
-            continue;
-        }
-        let here = sessions::resolve(&look, pane.shell, &seen);
+        let here = match which::runs_here(&look, pane.shell, &seen, &reports) {
+            Some(Runs::Live(report)) => {
+                let mut place = place(pane.tab, pane.pane, report.listed());
+                place.chat = report.chat();
+                found.push(place);
+                continue;
+            }
+            Some(Runs::Codex(running)) => {
+                codex.push((pane.tab, pane.pane, running));
+                continue;
+            }
+            Some(Runs::Claude(record)) => Some(*record),
+            None => None,
+        };
         let far = here.is_none();
         let looked = match here {
             Some(record) => Some((record, None)),
