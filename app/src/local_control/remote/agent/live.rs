@@ -25,6 +25,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
@@ -148,19 +149,22 @@ fn question(value: &Value) -> Option<Question> {
     })
 }
 
-/// Whether `path` is in `folder` or below it: as it is written (never through `..`), and as it
-/// is once every link on the way is followed. A path that leads nowhere is in no folder.
-fn stays_in(folder: &Path, path: &Path) -> bool {
+/// Where `path` really is, when that is in `folder` or below it: as it is written (never
+/// through `..`), and once every link on the way is followed. A link in the folder that leads
+/// to a file in the folder is taken, and what comes back is the file it leads to. A path that
+/// leads nowhere, or out of the folder, gives nothing.
+///
+/// What is checked is what is given back: whoever opens the file opens the path that was
+/// looked at, and not one that a link may lead elsewhere from by then.
+fn kept_in(folder: &Path, path: &Path) -> Option<PathBuf> {
     let climbs = path
         .components()
         .any(|part| matches!(part, std::path::Component::ParentDir));
     if climbs {
-        return false;
+        return None;
     }
-    let (Ok(folder), Ok(real)) = (folder.canonicalize(), path.canonicalize()) else {
-        return false;
-    };
-    real != folder && real.starts_with(&folder)
+    let (folder, real) = (folder.canonicalize().ok()?, path.canonicalize().ok()?);
+    (real != folder && real.starts_with(&folder)).then_some(real)
 }
 
 impl Report {
@@ -188,18 +192,18 @@ impl Report {
     /// A file it names, beside the report: in the folder of the reports or below it, by its
     /// name there or by its whole path. Never through `..` or through a link that leads out of
     /// the folder, and only a file of this user: a report cannot have a phone read a file, or
-    /// write to a socket, that is not the agent's own.
+    /// write to a socket, that is not the agent's own. A link inside the folder that leads to a
+    /// file inside the folder is accepted. What comes back is where the file really is, with
+    /// every link followed ([`kept_in`]): the path that was checked is the path that is used,
+    /// and the conversation is opened without following a link in its place (`transcript`).
     fn beside(&self, field: &str) -> Option<PathBuf> {
         use std::os::unix::fs::MetadataExt as _;
         let name = self.said[field].as_str().filter(|name| !name.is_empty())?;
         let folder = self.file.parent()?;
-        let path = folder.join(name);
-        if !stays_in(folder, &path) {
-            return None;
-        }
-        let owner = std::fs::symlink_metadata(&path).ok()?.uid();
+        let real = kept_in(folder, &folder.join(name))?;
+        let owner = std::fs::symlink_metadata(&real).ok()?.uid();
         // SAFETY: getuid cannot fail.
-        (owner == unsafe { libc::getuid() }).then_some(path)
+        (owner == unsafe { libc::getuid() }).then_some(real)
     }
 
     fn socket(&self) -> Option<PathBuf> {
@@ -308,6 +312,7 @@ impl Report {
             effort: line(&said["effort"], 60),
             tokens: said["tokens"].as_u64(),
             meters: self.meters(),
+            unseen: None,
             screen: Some(Screen {
                 ready: doing != Some(Doing::Asking),
                 activity: line(&said["activity"], 120),
@@ -331,7 +336,7 @@ impl Report {
     /// Whether its process has ended: the one sure sign that the agent is gone. The process
     /// says it; a report that is missing or cannot be read does not.
     pub(super) fn has_ended(&self) -> bool {
-        !is_its(sessions::started(self.pid), self.at)
+        !runs_its(&self.file, self.pid, self.at)
     }
 
     /// The report in the words of the tab list.
@@ -476,6 +481,46 @@ fn is_its(started: Option<u64>, at: u64) -> bool {
     started.is_some_and(|started| started <= at.saturating_add(SAME_START))
 }
 
+/// As [`is_its`], for a system where the time a process began is worked out from the clock as
+/// it is now (`sessions::START_IS_KEPT`): a clock that is set forward moves that time past the
+/// report, for every process at once. There a report that was taken for its process before
+/// stays its for as long as the same program has the number: `taken` is the program then,
+/// `program` the one now.
+fn is_its_still(started: Option<u64>, at: u64, taken: Option<&str>, program: Option<&str>) -> bool {
+    started.is_some() && (is_its(started, at) || (taken.is_some() && taken == program))
+}
+
+/// The reports that were taken for their process, where that is needed to know the process
+/// again ([`is_its_still`]): the file, the process, and the program it was.
+static TAKEN: Mutex<Vec<(PathBuf, u32, String)>> = Mutex::new(Vec::new());
+
+/// No more of them than this are kept: the oldest go first.
+const TAKEN_MOST: usize = 64;
+
+/// Whether the process a report is about runs: the report in `file`, of the process `pid`,
+/// written at `at`.
+fn runs_its(file: &Path, pid: u32, at: u64) -> bool {
+    let started = sessions::started(pid);
+    if sessions::START_IS_KEPT {
+        return is_its(started, at);
+    }
+    let program = sessions::program(pid);
+    let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = taken
+        .iter()
+        .find(|(known, by, _)| known == file && *by == pid)
+        .map(|(_, _, program)| program.clone());
+    let its = is_its_still(started, at, before.as_deref(), program.as_deref());
+    taken.retain(|(known, _, _)| known != file);
+    if let (true, Some(program)) = (its, program) {
+        if taken.len() >= TAKEN_MOST {
+            taken.remove(0);
+        }
+        taken.push((file.to_owned(), pid, program));
+    }
+    its
+}
+
 /// The reports of the agents that run. What an agent left behind when it
 /// ended is removed.
 pub(in super::super) fn reports(home: &Path, processes: &Processes) -> Vec<Report> {
@@ -492,7 +537,7 @@ pub(in super::super) fn reports(home: &Path, processes: &Processes) -> Vec<Repor
             continue;
         };
         // The number may have gone to another process since.
-        if processes.contains_key(&report.pid) && is_its(sessions::started(report.pid), report.at) {
+        if processes.contains_key(&report.pid) && runs_its(&report.file, report.pid, report.at) {
             found.push(report);
             continue;
         }
@@ -512,9 +557,11 @@ fn remove(folder: &Path, report: &Report) {
     if !old {
         return;
     }
+    // What it names is given as where it really is: so is the folder it is compared with.
+    let real = folder.canonicalize().ok();
     let named = ["chat", "socket"].map(|field| report.beside(field));
     for file in named.into_iter().flatten() {
-        if file.parent() == Some(folder) {
+        if real.is_some() && file.parent() == real.as_deref() {
             let _ = std::fs::remove_file(file);
         }
     }

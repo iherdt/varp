@@ -168,6 +168,10 @@ pub(crate) struct Place {
     pub(super) far: bool,
     /// For a session of another machine: the road the pane took there.
     pub(super) route: Option<Route>,
+    /// For a session of another machine that its machine has not confirmed for three minutes
+    /// or more: for how many seconds (`which::unseen_said`). It stays listed, as it was known
+    /// last, and its status is empty then: not known is not gone, and not at work either.
+    pub(super) unseen: Option<u64>,
     /// The agent's version it runs, and the newer one that is installed there by now.
     version: String,
     update: Option<String>,
@@ -218,6 +222,9 @@ pub(super) fn places(panes: Panes, named: Vec<(String, String)>) -> Option<Value
             if let Some(update) = place.update {
                 said["version"] = json!(place.version);
                 said["update"] = json!(update);
+            }
+            if let Some(unseen) = place.unseen {
+                said["unseen"] = json!(unseen);
             }
             said
         })
@@ -302,14 +309,18 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
         };
         let far = here.is_none();
         let looked = match here {
-            Some(record) => Some((record, None)),
+            Some(record) => Some((record, None, None)),
             None if wanted.far => far_record(&look, &pane, &seen, &mut machines)
-                .map(|(record, route)| (record, Some(route))),
+                .map(|(record, route, unseen)| (record, Some(route), unseen)),
             None => None,
         };
-        let Some((record, route)) = looked else {
+        let Some((mut record, route, unseen)) = looked else {
             continue;
         };
+        // Its machine has not said for a while that it runs: nobody knows what it does now.
+        if unseen.is_some() {
+            record.status.clear();
+        }
         found.push(Place {
             tab: pane.tab,
             pane: pane.pane,
@@ -322,6 +333,7 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
             updated: record.updated,
             far,
             route,
+            unseen,
             version: record.version,
             // Claude Code takes its own background sessions to a new version by itself.
             update: record.update.filter(|_| record.job.is_none()),
@@ -394,6 +406,7 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
         updated: listed.updated,
         far: false,
         route: None,
+        unseen: None,
         version: String::new(),
         update: None,
         restarts: listed.restarts,
@@ -403,13 +416,14 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
 /// The record of the session a pane shows from the machine it is connected
 /// to. `machines` holds what the machines asked so far have answered. Which session it is, is
 /// asked where it is asked for every pane (`which`). A machine that does not answer just now
-/// says nothing: the session the pane showed last stays listed, as it was known then.
+/// says nothing: the session the pane showed last stays listed, as it was known then, and with
+/// for how long it has not been confirmed once that is a while (`which::unseen_said`).
 fn far_record(
     look: &Look,
     pane: &Shown,
     seen: &Seen,
     machines: &mut Vec<(Route, Option<Vec<Record>>)>,
-) -> Option<(Record, Route)> {
+) -> Option<(Record, Route, Option<u64>)> {
     let asked = |route: &Route| match machines.iter().find(|(known, _)| known == route) {
         Some((_, records)) => records.clone(),
         None => {
@@ -418,9 +432,16 @@ fn far_record(
             records
         }
     };
-    match which::runs_far(look, pane.shell, seen, asked) {
-        which::Far::Shows(record, route) => Some((*record, route)),
-        which::Far::Silent(before) => before.map(|(record, route)| (*record, route)),
-        which::Far::Nothing => None,
-    }
+    let session = match which::runs_far(look, pane.shell, seen, asked) {
+        which::Far::Shows(session) => session,
+        which::Far::Silent(before) => before?,
+        which::Far::Nothing => return None,
+    };
+    let which::FarSession {
+        record,
+        route,
+        unseen,
+        ..
+    } = *session;
+    Some((record, route, which::unseen_said(unseen)))
 }

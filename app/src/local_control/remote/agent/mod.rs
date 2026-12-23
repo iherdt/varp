@@ -83,6 +83,11 @@ pub(super) struct Snapshot {
     /// What it shows right now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen: Option<screen::Screen>,
+    /// For a session of another machine that its machine has not confirmed for three minutes or
+    /// more: for how many seconds, in whole minutes. Not known is not gone, so the session
+    /// stays; `state` is left out then, since nobody knows what it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unseen: Option<u64>,
     /// What a client can do with this agent.
     pub can: Vec<&'static str>,
     pub choices: Choices,
@@ -250,6 +255,21 @@ impl InTab {
             InTab::Live(report) => report.has_ended(),
         }
     }
+
+    /// Its process on this computer. `None` for a session of another machine.
+    fn pid_here(&self) -> Option<u32> {
+        match self {
+            InTab::Claude(found) => found.pid_here(),
+            InTab::Codex(found) => Some(found.pid()),
+            InTab::Live(report) => Some(report.pid()),
+        }
+    }
+
+    /// A session of another machine that the pane showed before and that nothing on the screen
+    /// names now (`which::FarSession::named`).
+    fn is_kept_only(&self) -> bool {
+        matches!(self, InTab::Claude(found) if found.is_kept_only())
+    }
 }
 
 /// A look at the pane that found an agent, or none, or could not tell.
@@ -267,24 +287,28 @@ enum Sought {
     Found(InTab),
     /// No agent is in the pane.
     Nothing,
-    /// The process of an agent runs in the pane, but the agent cannot be asked just now (its server
-    /// does not answer). That says nothing about the agent.
-    Unread,
+    /// The process of an agent runs in the pane (this one), but the agent cannot be asked just
+    /// now: its server does not answer. That says nothing about that agent, and it says that no
+    /// other agent is in the pane.
+    Unread(u32),
 }
 
 impl Sought {
-    fn now(&self) -> Now {
+    /// `kept` is the process of the agent that was found before, when it runs on this computer.
+    fn now(&self, kept: Option<u32>) -> Now {
         match self {
             Sought::Found(_) => Now::Agent,
             Sought::Nothing => Now::Nothing,
-            Sought::Unread => Now::Unread,
+            Sought::Unread(pid) => Now::Unread {
+                same: kept == Some(*pid),
+            },
         }
     }
 
     fn found(self) -> Found {
         match self {
             Sought::Found(found) => Some(found),
-            Sought::Nothing | Sought::Unread => None,
+            Sought::Nothing | Sought::Unread(_) => None,
         }
     }
 }
@@ -294,7 +318,11 @@ impl Sought {
 enum Now {
     Agent,
     Nothing,
-    Unread,
+    /// An agent that cannot be asked just now. `same`: it is the process of the agent that was
+    /// found before.
+    Unread {
+        same: bool,
+    },
 }
 
 /// What a new look at the pane means for the agent that was found before.
@@ -325,9 +353,13 @@ fn means(was: Option<bool>, now: Now, misses: u32, regular: bool) -> Means {
             }
         }
         (Now::Nothing, _) => Means::Changed,
+        // Another process than the agent before: the pane shows something else now (a tmux
+        // went to another window), and what it shows cannot be asked yet. The agent before is
+        // not in the pane any more.
+        (Now::Unread { same: false }, _) => Means::Changed,
         // The agent before has ended, and what is there now cannot be asked yet.
-        (Now::Unread, Some(true)) => Means::Changed,
-        (Now::Unread, _) => Means::Stays,
+        (Now::Unread { same: true }, Some(true)) => Means::Changed,
+        (Now::Unread { same: true }, _) => Means::Stays,
     }
 }
 
@@ -368,15 +400,21 @@ async fn seek(pane: &PaneRef, spawner: &BridgeSpawner) -> Result<Sought, OpError
         )
     })?;
     Ok(match runs {
-        Looked::Here(which::Runs::Claude(record)) => match claude::here(*record) {
-            Some(found) => Sought::Found(InTab::Claude(Box::new(found))),
-            None => Sought::Unread,
-        },
+        Looked::Here(which::Runs::Claude(record)) => {
+            let pid = record.pid;
+            match claude::here(*record) {
+                Some(found) => Sought::Found(InTab::Claude(Box::new(found))),
+                None => Sought::Unread(pid),
+            }
+        }
         // Its process is there. A server that does not answer is not the same as no Codex.
-        Looked::Here(which::Runs::Codex(running)) => match codex::find(running).await {
-            Some(found) => Sought::Found(InTab::Codex(Box::new(found))),
-            None => Sought::Unread,
-        },
+        Looked::Here(which::Runs::Codex(running)) => {
+            let pid = running.pid;
+            match codex::find(running).await {
+                Some(found) => Sought::Found(InTab::Codex(Box::new(found))),
+                None => Sought::Unread(pid),
+            }
+        }
         Looked::Here(which::Runs::Live(report)) => Sought::Found(InTab::Live(report)),
         Looked::Far(found) => Sought::Found(InTab::Claude(found)),
         Looked::Nothing => Sought::Nothing,
@@ -463,7 +501,8 @@ async fn follow(
             match seek(&pane, &spawner).await {
                 Ok(sought) => {
                     let was = found.as_ref().map(InTab::has_ended);
-                    match means(was, sought.now(), misses, regular) {
+                    let kept = found.as_ref().and_then(InTab::pid_here);
+                    match means(was, sought.now(kept), misses, regular) {
                         Means::Stays => {}
                         Means::Missed => misses += 1,
                         Means::Changed => {
@@ -682,23 +721,17 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
     let found = find(&pane, &spawner).await?;
     let session = session_of(&found);
     // Only the session that was picked: by its turn another may be in the pane (`many`).
-    if let Some(expected) = args.get("expect").and_then(Value::as_str) {
-        match session.as_deref() {
-            Some(session) if session == expected => {}
-            Some(_) => {
-                return Err(OpError::new(
-                    "stale",
-                    "that session is no longer in this tab",
-                ));
+    if let Some(expect) = args.get("expect").and_then(Value::as_str) {
+        let kept_only = found.as_ref().is_some_and(InTab::is_kept_only);
+        // A session that is only known from before is not known well enough to type into. One
+        // thing is: the answer to a question that stands on the screen right now.
+        let answers = match &task {
+            screen::Task::Answer { question, .. } if kept_only => {
+                claude::act::asks(&InPane::new(&pane, &spawner), question).await?
             }
-            // It ended, or its computer does not answer, or a question stands where its name was.
-            None => {
-                return Err(OpError::new(
-                    "unavailable",
-                    "Left alone, its session was not found just now",
-                ));
-            }
-        }
+            _ => false,
+        };
+        expected(expect, session.as_deref(), kept_only, answers)?;
     }
     // A session may be shown in two tabs, and be asked under its tab or its pane: a command is
     // typed into it by one at a time.
@@ -745,6 +778,35 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
     Ok(json!({}))
 }
 
+/// Whether the session that was found in the pane is the one a client means (`expect`), and is
+/// known well enough for what the client asks. `kept_only`: it is a session of another machine
+/// that the pane showed before and that nothing on the screen names now; the pane may have left
+/// it since (the tmux over there shows something else). Such a one is typed into for one thing
+/// only, `answers`: the answer to a question that stands on the screen right now.
+fn expected(
+    expect: &str,
+    session: Option<&str>,
+    kept_only: bool,
+    answers: bool,
+) -> Result<(), OpError> {
+    let left_alone = || {
+        OpError::new(
+            "unavailable",
+            "Left alone, its session was not found just now",
+        )
+    };
+    match session {
+        Some(session) if session != expect => Err(OpError::new(
+            "stale",
+            "that session is no longer in this tab",
+        )),
+        Some(_) if kept_only && !answers => Err(left_alone()),
+        Some(_) => Ok(()),
+        // It ended, or its computer does not answer, or a question stands where its name was.
+        None => Err(left_alone()),
+    }
+}
+
 /// `agent.addon {"do": "status" | "install" | "remove"}`: the helper for
 /// Claude Code on this Mac. `install` is only ever sent after the person said
 /// yes to it: it changes Claude Code's settings.
@@ -776,7 +838,7 @@ pub(super) async fn addon_op(args: Value) -> OpResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtWork, MISSES, Means, Now, means};
+    use super::{AtWork, MISSES, Means, Now, Sought, expected, means};
 
     /// Not known is not gone: only its process says that an agent has ended.
     #[test]
@@ -800,12 +862,65 @@ mod tests {
         assert_eq!(means(none, Now::Nothing, 0, true), Means::Changed);
         // An agent that cannot be asked just now (the connection to it closed, its server is
         // busy) is still there, for however many looks.
-        assert_eq!(means(runs, Now::Unread, 0, true), Means::Stays);
-        assert_eq!(means(runs, Now::Unread, MISSES + 5, true), Means::Stays);
-        assert_eq!(means(runs, Now::Unread, 0, false), Means::Stays);
-        assert_eq!(means(none, Now::Unread, 0, true), Means::Stays);
+        let unread = Now::Unread { same: true };
+        assert_eq!(means(runs, unread, 0, true), Means::Stays);
+        assert_eq!(means(runs, unread, MISSES + 5, true), Means::Stays);
+        assert_eq!(means(runs, unread, 0, false), Means::Stays);
         // The one before has ended and another is starting in its place.
-        assert_eq!(means(ended, Now::Unread, 0, true), Means::Changed);
+        assert_eq!(means(ended, unread, 0, true), Means::Changed);
+    }
+
+    /// The pane showed one agent, and now the process of another is in it that cannot be asked
+    /// (a tmux went to another window, where a Codex runs whose server does not answer). The
+    /// one before still runs, and is not what the pane shows.
+    #[test]
+    fn an_agent_that_cannot_be_asked_is_not_the_one_from_before() {
+        let (runs, none) = (Some(false), None);
+        let other = Now::Unread { same: false };
+        assert_eq!(means(runs, other, 0, true), Means::Changed);
+        assert_eq!(means(runs, other, 0, false), Means::Changed);
+        assert_eq!(means(none, other, 0, true), Means::Changed);
+        // Which one it is, the process says.
+        assert_eq!(Sought::Unread(41).now(Some(41)), Now::Unread { same: true });
+        assert_eq!(
+            Sought::Unread(41).now(Some(40)),
+            Now::Unread { same: false }
+        );
+        // The one before runs on another machine, or there was none.
+        assert_eq!(Sought::Unread(41).now(None), Now::Unread { same: false });
+        assert_eq!(Sought::Nothing.now(Some(41)), Now::Nothing);
+        // And what was found is nothing then: no agent is told for the pane.
+        assert!(Sought::Unread(41).found().is_none());
+    }
+
+    /// `agent.do` with `expect`: only the session that was picked, and one that is only known
+    /// from before is typed into for nothing but the answer to a question on the screen.
+    #[test]
+    fn a_session_known_from_before_only_is_not_typed_into() {
+        let code = |result: Result<(), super::OpError>| result.err().map(|error| error.code);
+        // The name on the screen (or its process here) says that it is the one.
+        assert_eq!(code(expected("fern", Some("fern"), false, false)), None);
+        assert_eq!(
+            code(expected("fern", Some("pine"), false, false)),
+            Some("stale")
+        );
+        assert_eq!(
+            code(expected("fern", None, false, false)),
+            Some("unavailable")
+        );
+        // Known from before only: the pane may show a shell of the other machine by now, or
+        // another session that asks. Nothing is typed.
+        assert_eq!(
+            code(expected("fern", Some("fern"), true, false)),
+            Some("unavailable")
+        );
+        // A question the screen shows right now is answered.
+        assert_eq!(code(expected("fern", Some("fern"), true, true)), None);
+        // Another session is another session, however it is known.
+        assert_eq!(
+            code(expected("fern", Some("pine"), true, true)),
+            Some("stale")
+        );
     }
 
     /// The second is refused at once, without letting go of what the first holds. (It waited for

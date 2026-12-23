@@ -233,6 +233,12 @@ async fn command(pane: &impl Pane, name: &str, value: &str) -> Result<(), OpErro
     enter(pane, &format!("/{name} {value}")).await
 }
 
+/// Whether the question `id` stands on the screen right now.
+pub(in super::super) async fn asks(pane: &impl Pane, id: &str) -> Result<bool, OpError> {
+    let question = screen(pane).await?.question;
+    Ok(question.is_some_and(|question| question.id == id))
+}
+
 pub(super) async fn answer(pane: &impl Pane, id: &str, choice: u32) -> Result<(), OpError> {
     let question = screen(pane)
         .await?
