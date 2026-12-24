@@ -603,11 +603,16 @@ fn starts_later(op: &str) -> bool {
             | "file.put"
     ) || (op.starts_with("push.") && op != SEEN)
         || op == ROUTE
+        || op == ROUTE_SET
 }
 
 /// A paired phone says its id on the way by key and hears this Mac's ticket
 /// (`phone/route.rs`).
 const ROUTE: &str = "route.register";
+
+/// A paired phone turns "Connect from anywhere" on or off for this Mac, as the button in
+/// Settings does (`phone::route_set`).
+const ROUTE_SET: &str = "route.set";
 
 /// `push.seen` says which pane a phone shows right now. It waits for nothing, and it is
 /// answered in line: behind a slower `push.` request the time it counts from would begin late.
@@ -710,6 +715,16 @@ fn later(
                 tokio::task::spawn_blocking(move || phone::route_register(&args, phone.as_deref()))
                     .await
                     .unwrap_or(Err("the list could not be written"))
+                    .map_err(OpError::bad_request)
+            });
+        }
+        ROUTE_SET => {
+            let phone = phone.map(str::to_owned);
+            tasks.after_the_last(ROUTE, id, out_tx, slot, async move {
+                let args = request.args;
+                tokio::task::spawn_blocking(move || phone::route_set(&args, phone.as_deref()))
+                    .await
+                    .unwrap_or_else(|_| Err("it could not be changed".to_owned()))
                     .map_err(OpError::bad_request)
             });
         }
