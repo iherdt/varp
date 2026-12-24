@@ -602,7 +602,12 @@ fn starts_later(op: &str) -> bool {
             | "chat.earlier"
             | "file.put"
     ) || (op.starts_with("push.") && op != SEEN)
+        || op == ROUTE
 }
+
+/// A paired phone says its id on the way by key and hears this Mac's ticket
+/// (`phone/route.rs`).
+const ROUTE: &str = "route.register";
 
 /// `push.seen` says which pane a phone shows right now. It waits for nothing, and it is
 /// answered in line: behind a slower `push.` request the time it counts from would begin late.
@@ -696,6 +701,16 @@ fn later(
             let phone = phone.map(str::to_owned);
             tasks.after_the_last(PUSH, id, out_tx, slot, async move {
                 push::op(&request.op, &request.args, phone.as_deref()).await
+            });
+        }
+        ROUTE => {
+            let phone = phone.map(str::to_owned);
+            tasks.after_the_last(ROUTE, id, out_tx, slot, async move {
+                let args = request.args;
+                tokio::task::spawn_blocking(move || phone::route_register(&args, phone.as_deref()))
+                    .await
+                    .unwrap_or(Err("the list could not be written"))
+                    .map_err(OpError::bad_request)
             });
         }
         "file.put" => {
