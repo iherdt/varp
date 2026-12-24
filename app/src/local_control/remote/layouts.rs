@@ -58,7 +58,7 @@ pub(super) fn room_for_tabs() -> Option<usize> {
 }
 
 /// A layout as `layout.open` takes it: `tabs` [{title?, group? (index into groups), color?,
-/// cwd?, command?}], `groups` [{name?, color?, collapsed?, pinned?}], `name`?. A folder that is
+/// cwd?, command?, pinned?}], `groups` [{name?, color?, collapsed?, pinned?}], `name`?. A folder that is
 /// not on this Mac is looked for under this Mac's home (`/Users/other/code` → `~/code`), else
 /// the tab opens in the home folder.
 pub(crate) fn launch_config_from_args(args: &Value) -> Result<LaunchConfig, String> {
@@ -166,6 +166,7 @@ fn launch_config_from_args_in(args: &Value, home: &Path) -> Result<LaunchConfig,
             commands: Vec::new(),
             color: color(tab),
             group,
+            pinned: group.is_none() && flag(tab, "pinned"),
         });
     }
     Ok(LaunchConfig {
@@ -294,6 +295,9 @@ pub(crate) fn args_from_window_state(window: &Value, name: &str) -> (Value, usiz
         }
         if let Some(cwd) = pane["cwd"].as_str() {
             value["cwd"] = json!(cwd);
+        }
+        if tab["pinned"].as_bool() == Some(true) {
+            value["pinned"] = json!(true);
         }
         if pane["busy"].as_bool() == Some(true) {
             running += 1;
@@ -643,6 +647,32 @@ mod tests {
         assert_eq!(config.windows[0].tabs.len(), 3);
         assert_eq!(config.windows[0].tab_groups.len(), 1);
         assert_eq!(config.windows[0].tabs[0].group, Some(0));
+    }
+
+    #[test]
+    fn a_pinned_tab_stays_pinned_in_the_layout_of_its_window() {
+        let pane = json!([{"terminal": true, "focused": true, "busy": false, "cwd": "/"}]);
+        let window = json!({
+            "groups": [{"id": "g1", "name": "Agents", "pinned": true}],
+            "tabs": [
+                {"custom_title": "FERN", "pinned": true, "panes": pane},
+                {"custom_title": "PINE", "pinned": false, "panes": pane},
+                {"custom_title": "MAPLE", "group": "g1", "pinned": true, "panes": pane},
+            ]
+        });
+        let (args, _, _) = args_from_window_state(&window, "Open tabs");
+        assert_eq!(args["tabs"][0]["pinned"], true);
+        assert!(args["tabs"][1].get("pinned").is_none());
+
+        let home = tempfile::tempdir().unwrap();
+        let config = launch_config_from_args_in(&args, home.path()).unwrap();
+        let pinned: Vec<bool> = config.windows[0].tabs.iter().map(|tab| tab.pinned).collect();
+        // A tab of a group is pinned through its group, never by itself.
+        assert_eq!(pinned, [true, false, false]);
+        assert!(config.windows[0].tab_groups[0].pinned);
+
+        let reopened = launch_config_to_reopen(&window).unwrap();
+        assert!(reopened.windows[0].tabs[0].pinned);
     }
 
     #[test]

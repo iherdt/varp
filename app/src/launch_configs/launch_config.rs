@@ -287,6 +287,10 @@ pub struct TabTemplate {
     /// Index into [`WindowTemplate::tab_groups`], when this tab is grouped.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub group: Option<usize>,
+    /// Pinned on its own, at the front of the tab bar. A tab of a group is never pinned by
+    /// itself: the group is.
+    #[serde(skip_serializing_if = "is_false", default)]
+    pub pinned: bool,
 }
 
 impl TabTemplate {
@@ -333,6 +337,7 @@ impl TryFrom<TabSnapshot> for TabTemplate {
 
     fn try_from(snapshot: TabSnapshot) -> Result<Self, ()> {
         let color = snapshot.color();
+        let pinned = snapshot.pinned && snapshot.group_id.is_none();
         Ok(Self {
             title: snapshot.custom_title,
             layout: snapshot.root.try_into()?,
@@ -341,6 +346,7 @@ impl TryFrom<TabSnapshot> for TabTemplate {
             // Resolved by `From<WindowSnapshot>`, which is the only place
             // that knows the window's surviving group list.
             group: None,
+            pinned,
         })
     }
 }
@@ -395,6 +401,7 @@ pub fn make_mock_single_window_launch_config() -> LaunchConfig {
                     },
                     commands: Vec::new(),
                     color: None,
+                    pinned: false,
                 },
                 TabTemplate {
                     group: None,
@@ -408,6 +415,7 @@ pub fn make_mock_single_window_launch_config() -> LaunchConfig {
                     },
                     commands: Vec::new(),
                     color: None,
+                    pinned: false,
                 },
             ],
         }],
