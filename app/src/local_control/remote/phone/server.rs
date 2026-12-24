@@ -1323,6 +1323,13 @@ mod tests {
         let route = super::super::route::route;
         let by_key = std::env::var("VARP_PAIR_BY_KEY").is_ok().then_some(by_key);
         if let Some(by_key) = &by_key {
+            // In a test the app's settings come with a stand-in web server that cannot be made
+            // on one of the runtime's own threads: made here, before the first request.
+            tokio::task::spawn_blocking(|| {
+                let _ = warp_core::channel::ChannelState::server_root_url();
+            })
+            .await
+            .expect("the settings");
             store::set_route_enabled(&folder, true).expect("the way by key turned on");
             let runtime = tokio::runtime::Handle::current();
             super::super::route::start(&runtime, folder.clone(), by_key.clone());
