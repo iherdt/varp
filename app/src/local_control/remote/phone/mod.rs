@@ -14,6 +14,7 @@
 mod bonjour;
 mod invite;
 mod notice;
+mod route;
 mod server;
 mod store;
 
@@ -23,6 +24,7 @@ use std::time::SystemTime;
 use tokio::sync::oneshot;
 
 pub use invite::Invite;
+pub(super) use route::register as route_register;
 pub use store::Phone;
 
 /// The port phones connect to.
@@ -70,6 +72,8 @@ struct State {
     live: Vec<(u64, String, russh::server::Handle)>,
     /// The server, while Remote Control is on.
     server: Option<tokio::task::AbortHandle>,
+    /// Where connections that came by this Mac's key are handed to the server (route.rs).
+    callers: Option<tokio::sync::mpsc::Sender<server::Caller>>,
     /// Whether the server listens, or why not.
     listening: Option<Result<u16, String>>,
     /// When the person last turned away a phone that found the Mac on the
@@ -141,6 +145,11 @@ pub struct Snapshot {
     pub away: Vec<String>,
     pub request: Option<Asking>,
     pub listening: Option<Result<u16, String>>,
+    /// Whether the person has the way by key on (phones reach this Mac without a VPN),
+    /// whether it runs, and why not when something is wrong.
+    pub route: bool,
+    pub route_runs: bool,
+    pub route_problem: Option<String>,
 }
 
 pub fn snapshot() -> Snapshot {
@@ -154,8 +163,12 @@ pub fn snapshot() -> Snapshot {
         state.invite = None;
     }
     let enabled = state.server.is_some();
+    let (route_runs, route_problem) = route::shown();
     Snapshot {
         enabled,
+        route: store::folder().is_some_and(|folder| store::route_enabled(&folder)),
+        route_runs,
+        route_problem,
         typed: state.invite.as_ref().and(state.typed.clone()),
         away: if state.invite.is_some() {
             state.away.clone()
@@ -206,8 +219,11 @@ fn listen() {
     }
     match store::host_key(&folder) {
         Ok(key) => {
-            let server = runtime.spawn(server::run(key, folder, Some(spawner)));
+            let (callers, by_key) = tokio::sync::mpsc::channel(16);
+            let server = runtime.spawn(server::run(key, folder.clone(), Some(spawner), by_key));
             state.server = Some(server.abort_handle());
+            state.callers = Some(callers.clone());
+            route::start(&runtime, folder, callers);
         }
         Err(error) => {
             log::warn!("phone server did not start: {error}");
@@ -222,8 +238,10 @@ fn stop_listening() {
         answer_locked(&mut state, Answer::Deny);
         state.invite = None;
         state.listening = None;
+        state.callers = None;
         (state.server.take(), std::mem::take(&mut state.live))
     };
+    route::stop();
     if let Some(server) = server {
         server.abort();
     }
@@ -233,6 +251,41 @@ fn stop_listening() {
         live.into_iter().map(|(_, _, handle)| handle).collect(),
         "Remote Control is off",
     );
+}
+
+/// Turns the way by key on or off, and keeps the choice: with it on, paired phones reach
+/// this Mac without a VPN, through a relay or directly (route.rs). Off: the key no longer
+/// answers and the route service forgets this Mac; connections that came that way end.
+pub fn set_route_enabled(on: bool) -> Result<(), String> {
+    let folder = store::folder().ok_or("no home folder")?;
+    store::set_route_enabled(&folder, on)?;
+    let Some((runtime, _)) = runtime() else {
+        return Ok(());
+    };
+    if on {
+        if let Some(callers) = state().callers.clone() {
+            route::start(&runtime, folder, callers);
+        }
+    } else {
+        // The endpoint goes with it, and so does every connection that came by key.
+        route::stop();
+        route::forget(&runtime, folder);
+    }
+    log::info!("the way by key turned {}", if on { "on" } else { "off" });
+    Ok(())
+}
+
+/// While pairing is open: the SHA-256 of what a phone that scanned the code shows the route
+/// service (`invite::route_pass`), and until when (Unix seconds).
+fn open_pass() -> Option<(String, u64)> {
+    let state = state();
+    let invite = state.invite.as_ref()?;
+    let until = invite.expires.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    if invite.is_expired(SystemTime::now()) {
+        return None;
+    }
+    let pass = invite::route_pass(&invite.token);
+    Some((invite::hex(ring::digest::digest(&ring::digest::SHA256, pass.as_bytes()).as_ref()), until))
 }
 
 /// Ends connections, on the bridge's runtime: called from Settings on the app's main
@@ -273,6 +326,7 @@ pub fn open_pairing() -> Result<Invite, String> {
         expires: SystemTime::now() + invite::LIFETIME,
         name: mac_name(),
         addresses: addresses(),
+        route: route::route(),
     };
     let mut state = state();
     answer_locked(&mut state, Answer::Deny);
@@ -285,6 +339,8 @@ pub fn open_pairing() -> Result<Invite, String> {
     state.exchanges = 0;
     state.away = Vec::new();
     drop(state);
+    // The route service hears what a phone with this code will show it.
+    route::changed();
     // A name lookup can take a moment: off the main thread.
     std::thread::spawn(|| {
         let away = away_addresses();
@@ -408,6 +464,7 @@ pub fn remove_phone(key: &str) -> Result<(), String> {
         ended.into_iter().map(|(_, _, handle)| handle).collect()
     };
     disconnect(ended, "removed");
+    route::changed();
     super::agent::many::stop_all();
     // Tests never reach the files of real phones.
     #[cfg(not(test))]
@@ -428,8 +485,10 @@ pub(super) fn shutdown() {
     state.invite = None;
     state.listening = None;
     state.server = None;
+    state.callers = None;
     state.live.clear();
     drop(state);
+    route::stop();
     bonjour::withdraw();
 }
 
@@ -672,8 +731,14 @@ where
             #[cfg(not(test))]
             super::push::paired(&name);
             // One that found this Mac nearby knows only its addresses on this network.
-            serde_json::json!({ "ok": true, "mac": mac_name(), "addresses": addresses() })
-                .to_string()
+            serde_json::json!({
+                "ok": true,
+                "mac": mac_name(),
+                "addresses": addresses(),
+                // Where it is reached by its key, while that is on (route.rs).
+                "route": route::route().map(|route| route.ticket()),
+            })
+            .to_string()
         }
         Err(error) => {
             log::warn!("could not keep the paired phone: {error}");

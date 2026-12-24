@@ -36,7 +36,26 @@ const SIGN_IN_WAIT: Duration = Duration::from_secs(20);
 /// Channels one connection may have open but not yet used.
 const MOST_CHANNELS: usize = 8;
 
-pub async fn run(key: PrivateKey, folder: PathBuf, spawner: Option<BridgeSpawner>) {
+/// What a connection is read from and written to: a socket, or a stream that came by key.
+pub(super) trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Duplex for T {}
+
+/// A connection that came by this Mac's key (route.rs) instead of to the port.
+pub(super) struct Caller {
+    pub stream: Box<dyn Duplex>,
+    /// The address that stands for the caller in the counts (`route::address_of`).
+    pub peer: std::net::IpAddr,
+    /// Its id on that way.
+    pub route: Option<String>,
+}
+
+pub async fn run(
+    key: PrivateKey,
+    folder: PathBuf,
+    spawner: Option<BridgeSpawner>,
+    callers: tokio::sync::mpsc::Receiver<Caller>,
+) {
     let host_blob = store::blob(key.public_key());
     let config = config(key);
     // Turned off and on again quickly, the server before may not have let go of the
@@ -63,7 +82,7 @@ pub async fn run(key: PrivateKey, folder: PathBuf, spawner: Option<BridgeSpawner
     super::set_listening(Ok(super::PORT));
     super::bonjour::announce(super::PORT, &super::mac_name(), &super::lan_addresses());
     log::info!("phone server listening on port {}", super::PORT);
-    serve(config, host_blob, folder, spawner, listener).await;
+    serve(config, host_blob, folder, spawner, listener, callers).await;
 }
 
 fn config(key: PrivateKey) -> Arc<russh::server::Config> {
@@ -86,6 +105,7 @@ async fn serve(
     folder: PathBuf,
     spawner: Option<BridgeSpawner>,
     listener: tokio::net::TcpListener,
+    mut callers: tokio::sync::mpsc::Receiver<Caller>,
 ) {
     let mut server = Server {
         folder,
@@ -100,20 +120,27 @@ async fn serve(
     let (closing, _) = tokio::sync::broadcast::channel::<()>(1);
     let mut refused = false;
     loop {
-        let (socket, peer) = match listener.accept().await {
-            Ok(accepted) => {
-                refused = false;
-                accepted
-            }
-            Err(error) => {
-                // Out of file handles, for one. Said once and tried again: the phones are
-                // not left outside until someone turns Remote Control off and on.
-                if !refused {
-                    log::warn!("phone server: a connection was not taken: {error}");
+        // To the port, or by this Mac's key: the same server for both, with the same limits.
+        let (socket, peer, route): (Box<dyn Duplex>, std::net::SocketAddr, Option<String>) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((socket, peer)) => {
+                    refused = false;
+                    let _ = socket.set_nodelay(true);
+                    (Box::new(socket), peer, None)
                 }
-                refused = true;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                continue;
+                Err(error) => {
+                    // Out of file handles, for one. Said once and tried again: the phones are
+                    // not left outside until someone turns Remote Control off and on.
+                    if !refused {
+                        log::warn!("phone server: a connection was not taken: {error}");
+                    }
+                    refused = true;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+            },
+            Some(caller) = callers.recv() => {
+                (caller.stream, std::net::SocketAddr::new(caller.peer, 0), caller.route)
             }
         };
         let Some(place) = Place::take(&waiting, peer.ip()) else {
@@ -122,11 +149,11 @@ async fn serve(
         };
         let mut handler = russh::server::Server::new_client(&mut server, Some(peer));
         handler.place = Some(place);
+        handler.route = route;
         let signed_in = handler.signed_in.clone();
         let config = config.clone();
         let mut closing = closing.subscribe();
         tokio::spawn(async move {
-            let _ = socket.set_nodelay(true);
             let deadline = tokio::time::Instant::now() + SIGN_IN_WAIT;
             let started = tokio::select! {
                 _ = closing.recv() => return,
@@ -231,6 +258,7 @@ impl russh::server::Server for Server {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             server: self.clone(),
             peer: peer.map(|peer| peer.ip()),
+            route: None,
             phone: None,
             counted: false,
             live: false,
@@ -245,6 +273,8 @@ struct Client {
     id: u64,
     server: Server,
     peer: Option<std::net::IpAddr>,
+    /// The caller's id on the way by key, when it came that way (route.rs).
+    route: Option<String>,
     /// The key the phone signed in with: its OpenSSH line and blob.
     phone: Option<(String, Vec<u8>)>,
     /// Counted among the phones that are not paired.
@@ -392,6 +422,12 @@ impl russh::server::Handler for Client {
             && let Some((key, _)) = &self.phone
         {
             store::seen(&self.server.folder, key);
+            // A paired phone that came by key: that is its id there from now on.
+            if let Some(id) = &self.route
+                && store::set_route(&self.server.folder, key, id)
+            {
+                super::route::changed();
+            }
         }
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
@@ -439,9 +475,18 @@ impl Client {
             let host_blob = self.server.host_blob.clone();
             let command = command.unwrap_or_default();
             let peer = self.peer;
+            let (route, folder) = (self.route.clone(), self.server.folder.clone());
             tokio::spawn(async move {
                 let mut stream = channel.into_stream();
-                let answer = super::pair(&command, key, blob, host_blob, peer, &mut stream).await;
+                let answer =
+                    super::pair(&command, key.clone(), blob, host_blob, peer, &mut stream).await;
+                // Paired by key: on the list at once, so its next connection is let in.
+                if let Some(id) = &route
+                    && store::is_paired(&folder, &key)
+                    && store::set_route(&folder, &key, id)
+                {
+                    super::route::changed();
+                }
                 log::info!("pairing: answering the phone: {answer}");
                 let written = stream.write_all(format!("{answer}\n").as_bytes()).await;
                 let ended = stream.shutdown().await;
@@ -462,6 +507,8 @@ impl Client {
                         "mac": super::mac_name(),
                         "pairing": super::pairing_open(),
                         "addresses": super::addresses(),
+                        // Where it is reached by its key, while that is on (route.rs).
+                        "route": super::route::route().map(|route| route.ticket()),
                     })
                 } else {
                     serde_json::json!({ "ok": false, "error": "unpaired", "pairing": super::pairing_open() })
@@ -611,7 +658,15 @@ mod tests {
             .await
             .expect("bind");
         let port = listener.local_addr().expect("address").port();
-        tokio::spawn(serve(config, host_blob, folder.clone(), None, listener));
+        let (by_key, callers) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(serve(
+            config,
+            host_blob,
+            folder.clone(),
+            None,
+            listener,
+            callers,
+        ));
 
         let invite = super::super::open_pairing().expect("pairing opens");
         let phone = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[9; 32])));
@@ -710,6 +765,52 @@ mod tests {
             "a paired phone hears where the Mac is: {heard:?}"
         );
 
+        // The same phone comes by this Mac's key (route.rs) instead of to the port: it is
+        // served like any other, and the id it came with is kept with the phone, so the
+        // list of who is let in that way names it.
+        assert!(store::routes(&folder).is_empty());
+        let id = "5a".repeat(32);
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let peer = super::super::route::address_of(&[0x5a; 32]);
+        by_key
+            .send(Caller {
+                stream: Box::new(theirs),
+                peer,
+                route: Some(id.clone()),
+            })
+            .await
+            .ok()
+            .expect("the server takes callers by key");
+        let phone = Arc::new(PrivateKey::from(Ed25519Keypair::from_seed(&[9; 32])));
+        let mut session = russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            ours,
+            TrustAny,
+        )
+        .await
+        .expect("connects by key");
+        let auth = session
+            .authenticate_publickey("varp", PrivateKeyWithHashAlg::new(phone, None))
+            .await
+            .expect("signs in by key");
+        assert!(auth.success());
+        let mut channel = session.channel_open_session().await.expect("session");
+        channel.exec(true, "check").await.expect("exec");
+        let mut heard = String::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => heard.push_str(&String::from_utf8_lossy(&data)),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(heard.contains("\"ok\":true"), "check by key heard {heard:?}");
+        // The way by key does not run in this test: the Mac says so with no ticket.
+        assert!(heard.contains("\"route\":null"), "check by key heard {heard:?}");
+        assert_eq!(store::routes(&folder), vec![id]);
         // A phone this Mac does not know is turned away while pairing is closed: that is
         // how a removed phone hears at once that it was removed.
         assert!(
@@ -1128,6 +1229,20 @@ mod tests {
             answer.contains("\"closed\""),
             "a far phone nearby answered {answer}"
         );
+        // Nor is one that came by this Mac's key: it is on no network of this Mac.
+        let answer = asks(
+            "pair-nearby aVBob25l",
+            "ssh-ed25519 AAAAKEY".into(),
+            vec![4],
+            host_blob.clone(),
+            Some(peer),
+        )
+        .await
+        .0;
+        assert!(
+            answer.contains("\"closed\""),
+            "a phone nearby that came by key answered {answer}"
+        );
         super::super::close_pairing();
     }
 
@@ -1145,7 +1260,7 @@ mod tests {
             .await
             .expect("bind");
         let port = listener.local_addr().expect("address").port();
-        tokio::spawn(serve(config(key), host_blob, folder, None, listener));
+        tokio::spawn(serve(config(key), host_blob, folder, None, listener, tokio::sync::mpsc::channel(1).1));
         // Whether the server began to speak SSH to a new connection, and the connection.
         let greeted = || async {
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -1193,17 +1308,47 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:18278")
             .await
             .expect("bind");
+        let (by_key, callers) = tokio::sync::mpsc::channel(16);
         tokio::spawn(serve(
             config(key),
             host_blob,
             folder.clone(),
             None,
             listener,
+            callers,
         ));
-        let invite = super::super::open_pairing().expect("pairing opens");
+        // VARP_PAIR_BY_KEY=1: this Mac is also reached by its key (route.rs), through the real
+        // route service and relay, with a key of this run that the service forgets at the end.
+        // The code then names no address that answers, so the phone has to come by key.
+        let route = super::super::route::route;
+        let by_key = std::env::var("VARP_PAIR_BY_KEY").is_ok().then_some(by_key);
+        if let Some(by_key) = &by_key {
+            store::set_route_enabled(&folder, true).expect("the way by key turned on");
+            let runtime = tokio::runtime::Handle::current();
+            super::super::route::start(&runtime, folder.clone(), by_key.clone());
+            for _ in 0..300 {
+                if route().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                route().is_some(),
+                "the way by key did not start: {:?}",
+                super::super::route::shown()
+            );
+        }
+        let mut invite = super::super::open_pairing().expect("pairing opens");
         // The short code next to it, for the phone's typed-code test.
         let typed = super::super::snapshot().typed.expect("a short code");
         std::fs::write(format!("{file}.typed"), &typed).expect("short code written");
+        if by_key.is_some() {
+            assert!(invite.route.is_some(), "the code names the way by key");
+            // An address no network leads to (192.0.2.0/24 is for documentation).
+            invite.addresses = vec!["192.0.2.1".to_owned()];
+            // As with a person who first has to scan the code: the service has heard by then.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         std::fs::write(&file, invite.text()).expect("invite written");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let mut picked = false;
@@ -1224,9 +1369,24 @@ mod tests {
             if picked && !store::phones(&folder).is_empty() {
                 eprintln!("phone kept: {}", store::phones(&folder)[0].key);
                 tokio::time::sleep(Duration::from_secs(15)).await;
+                if by_key.is_some() {
+                    // The phone that came by key is on the list of who is let in that way.
+                    eprintln!("ids kept for the way by key: {}", store::routes(&folder).len());
+                    assert_eq!(store::routes(&folder).len(), 1);
+                    store::set_route_enabled(&folder, false).expect("turned off");
+                    super::super::route::stop();
+                    super::super::route::forget(&tokio::runtime::Handle::current(), folder);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if by_key.is_some() {
+            let _ = store::set_route_enabled(&folder, false);
+            super::super::route::stop();
+            super::super::route::forget(&tokio::runtime::Handle::current(), folder);
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
         panic!("no phone paired in 90 s");
     }

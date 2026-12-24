@@ -60,6 +60,7 @@ const OPERATIONS: &[&str] = &[
     "push.test",
     "push.seen",
     "push.activity",
+    "route.register",
     "sessions",
     "group.collapse",
     "group.expand",

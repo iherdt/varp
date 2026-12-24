@@ -117,6 +117,8 @@ http.workspace = true
 http_client.workspace = true
 image.workspace = true
 infer = "0.19.0"
+# The way to this computer by its key, without a VPN (local_control/remote/phone/route.rs).
+iroh = "1.7"
 jaq-json.workspace = true
 jaq-all.workspace = true
 # Built WITHOUT the `symbolize` feature: `dump_pprof()` then returns a raw
