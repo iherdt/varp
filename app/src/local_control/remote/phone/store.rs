@@ -23,6 +23,9 @@ pub struct Phone {
     /// Unix seconds.
     pub paired: u64,
     pub seen: u64,
+    /// Its id on the way by key (route.rs), once it said one: who is let in there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 
 pub fn folder() -> Option<PathBuf> {
@@ -139,6 +142,65 @@ pub fn set_enabled(folder: &Path, on: bool) -> Result<(), String> {
     write(&path, if on { b"on\n" } else { b"off\n" }).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
+/// Whether this Mac also takes its phones by its key, without a VPN (route.rs): off until
+/// the person turns it on in Settings > Remote Control.
+pub fn route_enabled(folder: &Path) -> bool {
+    std::fs::read_to_string(folder.join("route")).is_ok_and(|text| text.trim() == "on")
+}
+
+pub fn set_route_enabled(folder: &Path, on: bool) -> Result<(), String> {
+    ensure(folder).map_err(|err| format!("create {}: {err}", folder.display()))?;
+    let path = folder.join("route");
+    write(&path, if on { b"on\n" } else { b"off\n" }).map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+/// This Mac's key on the way by key, made on first use: 32 bytes, kept as hex, mode 600.
+pub fn route_key(folder: &Path) -> Result<[u8; 32], String> {
+    let path = folder.join("route_key");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return super::invite::unhex::<32>(text.trim()).ok_or_else(|| format!("{} is not a key", path.display()));
+    }
+    ensure(folder).map_err(|err| format!("create {}: {err}", folder.display()))?;
+    let mut key = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key).map_err(|_| "no randomness".to_owned())?;
+    write(&path, super::invite::hex(&key).as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))?;
+    Ok(key)
+}
+
+/// Where the relay is, as the route service last said it: used when the service does not answer.
+pub fn route_relay(folder: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(folder.join("route_relay")).ok()?;
+    Some(text.trim().to_owned()).filter(|relay| !relay.is_empty())
+}
+
+pub fn set_route_relay(folder: &Path, relay: &str) {
+    if route_relay(folder).as_deref() != Some(relay) {
+        let _ = write(&folder.join("route_relay"), relay.as_bytes());
+    }
+}
+
+/// Notes a paired phone's id on the way by key. Whether that changed the list.
+pub fn set_route(folder: &Path, key: &str, id: &str) -> bool {
+    let _lock = lock();
+    let mut all = phones(folder);
+    let Some(phone) = all.iter_mut().find(|phone| phone.key == key) else {
+        return false;
+    };
+    if phone.route.as_deref() == Some(id) {
+        return false;
+    }
+    phone.route = Some(id.to_owned());
+    save_phones(folder, &all).is_ok()
+}
+
+/// The ids of the paired phones on the way by key.
+pub fn routes(folder: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = phones(folder).into_iter().filter_map(|phone| phone.route).collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 /// The key's public blob, as SSH sends it.
 pub fn blob(key: &PublicKey) -> Vec<u8> {
     key.to_bytes().unwrap_or_default()
@@ -183,6 +245,7 @@ pub fn add(folder: &Path, key: &str, name: &str) -> Result<(), String> {
                 name,
                 paired: now,
                 seen: now,
+                route: None,
             })
         }
     }
