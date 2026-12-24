@@ -4006,6 +4006,9 @@ impl Workspace {
         // inserted, so read the real index back instead of assuming
         // `start_index + tab_index`.
         let mut restored_indices = Vec::with_capacity(window.tabs.len());
+        // The tabs the config pins on their own, pinned once all of them are in: a tab
+        // pinned earlier would have the inserts after it land in the pinned region.
+        let mut pinned_on_their_own = Vec::new();
 
         // Opening into an active window inserts after the active tab, and
         // `add_tab_with_pane_layout` has that insert inherit the active tab's
@@ -4043,6 +4046,12 @@ impl Workspace {
                 // have had it inherit the active tab's group.
                 self.tabs[index].group_id = memberships[tab_index]
                     .and_then(|group_index| group_ids.get(group_index).copied().flatten());
+                if tab_template.pinned
+                    && self.tabs[index].group_id.is_none()
+                    && FeatureFlag::PinnedTabs.is_enabled()
+                {
+                    pinned_on_their_own.push(self.tabs[index].pane_group.id());
+                }
             });
 
         // A new tab expands the group it inherits from the active tab, so the
@@ -4090,6 +4099,20 @@ impl Workspace {
                 let target = self.pinned_boundary_index(&self.tabs);
                 self.move_group_block(*group_id, target, ctx);
             }
+        }
+
+        // As `pin_tab` does it, in the order of the config: behind what is pinned already.
+        for pane_group_id in pinned_on_their_own {
+            let Some(index) = self
+                .tabs
+                .iter()
+                .position(|tab| tab.pane_group.id() == pane_group_id)
+            else {
+                continue;
+            };
+            let target = self.pinned_boundary_index(&self.tabs);
+            self.tabs[index].pinned = true;
+            self.move_tab_to_index(index, target, ctx);
         }
 
         // Focus the active tab from the launch config.

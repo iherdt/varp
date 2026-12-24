@@ -690,6 +690,7 @@ fn tab_in_group(group: Option<usize>) -> TabTemplate {
         commands: vec![],
         color: None,
         group,
+        pinned: false,
     }
 }
 

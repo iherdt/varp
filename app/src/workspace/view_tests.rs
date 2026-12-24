@@ -5855,6 +5855,7 @@ fn test_open_launch_config_keeps_collapsed_groups() {
         commands: vec![],
         color: None,
         group,
+        pinned: false,
     };
     let group = |name: &str, collapsed: bool| TabGroupTemplate {
         name: Some(name.to_owned()),
@@ -5916,6 +5917,62 @@ fn test_open_launch_config_keeps_collapsed_groups() {
             assert!(
                 workspace.tab_groups[&host_group_id].collapsed,
                 "the group next to the restored tabs should stay collapsed"
+            );
+        });
+    });
+}
+
+/// A tab the config pins on its own is pinned again, at the front and in the config's order,
+/// wherever the config opens: the tabs of the last time come back with their pins.
+#[test]
+fn test_open_launch_config_pins_tabs() {
+    use crate::launch_configs::launch_config::{PaneMode, PaneTemplateType, TabTemplate};
+
+    let _pinned_guard = FeatureFlag::PinnedTabs.override_enabled(true);
+
+    let tab = |title: &str, pinned: bool| TabTemplate {
+        title: Some(title.to_owned()),
+        layout: PaneTemplateType::PaneTemplate {
+            is_focused: Some(true),
+            cwd: std::env::temp_dir(),
+            commands: vec![],
+            pane_mode: PaneMode::Terminal,
+            shell: None,
+        },
+        commands: vec![],
+        color: None,
+        group: None,
+        pinned,
+    };
+    let window = WindowTemplate {
+        active_tab_index: Some(1),
+        tabs: vec![
+            tab("FERN", true),
+            tab("PINE", false),
+            tab("MAPLE", true),
+            tab("ASH", false),
+        ],
+        tab_groups: vec![],
+    };
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+        workspace.update(&mut app, |workspace, ctx| {
+            let before = workspace.tabs.len();
+            workspace.open_launch_config_window(window, ctx);
+
+            assert_eq!(workspace.tabs.len(), before + 4);
+            let pinned: Vec<bool> = workspace.tabs.iter().map(|tab| tab.pinned).collect();
+            assert_eq!(pinned.iter().filter(|pinned| **pinned).count(), 2);
+            assert!(
+                pinned[0] && pinned[1],
+                "the pinned tabs stand at the front: {pinned:?}"
+            );
+            assert!(
+                !workspace.tabs[workspace.active_tab_index()].pinned,
+                "the tab in front is the config's, an unpinned one"
             );
         });
     });
