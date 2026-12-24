@@ -24,6 +24,8 @@ pub(super) enum Notice {
     Asking(String),
     /// A phone was let in: its name.
     Paired(String),
+    /// A paired phone turned "Connect from anywhere" on or off: its name, and which.
+    Route(String, bool),
 }
 
 pub(super) fn tell(notice: Notice) {
@@ -57,6 +59,20 @@ fn show(notice: Notice, ctx: &mut ModelContext<LocalControlBridge>) {
             "Phone paired".to_owned(),
             format!(
                 "\u{201c}{name}\u{201d} can now control this Mac. You can remove it in Settings \u{203a} Remote Control."
+            ),
+            false,
+        ),
+        Notice::Route(name, true) => (
+            "Connect from anywhere is on".to_owned(),
+            format!(
+                "\u{201c}{name}\u{201d} turned it on: your paired phones now reach this Mac from any network. You can turn it off in Settings \u{203a} Remote Control."
+            ),
+            false,
+        ),
+        Notice::Route(name, false) => (
+            "Connect from anywhere is off".to_owned(),
+            format!(
+                "\u{201c}{name}\u{201d} turned it off: phones reach this Mac on your network or over your VPN only."
             ),
             false,
         ),

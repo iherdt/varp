@@ -31,7 +31,7 @@ const QR_SIZE: f32 = 220.;
 pub enum PhonePageAction {
     /// Remote Control on or off.
     Enable(bool),
-    /// Reaching this Mac without a VPN, on or off.
+    /// Connect from anywhere (the way by key), on or off.
     Route(bool),
     Pair,
     Stop,
@@ -148,7 +148,7 @@ impl TypedActionView for PhonePageView {
             PhonePageAction::Route(on) => {
                 self.problem = phone::set_route_enabled(*on).err().map(|error| {
                     format!(
-                        "Reaching this Mac without a VPN was not turned {}: {error}.",
+                        "Connect from anywhere was not turned {}: {error}.",
                         if *on { "on" } else { "off" }
                     )
                 });
@@ -753,24 +753,32 @@ impl SettingsWidget for PhoneWidget {
                 .finish(),
             );
         }
-        column.add_child(render_sub_header(appearance, "Without a VPN", None));
-        let (status, button, turn) = if snapshot.route {
-            (
-                match (&snapshot.route_problem, snapshot.enabled, snapshot.route_runs) {
-                    (Some(problem), _, _) => format!(
-                        "On, but not working right now: {problem}. Your network and VPN work as always."
-                    ),
-                    (None, false, _) => "On: it starts when Remote Control is turned on.".to_owned(),
-                    (None, true, true) => "On: your paired phones reach this Mac from anywhere,                          without a VPN, and a phone can be paired from anywhere with the QR code."
-                        .to_owned(),
-                    (None, true, false) => "On: starting.".to_owned(),
-                },
-                "Turn Off",
-                false,
-            )
+        column.add_child(render_sub_header(appearance, "Connect from anywhere", None));
+        // What it is now, in one line, and under it what a person needs to know to decide.
+        let (status, detail, button, turn) = if snapshot.route {
+            let status = match (&snapshot.route_problem, snapshot.enabled, snapshot.route_runs) {
+                (Some(problem), _, _) => format!("On, but not working right now: {problem}."),
+                (None, false, _) => "On. It starts when Remote Control is turned on.".to_owned(),
+                (None, true, true) => {
+                    "On. Your paired phones reach this Mac from any network, with no VPN to set up.".to_owned()
+                }
+                (None, true, false) => "On. Starting\u{2026}".to_owned(),
+            };
+            let detail = if snapshot.route_problem.is_some() {
+                "Your own network and your VPN work as always."
+            } else {
+                "A new phone can also be paired from anywhere with the QR code. Your own network \
+                 and your VPN are still used first."
+            };
+            (status, detail.to_owned(), "Turn Off", false)
         } else {
             (
-                "Off: phones reach this Mac on your network or over your VPN only. On: they                  also reach it from anywhere without a VPN. Varp then connects phone and Mac                  through its relay and directly whenever it can. The relay passes on what is                  already encrypted between the two; it sees neither what you type nor your                  keys. It does see the network addresses of both, and a list keeps the ids of                  this Mac and its phones so the relay knows whom to let in."
+                "Off. Your paired phones reach this Mac on your network or over your VPN only.".to_owned(),
+                "Turn it on to reach this Mac from any network, mobile data included, with no VPN \
+                 to set up. Phone and Mac meet at Varp\u{2019}s relay and connect directly whenever \
+                 they can. Everything stays encrypted between the two: the relay cannot read what \
+                 you type and never sees your keys. It does see the network addresses of both, and \
+                 a list of random ids tells it which phones belong to this Mac."
                     .to_owned(),
                 "Turn On",
                 true,
@@ -780,6 +788,11 @@ impl SettingsWidget for PhoneWidget {
             Flex::column()
                 .with_cross_axis_alignment(CrossAxisAlignment::Start)
                 .with_child(Self::text(appearance, status))
+                .with_child(
+                    Container::new(Self::text(appearance, detail))
+                        .with_margin_top(6.)
+                        .finish(),
+                )
                 .with_child(
                     Container::new(self.button(
                         appearance,
