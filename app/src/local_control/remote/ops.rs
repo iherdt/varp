@@ -28,6 +28,9 @@ const OPERATIONS: &[&str] = &[
     "state",
     "control",
     "pane.write",
+    // Not called by itself: `pane.write` takes `once`, a name under which keys are typed a
+    // single time however often they are sent.
+    "pane.write.once",
     "pane.run",
     "pane.rerun",
     "pane.detach",
@@ -290,8 +293,47 @@ fn pane_write(args: &Value, ctx: &mut Ctx) -> OpResult {
         return Ok(json!({ "written": 0 }));
     }
     let count = bytes.len();
+    // A phone whose connection died sends what it typed again over the next one, because it
+    // cannot know whether the first try arrived. Under the same name it is typed once.
+    let once = args.get("once").and_then(Value::as_str);
+    if once.is_some_and(|name| typed_once().lock().is_ok_and(|typed| typed.knows(name))) {
+        return Ok(json!({ "written": count, "again": true }));
+    }
     write(&PaneRef::from_args(args)?, bytes, ctx)?;
+    if let (Some(name), Ok(mut typed)) = (once, typed_once().lock()) {
+        typed.keep(name);
+    }
     Ok(json!({ "written": count }))
+}
+
+/// The names of what was typed with `once`, the newest [`TypedOnce::MOST`] of them: a phone
+/// sends the same keys again within seconds or not at all.
+#[derive(Default)]
+struct TypedOnce(std::collections::VecDeque<String>);
+
+impl TypedOnce {
+    const MOST: usize = 256;
+    /// Longer than any name a phone makes; a longer one is not remembered.
+    const LONGEST: usize = 128;
+
+    fn knows(&self, name: &str) -> bool {
+        self.0.iter().any(|known| known == name)
+    }
+
+    fn keep(&mut self, name: &str) {
+        if name.is_empty() || name.len() > Self::LONGEST || self.knows(name) {
+            return;
+        }
+        if self.0.len() == Self::MOST {
+            self.0.pop_front();
+        }
+        self.0.push_back(name.to_owned());
+    }
+}
+
+fn typed_once() -> &'static std::sync::Mutex<TypedOnce> {
+    static TYPED: std::sync::OnceLock<std::sync::Mutex<TypedOnce>> = std::sync::OnceLock::new();
+    TYPED.get_or_init(Default::default)
 }
 
 /// Types into the program that runs in a pane.
@@ -717,5 +759,31 @@ fn optional_str(args: &Value, key: &str) -> Result<Option<String>, OpError> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(_) => Err(OpError::bad_request(format!("{key} must be text"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TypedOnce;
+
+    /// What a phone sends again under the same name is known; the oldest names go first, and
+    /// a name that is empty or absurdly long is not remembered at all.
+    #[test]
+    fn what_was_typed_once_is_known_by_its_name() {
+        let mut typed = TypedOnce::default();
+        assert!(!typed.knows("FERN-1"));
+        typed.keep("FERN-1");
+        typed.keep("FERN-1");
+        assert!(typed.knows("FERN-1"));
+        assert_eq!(typed.0.len(), 1);
+        typed.keep("");
+        typed.keep(&"x".repeat(TypedOnce::LONGEST + 1));
+        assert_eq!(typed.0.len(), 1);
+        for number in 0..TypedOnce::MOST {
+            typed.keep(&format!("PINE-{number}"));
+        }
+        assert_eq!(typed.0.len(), TypedOnce::MOST);
+        assert!(!typed.knows("FERN-1"), "the oldest name goes first");
+        assert!(typed.knows("PINE-0"));
     }
 }
