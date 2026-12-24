@@ -18,6 +18,40 @@ pub struct Invite {
     pub expires: SystemTime,
     pub name: String,
     pub addresses: Vec<String>,
+    /// Where this Mac is reached by its key, without a VPN (route.rs), while that is on. A
+    /// phone from before it reads the code up to the addresses and leaves this out.
+    pub route: Option<Route>,
+}
+
+/// A Mac on the way by key: its id there, and its relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub id: [u8; 32],
+    pub relay: String,
+}
+
+impl Route {
+    /// The text form phones keep: `ID@RELAY`.
+    pub fn ticket(&self) -> String {
+        format!("{}@{}", hex(&self.id), self.relay)
+    }
+
+    pub fn from_ticket(ticket: &str) -> Option<Self> {
+        let (id, relay) = ticket.split_once('@')?;
+        Some(Self {
+            id: unhex::<32>(id)?,
+            relay: relay.to_owned(),
+        })
+    }
+}
+
+/// What a phone that scanned the code shows the route service to be let onto the relay
+/// while it is paired (protocol/ROUTE.md): made from the code's secret, so only a phone
+/// with the code knows it, and it says nothing about the secret.
+pub fn route_pass(token: &[u8; 16]) -> String {
+    let mut input = b"varp-route pass v1\n".to_vec();
+    input.extend_from_slice(token);
+    hex(digest(&SHA256, &input).as_ref())
 }
 
 impl Invite {
@@ -39,6 +73,11 @@ impl Invite {
         bytes.push(addresses.len() as u8);
         for address in addresses {
             push_string(&mut bytes, address, 255);
+        }
+        if let Some(route) = &self.route {
+            bytes.push(1);
+            bytes.extend_from_slice(&route.id);
+            push_string(&mut bytes, &route.relay, 255);
         }
         format!("{PREFIX}{}", base32(&bytes))
     }
@@ -271,7 +310,35 @@ mod tests {
                 "100.80.1.2".into(),
                 "studio.local".into(),
             ],
+            route: None,
         }
+    }
+
+    /// A phone from before the way by key reads the code up to the addresses: what comes
+    /// before stays as it was. And the pass is the one the phone makes (its PairingTests).
+    #[test]
+    fn the_way_by_key_comes_after_what_an_older_phone_reads() {
+        let route = Route {
+            id: [7u8; 32],
+            relay: "https://relay.example/".to_owned(),
+        };
+        let mut with = invite();
+        with.route = Some(route.clone());
+        let (plain, longer) = (invite().text(), with.text());
+        assert!(longer.len() > plain.len());
+        assert!(longer.starts_with(&plain[..plain.len() - 8]));
+        assert_eq!(Route::from_ticket(&route.ticket()), Some(route.clone()));
+        assert_eq!(
+            route.ticket(),
+            format!("{}@https://relay.example/", "07".repeat(32))
+        );
+        assert_eq!(
+            route_pass(&[7u8; 16]),
+            "03a31940fe0111530c54f78b9a3cd564ff42dc8e79ad11752be39565d0b9849d"
+        );
+        // The same as the phone's PairingTests: both sides must agree byte for byte.
+        assert_eq!(longer, EXPECTED_TEXT_BY_KEY);
+        assert_eq!(route_pass(&with.token), "65ff54fa1cc7567e56b4cb825ac9d9ee762dc7e52f8d9613c5fe298a4ca11879");
     }
 
     #[test]
@@ -357,5 +424,6 @@ mod tests {
         );
     }
 
+    const EXPECTED_TEXT_BY_KEY: &str = "VARP:1/AEAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7SGJZLF4ZTOOZ7INDUWT2TK5NVZAKZVUTUQAAZJXI5LENFXQGDBRHEZC4MJWHAXDILRSGAFDCMBQFY4DALRRFYZAY43UOVSGS3ZONRXWGYLMAEDQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOFTIOR2HA4Z2F4XXEZLMMF4S4ZLYMFWXA3DFF4";
     const EXPECTED_TEXT: &str = "VARP:1/AEAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB7SGJZLF4ZTOOZ7INDUWT2TK5NVZAKZVUTUQAAZJXI5LENFXQGDBRHEZC4MJWHAXDILRSGAFDCMBQFY4DALRRFYZAY43UOVSGS3ZONRXWGYLM";
 }

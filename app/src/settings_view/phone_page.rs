@@ -31,6 +31,8 @@ const QR_SIZE: f32 = 220.;
 pub enum PhonePageAction {
     /// Remote Control on or off.
     Enable(bool),
+    /// Reaching this Mac without a VPN, on or off.
+    Route(bool),
     Pair,
     Stop,
     Copy,
@@ -143,6 +145,14 @@ impl TypedActionView for PhonePageView {
                     )
                 });
             }
+            PhonePageAction::Route(on) => {
+                self.problem = phone::set_route_enabled(*on).err().map(|error| {
+                    format!(
+                        "Reaching this Mac without a VPN was not turned {}: {error}.",
+                        if *on { "on" } else { "off" }
+                    )
+                });
+            }
             PhonePageAction::Pair => {
                 self.problem = phone::open_pairing()
                     .err()
@@ -235,6 +245,7 @@ impl From<ViewHandle<PhonePageView>> for SettingsPageViewHandle {
 #[derive(Default)]
 struct PhoneWidget {
     enable: MouseStateHandle,
+    route: MouseStateHandle,
     pair: MouseStateHandle,
     stop: MouseStateHandle,
     copy: MouseStateHandle,
@@ -353,7 +364,7 @@ impl SettingsWidget for PhoneWidget {
     type View = PhonePageView;
 
     fn search_terms(&self) -> &str {
-        "remote control phone iphone pair pairing qr code nearby mobile companion varp app"
+        "remote control phone iphone pair pairing qr code nearby mobile companion varp app vpn relay anywhere"
     }
 
     fn render(
@@ -429,7 +440,6 @@ impl SettingsWidget for PhoneWidget {
                 .finish(),
             );
         }
-
         let pairing: Box<dyn Element> = if let Some(asking) = &snapshot.request {
             let mut block = Flex::column()
                 .with_cross_axis_alignment(CrossAxisAlignment::Start)
@@ -743,6 +753,47 @@ impl SettingsWidget for PhoneWidget {
                 .finish(),
             );
         }
+        column.add_child(render_sub_header(appearance, "Without a VPN", None));
+        let (status, button, turn) = if snapshot.route {
+            (
+                match (&snapshot.route_problem, snapshot.enabled, snapshot.route_runs) {
+                    (Some(problem), _, _) => format!(
+                        "On, but not working right now: {problem}. Your network and VPN work as always."
+                    ),
+                    (None, false, _) => "On: it starts when Remote Control is turned on.".to_owned(),
+                    (None, true, true) => "On: your paired phones reach this Mac from anywhere,                          without a VPN, and a phone can be paired from anywhere with the QR code."
+                        .to_owned(),
+                    (None, true, false) => "On: starting.".to_owned(),
+                },
+                "Turn Off",
+                false,
+            )
+        } else {
+            (
+                "Off: phones reach this Mac on your network or over your VPN only. On: they                  also reach it from anywhere without a VPN. Varp then connects phone and Mac                  through its relay and directly whenever it can. The relay passes on what is                  already encrypted between the two; it sees neither what you type nor your                  keys. It does see the network addresses of both, and a list keeps the ids of                  this Mac and its phones so the relay knows whom to let in."
+                    .to_owned(),
+                "Turn On",
+                true,
+            )
+        };
+        column.add_child(
+            Flex::column()
+                .with_cross_axis_alignment(CrossAxisAlignment::Start)
+                .with_child(Self::text(appearance, status))
+                .with_child(
+                    Container::new(self.button(
+                        appearance,
+                        ButtonVariant::Secondary,
+                        &self.route,
+                        button,
+                        PhonePageAction::Route(turn),
+                    ))
+                    .with_margin_top(8.)
+                    .finish(),
+                )
+                .finish(),
+        );
+
         column.finish()
     }
 }
