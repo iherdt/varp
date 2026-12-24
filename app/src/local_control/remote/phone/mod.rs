@@ -275,6 +275,53 @@ pub fn set_route_enabled(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// `route.set` over the bridge: a paired phone turns the way by key on or off for this Mac,
+/// as the button in Settings does, and the person at the Mac is told. Turned off, the
+/// choice is kept at once and the endpoint stops a moment later: a phone that came by key
+/// still hears the answer.
+pub(super) fn route_set(args: &serde_json::Value, phone: Option<&str>) -> Result<serde_json::Value, String> {
+    let folder = store::folder().ok_or("no home folder")?;
+    let (on, by) = route_wish(&folder, args, phone)?;
+    let Some(name) = by else {
+        return Ok(serde_json::json!({ "on": on, "changed": false }));
+    };
+    if on {
+        set_route_enabled(true)?;
+    } else {
+        store::set_route_enabled(&folder, false)?;
+        match runtime() {
+            Some((runtime, _)) => {
+                runtime.spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    let _ = tokio::task::spawn_blocking(|| set_route_enabled(false)).await;
+                });
+            }
+            None => set_route_enabled(false)?,
+        }
+    }
+    log::info!(
+        "the way by key was turned {} from the phone \u{201c}{name}\u{201d}",
+        if on { "on" } else { "off" }
+    );
+    notice::tell(notice::Notice::Route(name, on));
+    Ok(serde_json::json!({ "on": on, "changed": true }))
+}
+
+/// What `route.set` asks for and who asks: on or off, and the name of the paired phone when
+/// that is a change; no name when it is so already. Nobody but a paired phone may ask.
+fn route_wish(
+    folder: &std::path::Path,
+    args: &serde_json::Value,
+    phone: Option<&str>,
+) -> Result<(bool, Option<String>), String> {
+    let on = args["on"].as_bool().ok_or("on: true or false")?;
+    let name = phone
+        .and_then(|key| store::phones(folder).into_iter().find(|phone| phone.key == key))
+        .map(|phone| phone.name)
+        .ok_or("only a paired phone turns this on or off")?;
+    Ok((on, (store::route_enabled(folder) != on).then_some(name)))
+}
+
 /// While pairing is open: the SHA-256 of what a phone that scanned the code shows the route
 /// service (`invite::route_pass`), and until when (Unix seconds).
 fn open_pass() -> Option<(String, u64)> {
@@ -1037,6 +1084,27 @@ mod tests {
         assert!(choices.contains(&"123 456".to_owned()));
         // 999_999_999 % 3 == 0: the code stays first; the repeated 5 was skipped.
         assert_eq!(choices[0], "042 917");
+    }
+
+    #[test]
+    fn only_a_paired_phone_turns_the_way_by_key_on_or_off() {
+        let folder = std::env::temp_dir().join(format!("varp-route-wish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let phone = Phone { key: "ssh-ed25519 AAAAfern".to_owned(), name: "FERN".to_owned(), paired: 1, seen: 1, route: None };
+        store::save_phones(&folder, &[phone]).expect("the phones are written");
+        let on = serde_json::json!({ "on": true });
+        let off = serde_json::json!({ "on": false });
+        // Not from the Mac's own socket, not from a key that is not paired, not without saying which.
+        assert!(route_wish(&folder, &on, None).is_err());
+        assert!(route_wish(&folder, &on, Some("ssh-ed25519 AAAApine")).is_err());
+        assert!(route_wish(&folder, &serde_json::json!({}), Some("ssh-ed25519 AAAAfern")).is_err());
+        // Off until somebody turns it on: asking for off changes nothing, asking for on does.
+        assert_eq!(route_wish(&folder, &off, Some("ssh-ed25519 AAAAfern")), Ok((false, None)));
+        assert_eq!(route_wish(&folder, &on, Some("ssh-ed25519 AAAAfern")), Ok((true, Some("FERN".to_owned()))));
+        store::set_route_enabled(&folder, true).expect("the choice is written");
+        assert_eq!(route_wish(&folder, &on, Some("ssh-ed25519 AAAAfern")), Ok((true, None)));
+        assert_eq!(route_wish(&folder, &off, Some("ssh-ed25519 AAAAfern")), Ok((false, Some("FERN".to_owned()))));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
