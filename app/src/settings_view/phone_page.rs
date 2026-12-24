@@ -88,6 +88,8 @@ impl PhonePageView {
             }
             _ => {}
         });
+        // A paired phone can turn Connect from anywhere on while this page is open.
+        ctx.spawn_stream_local(phone::changes(), |_, _, ctx| ctx.notify(), |_, _| {});
         let mut view = Self {
             page: PageType::new_monolith(PhoneWidget::default(), Some("Remote Control"), false),
             ticking: false,

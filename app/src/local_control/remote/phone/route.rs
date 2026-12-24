@@ -23,7 +23,7 @@ use std::time::Duration;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
 use super::server::Caller;
@@ -68,7 +68,28 @@ fn note(mine: &Arc<Notify>, change: impl FnOnce(&mut Running)) {
     let mut running = running();
     if running.task.as_ref().is_some_and(|(stop, _)| Arc::ptr_eq(stop, mine)) {
         change(&mut running);
+        drop(running);
+        shown_changed();
     }
+}
+
+/// Counts what changed of what Settings shows: the page draws itself again when a phone turned
+/// this on or off, or when it comes up or gets into trouble by itself.
+fn shown_bell() -> &'static watch::Sender<u64> {
+    static BELL: OnceLock<watch::Sender<u64>> = OnceLock::new();
+    BELL.get_or_init(|| watch::Sender::new(0))
+}
+
+fn shown_changed() {
+    shown_bell().send_modify(|count| *count = count.wrapping_add(1));
+}
+
+/// One item for every change since the last, several at once as one.
+pub(super) fn shown_changes() -> impl futures::Stream<Item = ()> {
+    futures::stream::unfold(shown_bell().subscribe(), |mut bell| async move {
+        bell.changed().await.ok()?;
+        Some(((), bell))
+    })
 }
 
 /// Woken when the list, or whether pairing is open, changed.
@@ -80,6 +101,7 @@ fn changed_bell() -> &'static Notify {
 /// The list of who is let in, or whether pairing is open, changed: the service hears it.
 pub(super) fn changed() {
     changed_bell().notify_one();
+    shown_changed();
 }
 
 /// This Mac on the way by key, while that runs.
@@ -107,6 +129,8 @@ pub(super) fn start(runtime: &tokio::runtime::Handle, folder: PathBuf, callers: 
     running.task = Some((stop, task));
     running.route = None;
     running.problem = None;
+    drop(running);
+    shown_changed();
 }
 
 /// Ends it: the key no longer answers, and every connection that came by it ends.
@@ -117,6 +141,8 @@ pub(super) fn stop() {
     }
     running.route = None;
     running.problem = None;
+    drop(running);
+    shown_changed();
 }
 
 /// The person turned it off: the service forgets this Mac and its list.
@@ -440,6 +466,20 @@ mod tests {
         assert!(!address.is_loopback());
         assert!(!super::super::on_own_network(address));
         assert_ne!(address, address_of(&[0xcd; 32]));
+    }
+
+    /// Settings hears of a change made elsewhere, and hears of it once: an open page is drawn
+    /// again when a phone turned the way by key on or off.
+    #[tokio::test]
+    async fn settings_hears_of_a_change_made_elsewhere() {
+        use futures::StreamExt;
+        let mut changes = std::pin::pin!(shown_changes());
+        let bell = shown_bell();
+        let before = *bell.borrow();
+        shown_changed();
+        assert_eq!(*bell.borrow(), before.wrapping_add(1));
+        let heard = tokio::time::timeout(Duration::from_secs(5), changes.next()).await;
+        assert_eq!(heard, Ok(Some(())));
     }
 
     /// The same lines the service puts together (route/service/src/worker.js, `signed`), and a
