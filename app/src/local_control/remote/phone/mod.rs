@@ -152,6 +152,12 @@ pub struct Snapshot {
     pub route_problem: Option<String>,
 }
 
+/// Something of the snapshot changed without a click in Settings: a phone turned the way by
+/// key on or off, or it came up or got into trouble by itself.
+pub fn changes() -> impl futures::Stream<Item = ()> {
+    route::shown_changes()
+}
+
 pub fn snapshot() -> Snapshot {
     let mut state = state();
     if state
