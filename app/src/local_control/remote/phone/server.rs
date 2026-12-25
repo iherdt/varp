@@ -90,8 +90,11 @@ fn config(key: PrivateKey) -> Arc<russh::server::Config> {
         methods: MethodSet::from(&[MethodKind::PublicKey][..]),
         auth_rejection_time: Duration::from_secs(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
-        inactivity_timeout: None,
-        keepalive_interval: Some(Duration::from_secs(30)),
+        // A phone that vanished (another network, no battery) is asked every 20 seconds and is
+        // gone after the fifth question without an answer. The second limit counts what comes
+        // in, and holds also while so much waits to go out that nobody gets to ask.
+        inactivity_timeout: Some(Duration::from_secs(120)),
+        keepalive_interval: Some(Duration::from_secs(20)),
         keepalive_max: 4,
         nodelay: true,
         keys: vec![key],
@@ -498,6 +501,7 @@ impl Client {
             // The phone asks whether it is still paired: so it can say so when
             // the phone was removed here.
             session.channel_success(id)?;
+            let folder = self.server.folder.clone();
             tokio::spawn(async move {
                 let mut stream = channel.into_stream();
                 let answer = if paired {
@@ -508,7 +512,7 @@ impl Client {
                         "pairing": super::pairing_open(),
                         "addresses": super::addresses(),
                         // Where it is reached by its key, while that is on (route.rs).
-                        "route": super::route::route().map(|route| route.ticket()),
+                        "route": super::route::here(&folder).map(|route| route.ticket()),
                     })
                 } else {
                     serde_json::json!({ "ok": false, "error": "unpaired", "pairing": super::pairing_open() })

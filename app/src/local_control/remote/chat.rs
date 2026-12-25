@@ -163,8 +163,11 @@ pub(super) async fn open(
                         // the machine it is connected to. Which one, is asked where it is
                         // asked for every pane: while a question hides the name on the
                         // screen, the session the pane showed last is it.
+                        // Not `not_found`: that there is no conversation is not known. A phone
+                        // keeps what it has of it.
                         let away = || {
-                            OpError::not_found(
+                            OpError::new(
+                                "unreached",
                                 "the machine this pane is connected to did not answer (this \
                                  Mac must be able to log in there with ssh without a password)",
                             )
