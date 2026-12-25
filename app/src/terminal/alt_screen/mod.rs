@@ -1,4 +1,5 @@
 use settings::Setting as _;
+use warp_terminal::model::escape_sequences::wants_old_mouse_format;
 use warp_terminal::model::grid::grid_handler::TermMode;
 use warpui::{AppContext, SingletonEntity};
 
@@ -25,11 +26,19 @@ pub fn should_intercept_mouse(model: &TerminalModel, shift: bool, ctx: &AppConte
     !(model.is_term_mode_set(TermMode::SGR_MOUSE) && mouse_tracking && mouse_reporting_enabled)
 }
 
-/// Determines if scroll event is intercepted. SGR_mouse and mouse reporting must be enabled to
-/// report scroll events, otherwise, always intercept scroll.
+/// Determines if scroll event is intercepted. Mouse reporting must be enabled to report scroll
+/// events, otherwise, always intercept scroll.
+///
+/// The wheel, and it alone, also goes to a program that reads the mouse in the format of before
+/// SGR (`wants_old_mouse_format`). Clicks and drags stay the terminal's there, so that text is
+/// selected as before.
 pub fn should_intercept_scroll(model: &TerminalModel, ctx: &AppContext) -> bool {
-    let scroll_reporting_enabled = *AltScreenReporting::as_ref(ctx)
-        .scroll_reporting_enabled
-        .value();
-    should_intercept_mouse(model, false, ctx) || !scroll_reporting_enabled
+    let reporting = AltScreenReporting::as_ref(ctx);
+    if !*reporting.scroll_reporting_enabled.value() {
+        return true;
+    }
+    let in_old_format = wants_old_mouse_format(model)
+        && *reporting.mouse_reporting_enabled.value()
+        && !model.shared_session_status().is_reader();
+    !in_old_format && should_intercept_mouse(model, false, ctx)
 }
