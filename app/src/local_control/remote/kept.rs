@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::io::Write as _;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -211,7 +212,13 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
         .mode(0o600)
         .open(&half)?;
     out.write_all(text.as_bytes())?;
-    out.sync_all()?;
+    // Not `sync_all`: on a Mac that also has the disk empty its own cache, and the app's main
+    // thread, which writes this, would wait for it. After a crash of the app or of the system the
+    // file is whole all the same; only a power cut at this very moment may cost the newest one.
+    // SAFETY: the file is open for as long as the call takes.
+    if unsafe { libc::fsync(out.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     fs::rename(half, file)
 }
 
@@ -436,6 +443,9 @@ mod tests {
             tab(None, json!({"last_command": "rm -rf build", "last_line": "done"})),
             tab(None, json!({"last_command": "x", "last_line": "resume with $(rm -rf ~)"})),
             tab(None, json!({"busy": true, "running_command": "psql ****", "running_command_secret": true})),
+            // Typed in several lines: it is not run again, and keeps no other tab from being opened.
+            tab(None, json!({"busy": true, "running_command": "while true\ndo sleep 5\ndone"})),
+            tab(Some("ASH"), json!({"busy": true, "running_command": "wk ASH"})),
         ]});
         let text = |text: &str| Some(text.to_owned());
         assert_eq!(
@@ -446,7 +456,9 @@ mod tests {
                 text("echo \"idle. resume with wk PINE\""),
                 None,
                 None,
-                None
+                None,
+                None,
+                text("wk ASH")
             ]
         );
     }

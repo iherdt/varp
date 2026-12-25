@@ -363,7 +363,7 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
             }
             for (route, records) in &machines {
                 all.extend(records.iter().flatten().filter_map(running));
-                all.extend(far::named(route).unwrap_or_default());
+                all.extend(far::named(route, records.is_some()).unwrap_or_default());
             }
             named::newest(all)
         }

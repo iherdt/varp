@@ -10,6 +10,8 @@
 //! is. That border is not always drawn: a question, `/mcp` or `/rewind` take its place. So the
 //! session a pane showed last is kept here ([`runs_far`]) for as long as the pane is connected
 //! by the same process and that session still runs over there. Not seeing the name says nothing.
+//! For a pane that is looked at for the first time while its session asks, the command that
+//! connects it says which one it is, where it names the tmux session over there ([`attached_to`]).
 //!
 //! What is kept that way is enough to show the session, and not enough to type into it for a
 //! client that means this very session ([`FarSession::named`]): the pane may have left it without
@@ -165,6 +167,27 @@ fn said_now(before: Option<&Record>, named: Option<&str>, records: &[Record]) ->
     }
 }
 
+/// The session that a pane was connected for, by the command line of the `ssh` or `mosh-client`
+/// in it: where that says `tmux attach -t NAME`, the one that runs in the tmux session NAME and
+/// that a client of that tmux shows now. `None` where it says something else (a command of
+/// somebody's own), or where that is none or more than one.
+fn attached_to(args: &str, records: &[Record]) -> Option<Record> {
+    let mut words = args.split_whitespace();
+    words.find(|word| word.rsplit('/').next() == Some("tmux"))?;
+    words.find(|word| *word == "-t")?;
+    let target = words.next()?;
+    let name = target.strip_prefix('=').unwrap_or(target);
+    let is_in_it = |record: &&Record| {
+        let pane = record.tmux.strip_prefix(name);
+        record.on_client == Some(true) && pane.is_some_and(|pane| pane.starts_with(':'))
+    };
+    let mut shown = records.iter().filter(is_in_it);
+    match (shown.next(), shown.next()) {
+        (Some(record), None) => Some(record.clone()),
+        _ => None,
+    }
+}
+
 /// What follows from a list for the pane: what is kept of it from now on, and what it shows.
 fn settled(
     before: Option<Kept>,
@@ -279,7 +302,16 @@ fn runs_far_with(
         return Far::Silent(before.map(last));
     };
     let was = before.as_ref().map(|kept| &kept.record);
-    let said = said_now(was, seen.named.as_deref(), &records);
+    let said = match said_now(was, seen.named.as_deref(), &records) {
+        // Nothing is known of the pane from before (the app or the connection is new), and no name
+        // on its screen says which session it is, as while that one asks. What the connection says
+        // counts like what is known from before.
+        Says::Nothing if was.is_none() => look
+            .args(by)
+            .and_then(|args| attached_to(&args, &records))
+            .map_or(Says::Nothing, Says::Kept),
+        said => said,
+    };
     let (next, far) = settled(before, said, &route, by, now);
     put(next);
     far
@@ -571,6 +603,57 @@ mod tests {
         assert_eq!(far(&hidden, 600, &[left.clone()]), Far::Nothing);
         // Attached again, to FERN, which still asks.
         assert_eq!(shown(far(&hidden, 601, &[fern.clone()])), fern_kept);
+    }
+
+    /// The app has just been started, or the pane connected, and the session in it asks: no name
+    /// is drawn, and there is none from before. The command that connects the pane has it.
+    #[test]
+    fn a_far_session_that_asks_at_the_first_look_is_known_by_the_connection() {
+        let line = "mosh-client -# --ssh=ssh -o HostName=100.64.0.7 --server=/opt/homebrew/bin/mosh-server \
+                    me@mini -- /opt/homebrew/bin/tmux attach -d -t FERN | 100.64.0.7 60020";
+        let listing = "200 100 Ss ttys001 -zsh
+             210 200 S+ ttys001 /opt/homebrew/bin/mosh-client";
+        let look = Look::written(listing, Vec::new()).with_args(&[(210, line)]);
+        let kept = Mutex::new(Memory::new());
+        let shown = |seen: &Seen, records: &[Record]| {
+            let ask = |_: &Route| Some(records.to_vec());
+            match runs_far_with(&kept, &look, Some(200), seen, Instant::now(), ask) {
+                Far::Shows(session) => Some((session.record.session.clone(), session.named)),
+                _ => None,
+            }
+        };
+        let hidden = Seen::default();
+        let fern = in_tmux(record(10, "fern", "FERN"), Some(true));
+        let pine = in_tmux(record(11, "pine", "PINE"), Some(true));
+
+        // No client shows it now, or it is not known: the pane may show anything.
+        for on_client in [Some(false), None] {
+            let left = in_tmux(fern.clone(), on_client);
+            assert_eq!(shown(&hidden, &[left, pine.clone()]), None);
+        }
+        // Two sessions in that tmux session: the command does not say which.
+        let mut second = in_tmux(record(12, "second", "MAPLE"), Some(true));
+        second.tmux = "FERN:@12.%12".to_owned();
+        assert_eq!(shown(&hidden, &[fern.clone(), second]), None);
+        // The one, and only as one that is known from before.
+        let all = [fern, pine];
+        assert_eq!(shown(&hidden, &all), Some(("fern".to_owned(), false)));
+        assert_eq!(shown(&named("FERN"), &all), Some(("fern".to_owned(), true)));
+
+        let found = |line: &str| attached_to(line, &all).map(|record| record.session);
+        let fern = Some("fern".to_owned());
+        assert_eq!(found("ssh -t me@mini tmux attach -t FERN"), fern);
+        assert_eq!(found("ssh me@mini /usr/bin/tmux attach -t =FERN -d"), fern);
+        for other in [
+            "ssh me@mini",
+            "ssh -t FERN",
+            "ssh me@mini tmux attach",
+            "ssh me@mini tmux attach -t",
+            "ssh me@mini tmux attach -t FER",
+            "ssh -t me@mini wk FERN",
+        ] {
+            assert_eq!(found(other), None, "{other}");
+        }
     }
 
     #[test]

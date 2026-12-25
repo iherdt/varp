@@ -3,6 +3,8 @@
 //! Upstream `tab.list` returns ids and indexes only. A remote client needs the
 //! names, colours, groups and whether a pane is busy, in one answer.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde_json::{Value, json};
 use warpui::{AppContext, ModelContext};
 
@@ -12,6 +14,14 @@ use crate::tab::TabData;
 use crate::terminal::TerminalView;
 use crate::terminal::model::TerminalModel;
 use crate::workspace::Workspace;
+
+/// Where the ids of this run begin: behind those of every run before it, 65,536 for each second
+/// that went by. An id is a number of its own then, and never that of another tab after the app
+/// was started again.
+pub(super) fn first_id(now: SystemTime) -> usize {
+    let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    (seconds << 16) as usize
+}
 
 pub(super) fn app_state(ctx: &mut ModelContext<LocalControlBridge>) -> Value {
     let mut window_ids = ctx.window_ids().collect::<Vec<_>>();
@@ -114,6 +124,19 @@ pub(super) fn is_busy(terminal_view: &TerminalView) -> bool {
     terminal_view.is_long_running() || terminal_view.model.lock().is_alt_screen_active()
 }
 
+/// Whether what runs in the pane was typed into the shell of another computer, reached from the
+/// pane's own (over `ssh`, or in a container). The name of the computer alone does not say it: a
+/// Mac may get another one when it joins a network, and its own shells are its own all the same.
+fn is_in_far_shell(terminal_view: &TerminalView, ctx: &AppContext) -> bool {
+    terminal_view
+        .active_block_session_id()
+        .and_then(|id| terminal_view.sessions_model().as_ref(ctx).get(id))
+        .is_some_and(|session| {
+            !session.is_local()
+                && (session.is_ssh_wrapper_session() || session.subshell_info().is_some())
+        })
+}
+
 /// Longest command that is offered again.
 const MAX_LAST_COMMAND: usize = 4096;
 /// How many rows from the end of the output are searched for its last line.
@@ -184,6 +207,18 @@ fn last_line(output: &str) -> String {
         .collect()
 }
 
+/// A title without the mark that an agent puts in front of it and turns while it works
+/// ("✳ Fix the build", "⠂ Fix the build"). With the mark the state of all tabs is another one at
+/// every turn, and all of it goes out to each phone again, about once a second.
+fn still(title: String) -> String {
+    let turns = |mark: char| ('\u{2800}'..='\u{28ff}').contains(&mark) || "✳✶✻✽✢·".contains(mark);
+    let mut chars = title.chars();
+    match (chars.next(), chars.next()) {
+        (Some(mark), Some(' ')) if turns(mark) => chars.as_str().to_owned(),
+        _ => title,
+    }
+}
+
 fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> Value {
     let pane_group = tab.pane_group.as_ref(ctx);
     let focused_pane_id = pane_group.focused_pane_id(ctx);
@@ -209,6 +244,7 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                 let terminal_view = terminal_view.as_ref(ctx);
                 let size = terminal_view.size_info();
                 let busy = is_busy(terminal_view);
+                let far_shell = is_in_far_shell(terminal_view, ctx);
                 pane["terminal"] = json!(true);
                 pane["busy"] = json!(busy);
                 let tab = tab.pane_group.id().to_string();
@@ -247,7 +283,9 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
                     if let Some(kept) = memory::is_in(&terminal, shown.unwrap_or_default()) {
                         pane["kept"] = session(kept);
                     }
-                    if let Some(shown) = command {
+                    // Not one that runs in another computer's shell: a tab that is opened again
+                    // with it would run it on this one.
+                    if let Some(shown) = command.filter(|_| !far_shell) {
                         let (shown, secret) = memory::first(&terminal, &shown.0).unwrap_or(shown);
                         pane["running_command"] = json!(shown);
                         if secret {
@@ -264,11 +302,135 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
         "id": tab.pane_group.id().to_string(),
         "index": index,
         "active": is_active,
-        "title": pane_group.display_title(ctx),
+        "title": still(pane_group.display_title(ctx)),
         "custom_title": pane_group.given_name(ctx),
         "color": tab.color().map(|color| color.to_string().to_lowercase()),
         "group": tab.group_id.map(|group_id| group_id.0.to_string()),
         "pinned": tab.pinned,
         "panes": panes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use warp_terminal::model::BlockIndex;
+    use warpui::App;
+
+    use super::*;
+    use crate::terminal::event::BlockMetadataReceivedEvent;
+    use crate::terminal::model::block::BlockMetadata;
+    use crate::terminal::model::session::{BootstrapSessionType, SessionInfo};
+    use crate::terminal::model::terminal_model::SubshellInitializationInfo;
+    use crate::terminal::model_events::ModelEvent;
+    use crate::workspace::view::tests::{initialize_app, mock_workspace};
+
+    /// The ids of a run begin far behind those of the run before, also when the app is started
+    /// again right away, and whatever a phone keeps numbers in holds them whole.
+    #[test]
+    fn the_ids_of_a_run_begin_behind_those_of_the_run_before() {
+        const STARTED: u64 = 1_798_070_400;
+        const HUNDRED_YEARS: u64 = 100 * 366 * 86_400;
+        let at = |seconds: u64| first_id(UNIX_EPOCH + Duration::from_secs(seconds));
+        assert!(at(STARTED + 30) > at(STARTED) + 1_000_000);
+        assert!(at(STARTED + HUNDRED_YEARS) < 1 << 53);
+        // Counted from 0, the first tab of this run would have the id of an earlier one.
+        assert_ne!(at(STARTED), 0);
+        assert_ne!(first_id(SystemTime::now()), 0);
+    }
+
+    #[test]
+    fn a_title_stays_the_same_while_the_mark_in_front_of_it_turns() {
+        for mark in [
+            "\u{2800}", "⠂", "⠐", "\u{28ff}", "✳", "✶", "✻", "✽", "✢", "·",
+        ] {
+            let title = still(format!("{mark} Fix the build"));
+            assert_eq!(title, "Fix the build", "{mark}");
+        }
+        // Anything else is the title's own.
+        for title in [
+            "Fix the build",
+            "",
+            "✳",
+            "✳Fix the build",
+            ". Fix the build",
+            "* Fix the build",
+            "~/Code",
+        ] {
+            assert_eq!(still(title.to_owned()), title);
+        }
+    }
+
+    /// The tabs are opened again on this computer with the commands that ran in them. One that ran
+    /// in the shell of another computer is none of those.
+    #[test]
+    fn what_runs_in_a_far_shell_is_not_told_as_a_command_of_this_computer() {
+        App::test((), |mut app| async move {
+            initialize_app(&mut app);
+            let workspace = mock_workspace(&mut app);
+            let terminal = workspace.update(&mut app, |workspace, ctx| {
+                workspace.add_terminal_tab(false, ctx);
+                let pane_group = workspace.tabs[1].pane_group.clone();
+                let pane_id = pane_group.as_ref(ctx).focused_pane_id(ctx);
+                let terminal = pane_group
+                    .as_ref(ctx)
+                    .terminal_view_from_pane_id(pane_id, ctx)
+                    .expect("a terminal");
+                terminal
+                    .as_ref(ctx)
+                    .model
+                    .lock()
+                    .simulate_long_running_block("sleep 600", "");
+                terminal
+            });
+            // What is told of it when the prompt before it was the one of this shell.
+            let told = |shell: SessionInfo, app: &mut App| {
+                let id = shell.session_id;
+                terminal.update(app, |terminal, ctx| {
+                    terminal.sessions_model().update(ctx, |sessions, _| {
+                        sessions.register_session_for_test(shell);
+                    });
+                    terminal.model_event_dispatcher().update(ctx, |_, ctx| {
+                        ctx.emit(ModelEvent::BlockMetadataReceived(
+                            BlockMetadataReceivedEvent {
+                                block_metadata: BlockMetadata::new(Some(id), None),
+                                block_index: BlockIndex::zero(),
+                                is_after_in_band_command: true,
+                                is_done_bootstrapping: true,
+                            },
+                        ));
+                    });
+                });
+                workspace.read(app, |workspace, ctx| {
+                    assert_eq!(terminal.as_ref(ctx).active_block_session_id(), Some(id));
+                    let state = workspace_state(workspace, ctx);
+                    let pane = &state["tabs"][1]["panes"][0];
+                    assert_eq!(pane["busy"], true);
+                    pane["running_command"].as_str().map(str::to_owned)
+                })
+            };
+            let shell = |id: u64| SessionInfo::new_for_test().with_id(id);
+            let of_another_name =
+                |id: u64| shell(id).with_session_type(BootstrapSessionType::WarpifiedRemote);
+            let command = Some("sleep 600".to_owned());
+
+            assert_eq!(told(shell(1), &mut app), command);
+            // Reached over ssh, by the app's own way of doing that.
+            let over_ssh = shell(2).with_ssh_socket_path(PathBuf::from("/tmp/fern"));
+            assert_eq!(told(over_ssh, &mut app), None);
+            // Reached from the pane's own shell in any other way.
+            let mut below = of_another_name(3);
+            below.subshell_info = Some(SubshellInitializationInfo {
+                spawning_command: "ssh fern".to_owned(),
+                was_triggered_by_rc_file_snippet: true,
+                env_var_collection_name: None,
+                ssh_connection_info: None,
+            });
+            assert_eq!(told(below, &mut app), None);
+            // This computer had got another name just then: the shell is its own all the same.
+            assert_eq!(told(of_another_name(4), &mut app), command);
+        });
+    }
 }

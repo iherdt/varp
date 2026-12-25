@@ -19,11 +19,19 @@ pub type EntityIdMap<V> = FxHashMap<EntityId, V>;
 /// A hash set of [`EntityId`]s.
 pub type EntityIdSet = FxHashSet<EntityId>;
 
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
 impl EntityId {
+    /// Varp: every id made from now on is this one or a later one. A phone knows a tab by its id
+    /// and may still name it after the app was started again: counted from 0 each time, the old
+    /// number belonged to another tab then.
+    pub fn begin_at(first: usize) {
+        NEXT_ID.fetch_max(first, Ordering::Relaxed);
+    }
+
     /// Constructs a new globally-unique entity ID.
     #[allow(clippy::new_without_default)]
     pub fn new() -> EntityId {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let raw = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         EntityId(raw)
     }

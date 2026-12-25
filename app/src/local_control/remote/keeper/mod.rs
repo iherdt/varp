@@ -25,6 +25,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use self::system::{Ask, Here, Open, Process, System};
 use super::sessions::{self, Processes, Record};
@@ -189,6 +190,11 @@ pub(super) fn title_on(way: &Way) -> Option<&str> {
 
 /// Keepers inside each other are followed this far.
 const DEEPEST: usize = 4;
+
+/// For this long the sessions that a server has are not asked for again, also in the looks after
+/// this one: they hardly change, looks are made every few seconds, and every server there is
+/// would be asked each time.
+const SESSIONS_STAND_FOR: Duration = Duration::from_secs(15);
 
 /// What runs below a process on one terminal.
 #[derive(Debug)]
@@ -397,6 +403,12 @@ impl Look {
         let answer = self.system.ask(&ask);
         self.answers.borrow_mut().insert(ask, answer.clone());
         answer
+    }
+
+    /// As [`Self::ask`], for a list of sessions: see [`SESSIONS_STAND_FOR`].
+    fn ask_now_and_then(&self, ask: Ask) -> Option<String> {
+        let said = self.system.said(&ask, SESSIONS_STAND_FOR);
+        said.or_else(|| self.ask(ask))
     }
 
     fn open_files(&self, pid: u32) -> Arc<Vec<Open>> {

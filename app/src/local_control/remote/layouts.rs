@@ -143,7 +143,7 @@ fn launch_config_from_args_in(args: &Value, home: &Path) -> Result<LaunchConfig,
     for tab in tabs {
         let command = text(tab, "command");
         if let Some(command) = &command {
-            if command.len() > MAX_LAYOUT_COMMAND || command.chars().any(char::is_control) {
+            if !opens_with(command) {
                 return Err("a command is too long or has control characters".to_owned());
             }
         }
@@ -178,6 +178,11 @@ fn launch_config_from_args_in(args: &Value, home: &Path) -> Result<LaunchConfig,
             tab_groups,
         }],
     })
+}
+
+/// Whether a tab can be opened with this command: one line, and not too long.
+fn opens_with(command: &str) -> bool {
+    command.len() <= MAX_LAYOUT_COMMAND && !command.chars().any(char::is_control)
 }
 
 /// Where a tab from another Mac opens here: its folder when this Mac has it, else the same
@@ -260,8 +265,10 @@ pub(crate) fn open_in_new_window(
 /// A window's tabs as `layout.open` arguments, from the window's state as the phone sees it
 /// (`state::workspace_state`): per tab its given name, color, group, the folder of its
 /// focused terminal pane and the command running there. A tab at its prompt opens at its
-/// prompt; a command with a hidden secret is left out. Also how many tabs there are, and in
-/// how many a program runs.
+/// prompt; a command with a hidden secret is left out, and one no tab can be opened with
+/// (`opens_with`), such as a loop typed in several lines: one such tab must not keep all the
+/// others of its window from being opened. Also how many tabs there are, and in how many a
+/// program runs.
 pub(crate) fn args_from_window_state(window: &Value, name: &str) -> (Value, usize, usize) {
     let empty = Vec::new();
     let all_groups = window["groups"].as_array().unwrap_or(&empty);
@@ -303,7 +310,8 @@ pub(crate) fn args_from_window_state(window: &Value, name: &str) -> (Value, usiz
             running += 1;
         }
         if pane["running_command_secret"].as_bool() != Some(true) {
-            if let Some(command) = pane["running_command"].as_str() {
+            let command = pane["running_command"].as_str();
+            if let Some(command) = command.filter(|command| opens_with(command)) {
                 value["command"] = json!(command);
             }
         }

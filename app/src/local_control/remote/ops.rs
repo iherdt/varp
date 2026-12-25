@@ -96,6 +96,7 @@ pub(super) fn handle(
     let args = &request.args;
     match request.op.as_str() {
         "hello" => Ok(hello()),
+        // The connection answers it itself (`handle_request`), to know what the client was told.
         "state" => Ok(state::app_state(ctx)),
         "control" => control(bridge, args, ctx),
         "pane.write" => pane_write(args, ctx),
@@ -726,7 +727,8 @@ pub(super) fn find_tab(
             return Ok((workspace, index));
         }
     }
-    Err(OpError::not_found(format!("no tab with id {tab_id:?}")))
+    // Words for a person: a phone that names a tab of before a restart shows them.
+    Err(OpError::not_found("that tab is not open any more"))
 }
 
 pub(super) fn find_group(

@@ -149,7 +149,14 @@ pub(super) async fn op(op: &str, args: &Value, phone: Option<&str>) -> OpResult 
                 Some(true) => true,
                 _ => shows(session).await,
             };
-            activity::op(args, now(), here, phone).map_err(OpError::bad_request)
+            // Not on this thread, which serves all phones: the activities are held while a look
+            // reads a whole conversation for the first time, and a long one takes it seconds.
+            let (args, phone) = (args.clone(), phone.map(str::to_owned));
+            let take = move || activity::op(&args, now(), here, phone.as_deref());
+            tokio::task::spawn_blocking(take)
+                .await
+                .map_err(|_| OpError::new("unavailable", "the activity was not taken"))?
+                .map_err(OpError::bad_request)
         }
         "push.seen" => {
             let device = device_of(args)?;

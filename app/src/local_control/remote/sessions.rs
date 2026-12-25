@@ -418,7 +418,30 @@ fn look_at(pid: u32, what: sysinfo::ProcessRefreshKind) -> sysinfo::System {
     system
 }
 
+/// When a process was started, in milliseconds since 1970. Asked for this one process: `sysinfo`
+/// goes through the list of all of them first, and a look asks some fifty times.
+#[cfg(target_os = "macos")]
+pub(super) fn started(pid: u32) -> Option<u64> {
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: zeros are a value of what is asked for, which is as large as is said and written to
+    // only during the call.
+    let (got, said) = unsafe {
+        let mut said: libc::proc_bsdinfo = std::mem::zeroed();
+        let to = (&raw mut said).cast();
+        let got = libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, to, size);
+        (got, said)
+    };
+    if got == size {
+        return Some(said.pbi_start_tvsec * 1000);
+    }
+    // The process of another user, as that of an agent started with `sudo`: the system says no
+    // more of it than that it is there. It has not ended, so this is 0, as `sysinfo` has it.
+    let is_there = std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    is_there.then_some(0)
+}
+
 /// When a process was started, in milliseconds since 1970.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn started(pid: u32) -> Option<u64> {
     let system = look_at(pid, sysinfo::ProcessRefreshKind::nothing());
     Some(system.process(sysinfo::Pid::from_u32(pid))?.start_time() * 1000)
@@ -591,6 +614,25 @@ mod tests {
         // it is not.
         let later = still_runs(me, began + 3_600_000, name.as_deref());
         assert_eq!(later, !START_IS_KEPT);
+    }
+
+    /// Asked for one process alone, macOS says of it what `sysinfo` says.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn when_a_process_was_started() {
+        let me = std::process::id();
+        let (_, began) = folder_and_start(me).expect("this process runs");
+        assert_eq!(started(me), Some(began));
+        // The first process of all is another user's: it runs, whatever else is said of it.
+        assert!(started(1).is_some());
+        // A number that no process has, and that of one that has ended.
+        assert_eq!(started(4_000_000), None);
+        let mut ended = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        ended.wait().unwrap();
+        assert_eq!(started(ended.id()), None);
     }
 
     /// Where the time a process began is worked out from the clock as it is now, a clock that
