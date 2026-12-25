@@ -52,7 +52,7 @@ Not a second terminal, and not a picture of your screen: the very same tabs and 
   <img src="readme/varp-phone.png" width="100%" alt="Varp for iPhone. Agents you can talk to: a coding agent in a tab reads as a chat, with its questions as choices you tap. Every session, one list. A nudge when you are needed: notifications and a Live Activity that travel sealed. Say it, hear it back. Show it what you see: photos and videos in a message. The keys your phone forgot. Favorites and search. Answer from the Lock Screen, and three Home Screen widgets. All your computers, one app.">
 </p>
 
-Varp for iPhone is in testing and pairs with Varp for Mac today. It is not on the App Store yet. Varp for Android follows. More about [conversations](https://getvarp.app/docs/phone/conversations/) and [widgets](https://getvarp.app/docs/phone/widgets/) is in the docs.
+Varp for iPhone and iPad is coming to the App Store and pairs with Varp for Mac today. Varp for Android follows. More about [conversations](https://getvarp.app/docs/phone/conversations/) and [widgets](https://getvarp.app/docs/phone/widgets/) is in the docs.
 
 ## First, a seriously good terminal.
 
@@ -111,7 +111,7 @@ A computer with Varp and a phone that can reach that computer: on the same netwo
 <details>
 <summary><b>When can I get the phone app?</b></summary>
 
-Varp for iPhone is in testing on real devices and is not on the App Store yet. It runs on iPhone and iPad with iOS 17 or later. Varp for Android follows the iPhone app.
+Varp for iPhone and iPad is coming to the App Store: US$9.99 once, with no subscription. It needs iOS or iPadOS 17 or later. Varp for Android follows it.
 </details>
 
 <details>
