@@ -22,7 +22,12 @@ pub use async_tungstenite::tungstenite::Message;
 pub struct WebSocket(WebSocketStream<ClientStream<TcpStream>>);
 
 static CLIENT_CONFIG: std::sync::LazyLock<Result<Arc<rustls::ClientConfig>, rustls::Error>> =
-    std::sync::LazyLock::new(|| Ok(Arc::new(rustls::ClientConfig::with_platform_verifier()?)));
+    std::sync::LazyLock::new(|| {
+        // Varp: "Connect from anywhere" (iroh) brings a second provider of encryption into the build,
+        // and with two of them rustls chooses none and panics here. The one from before is named.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        Ok(Arc::new(rustls::ClientConfig::with_platform_verifier()?))
+    });
 
 /// Connects to a WebSocket address (optionally secured by TLS).
 ///
