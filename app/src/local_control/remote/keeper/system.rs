@@ -72,6 +72,9 @@ pub(super) trait System: Send {
     fn variable(&self, pid: u32, name: &str) -> Option<String>;
     /// What a tool answers. `None` when it fails or does not answer.
     fn ask(&self, ask: &Ask) -> Option<String>;
+    /// What it answered to that question last, in this look or an earlier one, when that is less
+    /// than `within` ago.
+    fn said(&self, ask: &Ask, within: Duration) -> Option<String>;
 }
 
 /// Where package managers and the system put programs. An app does not have the person's own
@@ -267,6 +270,13 @@ impl System for Here {
                 said_last()
             }
         }
+    }
+
+    fn said(&self, ask: &Ask, within: Duration) -> Option<String> {
+        let said = locked(&SAID);
+        let mut said = said.iter();
+        let last = said.find(|(asked, at, _)| asked == ask && at.elapsed() < within);
+        last.map(|(_, _, answer)| answer.clone())
     }
 }
 

@@ -309,6 +309,8 @@ pub(super) fn route_set(args: &serde_json::Value, phone: Option<&str>) -> Result
         turn_route(true)?;
     } else {
         store::set_route_enabled(&folder, false)?;
+        // The service still has to hear of it, also when Varp ends before that moment is over.
+        store::set_route_off_untold(&folder, true);
         match runtime() {
             Some((runtime, _)) => {
                 let folder = folder.clone();

@@ -17,7 +17,7 @@ use crate::util::git::{
 };
 
 const PR_INFO_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-const GITHUB_INFO_PERIODIC_REFRESH: Duration = Duration::from_secs(60);
+const GITHUB_INFO_PERIODIC_REFRESH: Duration = Duration::from_secs(30 * 60); // Fork (Varp): 60 s upstream
 const REPOSITORY_INFO_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Per-repository model that owns the GitHub-sourced metadata lifecycle for a
