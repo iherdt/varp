@@ -139,7 +139,7 @@ fn a_tmux_client_shows_the_pane_its_terminal_is_on() {
            30 1 Ss ?? tmux\n31 30 Ss ttys002 zsh\n33 31 S+ ttys002 agent\n32 30 Ss ttys003 zsh\n34 32 S+ ttys003 agent\n";
     let look = look(&listing, &system);
     assert_eq!(agent(&look), Some(33));
-    assert_eq!(kept(&look).unwrap().back, "tmux attach -t=one-1");
+    assert_eq!(kept(&look).unwrap().back, "tmux attach -d -t=one-1");
     assert_eq!(
         system.asked.lock().unwrap().len(),
         1,
@@ -284,7 +284,7 @@ fn a_window_of_screen_that_is_not_in_view_is_not_shown() {
     let kept = kept(&look).unwrap();
     assert_eq!(
         (kept.name.as_str(), kept.back.as_str()),
-        ("api", "screen -x 22.api")
+        ("api", "screen -d -r 22.api")
     );
 }
 
@@ -471,11 +471,11 @@ fn what_is_typed_to_come_back() {
         back: back.into(),
         server: Some(1),
     };
-    let tmux = kept("tmux", "tmux attach -t=x");
-    assert_eq!(way_back("tmux", &tmux), "tmux attach -t=x");
+    let tmux = kept("tmux", "tmux attach -d -t=x");
+    assert_eq!(way_back("tmux", &tmux), "tmux attach -d -t=x");
     assert_eq!(
         way_back("/opt/homebrew/bin/tmux new -s x", &tmux),
-        "tmux attach -t=x"
+        "tmux attach -d -t=x"
     );
     // What the person typed on purpose: taken over, looked at only, a command of their own.
     for own in [
@@ -486,14 +486,24 @@ fn what_is_typed_to_come_back() {
     ] {
         assert_eq!(way_back(own, &tmux), own);
     }
-    let screen = kept("screen", "screen -x 22.api");
+    let screen = kept("screen", "screen -d -r 22.api");
     assert_eq!(
         way_back("screen -S api claude --continue", &screen),
-        "screen -x 22.api"
+        "screen -d -r 22.api"
     );
     assert_eq!(
         way_back("screen -d -R -S api claude", &screen),
         "screen -d -R -S api claude"
+    );
+    // The line that Varp itself typed up to 1.0.15, and nothing that a person would.
+    assert_eq!(way_back("tmux attach -t=x", &tmux), "tmux attach -d -t=x");
+    assert_eq!(way_back("tmux attach -t x", &tmux), "tmux attach -t x");
+    assert_eq!(way_back("screen -x 22.api", &screen), "screen -d -r 22.api");
+    assert_eq!(way_back("screen -x api", &screen), "screen -x api");
+    let elsewhere = kept("screen", "SCREENDIR=/s screen -d -r 22.api");
+    assert_eq!(
+        way_back("SCREENDIR=/s screen -x 22.api", &elsewhere),
+        "SCREENDIR=/s screen -d -r 22.api"
     );
     // Without a name it would take whichever was used last.
     assert_eq!(way_back("tmux attach -r", &tmux), "tmux attach -t=x -r");
@@ -505,12 +515,15 @@ fn what_is_typed_to_come_back() {
     ] {
         let first = way_back(several, &tmux);
         assert_eq!(
-            first == "tmux attach -t=x",
+            first == "tmux attach -d -t=x",
             !several.contains("command"),
             "{several}"
         );
     }
-    assert_eq!(way_back("command tmux", &tmux), "command tmux attach -t=x");
+    assert_eq!(
+        way_back("command tmux", &tmux),
+        "command tmux attach -d -t=x"
+    );
     assert_eq!(
         way_back("work x || tail -f tmux", &tmux),
         "work x || tail -f tmux"
@@ -518,13 +531,13 @@ fn what_is_typed_to_come_back() {
     assert!(leads_elsewhere("tmux") && leads_elsewhere("screen -S api"));
     assert!(!leads_elsewhere("tmux attach -t x") && !leads_elsewhere("wk x"));
     // A value that is hidden is not typed with its asterisks.
-    assert_eq!(way_back("KEY=**** tmux", &tmux), "tmux attach -t=x");
+    assert_eq!(way_back("KEY=**** tmux", &tmux), "tmux attach -d -t=x");
     // A tmux that was started in a screen, for example: not this one's.
     assert_eq!(way_back("tmux", &screen), "tmux");
     // What stands in front of the program stays there.
     assert_eq!(
         way_back("LANG=C A_1=x/y tmux", &tmux),
-        "LANG=C A_1=x/y tmux attach -t=x"
+        "LANG=C A_1=x/y tmux attach -d -t=x"
     );
     assert_eq!(way_back("a-b=c tmux", &tmux), "a-b=c tmux");
     assert!(

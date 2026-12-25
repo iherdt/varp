@@ -82,7 +82,9 @@ impl Tmux {
             (false, true) => format!("-t={}", quoted(&format!("{session}:"))),
             (false, false) => format!("-t={}", quoted(session)),
         };
-        back.extend(["attach".to_owned(), target]);
+        // Whoever goes back into a session takes it along ("-d"). Two terminals in one session share
+        // its size, and it fits only one of them.
+        back.extend(["attach".to_owned(), "-d".to_owned(), target]);
         Kept {
             by: "tmux",
             name: session.to_owned(),
@@ -184,14 +186,15 @@ impl Keeper for Tmux {
         if !"attach-session".starts_with(command) {
             return None;
         }
-        // Without a name it takes the session that was used last.
+        // Without a name it takes the session that was used last. How it attaches is up to the
+        // person who typed it: a second one beside another terminal stays that.
         let options = match options_of_attach(options) {
             Ok(options) => options,
             Err(name) if names(name, kept) => return None,
-            Err(_) => String::new(),
+            Err(_) => return Some(kept.back.clone()),
         };
-        let words = [kept.back.as_str(), options.as_str()];
-        Some(words.join(" ").trim_end().to_owned())
+        let beside = kept.beside();
+        Some(format!("{beside} {options}").trim_end().to_owned())
     }
 
     fn can_be_left(&self) -> bool {
@@ -366,12 +369,12 @@ mod tests {
     #[test]
     fn a_session_by_its_name() {
         let back = |name: &str| Tmux::kept("tmux", &[], None, "$4", name).back;
-        assert_eq!(back("api"), "tmux attach -t=api");
-        assert_eq!(back("my work"), "tmux attach -t='my work'");
+        assert_eq!(back("api"), "tmux attach -d -t=api");
+        assert_eq!(back("my work"), "tmux attach -d -t='my work'");
         // A pane "ai" of a session "11x" would be looked for, and a window "b" of "a".
-        assert_eq!(back("11x.ai"), "tmux attach -t=11x.ai:");
-        assert_eq!(back("a:b"), "tmux attach -t '$4'");
-        assert_eq!(back("$5"), "tmux attach -t '$4'");
+        assert_eq!(back("11x.ai"), "tmux attach -d -t=11x.ai:");
+        assert_eq!(back("a:b"), "tmux attach -d -t '$4'");
+        assert_eq!(back("$5"), "tmux attach -d -t '$4'");
     }
 
     #[test]
@@ -391,7 +394,7 @@ mod tests {
         ] {
             assert_eq!(
                 instead(line).as_deref(),
-                Some("tmux attach -t=api"),
+                Some("tmux attach -d -t=api"),
                 "{line}"
             );
         }
@@ -409,7 +412,7 @@ mod tests {
         for line in ["tmux a -t web", "tmux new -A -s web", "tmux new ssh -A box"] {
             assert_eq!(
                 instead(line).as_deref(),
-                Some("tmux attach -t=api"),
+                Some("tmux attach -d -t=api"),
                 "{line}"
             );
         }

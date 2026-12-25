@@ -37,7 +37,8 @@ impl Session {
         Kept {
             by: "screen",
             name: name.to_owned(),
-            back: format!("{}{program} -x {}", self.in_front(), quoted(&self.whole)),
+            // Taken along from another terminal that still shows it ("-d"), as with tmux.
+            back: format!("{}{program} -d -r {}", self.in_front(), quoted(&self.whole)),
             server: Some(server),
         }
     }
@@ -124,14 +125,16 @@ impl Keeper for Screen {
         if attaches && (named || at < words.len()) {
             return None;
         }
-        // One that attaches takes the session that is free, and by now that may be another one.
-        // It is taken away from another terminal only where that was asked for.
-        Some(match attaches && takes_away {
-            true => {
+        // One that attaches takes the session that is free, and by now that may be another one. How
+        // it attaches is up to the person who typed it: a second one beside another terminal stays
+        // that.
+        Some(match (attaches, takes_away) {
+            (true, true) => {
                 let how = format!(" {} ", words.join(" "));
-                kept.back.replacen(" -x ", &how, 1)
+                kept.back.replacen(" -d -r ", &how, 1)
             }
-            false => kept.back.clone(),
+            (true, false) => kept.beside(),
+            (false, _) => kept.back.clone(),
         })
     }
 
@@ -501,14 +504,14 @@ mod tests {
         let kept = Kept {
             by: "screen",
             name: "api".to_owned(),
-            back: "SCREENDIR=/s screen -x 22.api".to_owned(),
+            back: "SCREENDIR=/s screen -d -r 22.api".to_owned(),
             server: Some(22),
         };
         let instead = |line: &str| {
             let words: Vec<&str> = line.split_whitespace().skip(1).collect();
             Screen.instead(&words, &kept)
         };
-        // Each of these makes another session the next time, or takes one that is free.
+        // Each of these makes another session the next time.
         for line in [
             "screen",
             "screen -S api",
@@ -516,13 +519,16 @@ mod tests {
             "screen -Sdraw",
             "screen -U -t x vim",
             "screen -c rc -S x",
-            "screen -r",
-            "screen -x",
         ] {
             assert_eq!(instead(line).as_ref(), Some(&kept.back), "{line}");
         }
+        // These take one that is free: this one is named, and how they attach stays.
         let taken = Some("SCREENDIR=/s screen -d -r 22.api");
         assert_eq!(instead("screen -d -r").as_deref(), taken);
+        for line in ["screen -r", "screen -x"] {
+            let beside = Some("SCREENDIR=/s screen -x 22.api");
+            assert_eq!(instead(line).as_deref(), beside, "{line}");
+        }
         for line in [
             "screen -x api",
             "screen -r 22.api",

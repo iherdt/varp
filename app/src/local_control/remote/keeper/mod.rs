@@ -44,6 +44,17 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
+    /// The way back that leaves another terminal in the session, where `back` takes it along: what
+    /// Varp typed up to 1.0.15.
+    pub fn beside(&self) -> String {
+        let (along, beside) = match self.by {
+            "tmux" => (" attach -d ", " attach "),
+            "screen" => (" -d -r ", " -x "),
+            _ => return self.back.clone(),
+        };
+        self.back.replacen(along, beside, 1)
+    }
+
     /// Two of one name are told apart by their servers. Claude Code's have a number of their own,
     /// which stands in the way back.
     pub fn id(&self) -> String {
@@ -683,6 +694,10 @@ fn only<T>(all: &[(T, Way)], named: &impl Fn(&T) -> bool) -> Option<usize> {
 /// What is typed to be in the session `kept` again, where `command` led into it. A command of
 /// somebody's own (`work api`), and one that names the session, is right as it is.
 pub(super) fn way_back(command: &str, kept: &Kept) -> String {
+    // The old line of Varp itself.
+    if command == kept.beside() {
+        return kept.back.clone();
+    }
     let words: Vec<&str> = command.split_whitespace().collect();
     let (values, words) = words.split_at(values_before(&words));
     let simple = !command.contains([';', '&', '|', '(', '`', '$', '<', '>', '\n']);
