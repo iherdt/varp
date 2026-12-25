@@ -66,7 +66,7 @@ use crate::server::team_scope::RequestTeamScope;
 use crate::settings::import::model::ImportedConfigModel;
 use crate::settings::{AISettings, AppEditorSettings, RightClickBehavior, WarpPromptSeparator};
 use crate::tab::NewSessionMenuItem;
-use crate::terminal::alt_screen::should_intercept_mouse;
+use crate::terminal::alt_screen::{should_intercept_mouse, should_intercept_scroll};
 use crate::terminal::block_list_element::{SnackbarPoint, SnackbarTranslationMode};
 use crate::terminal::block_list_viewport::{ClampingMode, ScrollLines};
 use crate::terminal::cli_agent_sessions::event::{
@@ -760,6 +760,27 @@ fn should_right_click_paste_true_only_without_shift_when_setting_enabled() {
                 !should_right_click_paste(true, ctx),
                 "Shift+right-click should always reveal the context menu, even with the setting enabled"
             );
+        });
+    })
+}
+
+/// A program that asked for the mouse without the SGR format, as one inside macOS's GNU screen
+/// looks from outside, gets the wheel, and only that: text is selected with the mouse as before.
+#[test]
+fn the_wheel_alone_goes_to_a_program_that_reads_the_old_mouse_format() {
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        let (_, terminal) = add_window_with_id_and_terminal(&mut app, None);
+        terminal.update(&mut app, |view, ctx| {
+            let mut model = view.model.lock();
+            model.simulate_long_running_block("screen", "output");
+            assert!(should_intercept_scroll(&model, ctx), "nobody asked");
+            model.set_mode(ansi::Mode::ReportMouseClicks);
+            assert!(!should_intercept_scroll(&model, ctx));
+            assert!(should_intercept_mouse(&model, false, ctx));
+            model.set_mode(ansi::Mode::SgrMouse);
+            assert!(!should_intercept_scroll(&model, ctx));
+            assert!(!should_intercept_mouse(&model, false, ctx));
         });
     })
 }

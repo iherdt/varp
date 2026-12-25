@@ -215,6 +215,61 @@ fn test_mouse_actions_to_escape_sequence() {
     validate_mouse_test_cases(test_cases, &terminal_model_mock);
 }
 
+/// A program that asked for the mouse and not for the SGR format, as one inside macOS's GNU screen
+/// looks from outside.
+#[test]
+fn the_wheel_goes_out_in_the_old_format_to_who_reads_only_that() {
+    let point = Point::new(3, 2);
+    for asked in [
+        TermMode::MOUSE_REPORT_CLICK,
+        TermMode::MOUSE_DRAG,
+        TermMode::MOUSE_MOTION,
+    ] {
+        let mut terminal_model = TerminalModelMock::new();
+        terminal_model.set_mode(asked);
+        assert!(wants_old_mouse_format(&terminal_model));
+        // Button 64 (up) and 65 (down), column 3 and row 4, each 32 further.
+        assert_eq!(
+            alt_screen_scroll_to_pty_bytes(1, point, true, &terminal_model),
+            Some(b"\x1b[M`#$".to_vec())
+        );
+        assert_eq!(
+            alt_screen_scroll_to_pty_bytes(-2, point, true, &terminal_model),
+            Some(b"\x1b[Ma#$\x1b[Ma#$".to_vec())
+        );
+        // With the new format asked for as well, it is that one.
+        terminal_model.set_mode(TermMode::SGR_MOUSE);
+        assert!(!wants_old_mouse_format(&terminal_model));
+        assert_eq!(
+            alt_screen_scroll_to_pty_bytes(1, point, true, &terminal_model),
+            Some(b"\x1b[<64;3;4M".to_vec())
+        );
+    }
+    // Nobody asked for the mouse at all.
+    assert!(!wants_old_mouse_format(&TerminalModelMock::new()));
+}
+
+#[test]
+fn a_place_too_far_out_for_the_old_format_is_the_last_there_is() {
+    let mut terminal_model = TerminalModelMock::new();
+    terminal_model.set_mode(TermMode::MOUSE_REPORT_CLICK);
+    assert_eq!(
+        alt_screen_scroll_to_pty_bytes(1, Point::new(3, 222), true, &terminal_model),
+        Some(vec![0x1b, b'[', b'M', b'`', 255, b'$'])
+    );
+    assert_eq!(
+        alt_screen_scroll_to_pty_bytes(1, Point::new(3, 400), true, &terminal_model),
+        Some(vec![0x1b, b'[', b'M', b'`', 255, b'$'])
+    );
+    // Mode 1005 has more places, each a character of UTF-8.
+    terminal_model.set_mode(TermMode::UTF8_MOUSE);
+    let wide = alt_screen_scroll_to_pty_bytes(1, Point::new(3, 400), true, &terminal_model);
+    assert_eq!(
+        wide.and_then(|bytes| String::from_utf8(bytes).ok()),
+        Some(format!("\x1b[M`{}$", char::from_u32(433).unwrap()))
+    );
+}
+
 #[test]
 fn test_alt_screen_scroll_to_pty_bytes() {
     let terminal_model = TerminalModelMock::new();

@@ -325,8 +325,42 @@ fn named_control_key_to_c0(key: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Whether a program asked for the mouse, but not for the SGR format (mode 1006): then it reads
+/// the format of before.
+///
+/// That is also what is seen of a program inside GNU screen as macOS has it (4.00.03): screen
+/// passes the request for the mouse on to the terminal, drops the one for the format, and hands
+/// reports in the old format through.
+pub fn wants_old_mouse_format<T: ModeProvider>(mode_provider: &T) -> bool {
+    !mode_provider.is_term_mode_set(TermMode::SGR_MOUSE)
+        && [
+            TermMode::MOUSE_REPORT_CLICK,
+            TermMode::MOUSE_DRAG,
+            TermMode::MOUSE_MOTION,
+        ]
+        .into_iter()
+        .any(|mode| mode_provider.is_term_mode_set(mode))
+}
+
+/// A mouse report in the format of before SGR: `ESC [ M`, then the button, the column and the row
+/// as a character each, counted from 1 and moved behind the control characters. A place too far
+/// out for one character is the last one there is. With `utf8` (mode 1005) there are more.
+fn old_mouse_report(button: u8, point: Point, utf8: bool) -> Vec<u8> {
+    let mut report = b"\x1b[M".to_vec();
+    report.push(32 + button);
+    for place in [point.col, point.row] {
+        if utf8 {
+            let place = char::from_u32((place + 33).min(2047) as u32).unwrap_or(' ');
+            report.extend(place.to_string().into_bytes());
+        } else {
+            report.push((place + 33).min(255) as u8);
+        }
+    }
+    report
+}
+
 impl<T: ModeProvider> ToEscapeSequence<T> for MouseState {
-    fn to_escape_sequence(&self, _mode_provider: &T) -> Option<Vec<u8>> {
+    fn to_escape_sequence(&self, mode_provider: &T) -> Option<Vec<u8>> {
         let action = match self.action() {
             MouseAction::Released => 'm',
             _ => 'M',
@@ -351,6 +385,12 @@ impl<T: ModeProvider> ToEscapeSequence<T> for MouseState {
         };
 
         let point = self.maybe_point()?;
+        // Of all mouse events only the wheel goes to a program that reads the old format
+        // (`should_intercept_scroll`).
+        if matches!(self.button(), MouseButton::Wheel) && wants_old_mouse_format(mode_provider) {
+            let utf8 = mode_provider.is_term_mode_set(TermMode::UTF8_MOUSE);
+            return Some(old_mouse_report(button, point, utf8).repeat(repeats));
+        }
         let msg = format!(
             "{}<{};{};{}{}",
             C1::to_utf8(C1::CSI),
