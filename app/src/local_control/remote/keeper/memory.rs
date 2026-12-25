@@ -331,7 +331,14 @@ pub(crate) fn somebody_is_in() -> bool {
 pub(crate) fn for_later(pane: &str, first: &str) -> Option<Value> {
     let panes = panes();
     let was = panes.was.get(pane)?;
-    let back = was.back();
+    // Two panes in one session are both in it again: neither takes it from the other.
+    let shares = |(id, other): (&String, &Was)| {
+        id != pane && other.now == Now::In && other.kept.id() == was.kept.id()
+    };
+    let back = match was.back() {
+        back if back == was.kept.back && panes.was.iter().any(shares) => was.kept.beside(),
+        back => back,
+    };
     (was.now != Now::Over && was.first == first && back != first).then(|| {
         json!({
             "back": back,
@@ -374,7 +381,7 @@ mod tests {
         Kept {
             by: "screen",
             name: name.to_owned(),
-            back: format!("screen -x 22.{name}"),
+            back: format!("screen -d -r 22.{name}"),
             server: Some(22),
         }
     }
@@ -412,7 +419,7 @@ mod tests {
     }
 
     const BEGUN: &str = "screen -S api";
-    const BACK: &str = "screen -x 22.api";
+    const BACK: &str = "screen -d -r 22.api";
 
     /// What is written down is one for the app: this is the only test that writes, one thing after
     /// the other.
@@ -490,7 +497,7 @@ mod tests {
         );
         assert_eq!(
             left("test-c", Some(&other)).unwrap().back,
-            "screen -x 22.web"
+            "screen -d -r 22.web"
         );
 
         // A tab with the name of a session, also when it was in it before something else ran.
@@ -545,5 +552,23 @@ mod tests {
                 .as_deref(),
             Some("screen -S old")
         );
+
+        // Two panes in one session, the second one on purpose: after a start both are in it again.
+        let own = "screen -x api";
+        write_down(
+            vec![
+                at("g", runs(BEGUN, Some(kept("api")), false)),
+                at("h", runs(own, Some(kept("api")), false)),
+            ],
+            there_is(&[]),
+        );
+        assert_eq!(
+            for_later("test-g", BEGUN).unwrap()["back"],
+            "screen -x 22.api"
+        );
+        assert!(for_later("test-h", own).is_none(), "as it was typed");
+        // Somebody who goes back into it by hand takes it along all the same.
+        let gone = last(BEGUN, Says::Left(Some("api".to_owned())));
+        assert_eq!(left("test-g", Some(&gone)).unwrap().back, BACK);
     }
 }
