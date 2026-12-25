@@ -155,6 +155,8 @@ impl SingletonEntity for RemoteBridgeServer {}
 
 impl RemoteBridgeServer {
     pub fn new(ctx: &mut ModelContext<Self>) -> Self {
+        // Before the first window is made, so that no tab has an id of an earlier run.
+        warpui::EntityId::begin_at(state::first_id(std::time::SystemTime::now()));
         let mut server = Self {
             runtime: None,
             socket_path: None,
@@ -363,8 +365,10 @@ const PUSH: &str = "push";
 /// How many requests of one client may be under way at a time besides the ones answered in
 /// line ([`later`]). With all of them under way the next such request waits, and with it
 /// everything the client sends after it: a client that asks without end, or does not take its
-/// answers, is not read from meanwhile.
-const UNDER_WAY_MOST: u32 = 8;
+/// answers, is not read from meanwhile. A tab that shows another machine takes four places when
+/// it is opened and left, each for as long as that machine is waited for: with few places two
+/// such tabs would hold up what is typed into any other.
+const UNDER_WAY_MOST: u32 = 32;
 
 /// How many requests of one client are read and wait for the one before them to be answered.
 const READ_AHEAD: usize = 32;
@@ -405,6 +409,8 @@ struct ConnectionTasks {
     /// The places for requests that are under way ([`UNDER_WAY_MOST`]).
     under_way: Arc<Semaphore>,
     watch: Option<tokio::task::JoinHandle<()>>,
+    /// The state as this client was told it last while nothing watched: a `watch` begins from it.
+    state_told: Option<String>,
     /// Panes this client asked to use its own size. They get their size back
     /// when the client says so or goes away.
     resized: HashMap<String, ops::PaneRef>,
@@ -426,6 +432,7 @@ impl Default for ConnectionTasks {
             started: Vec::new(),
             under_way: Arc::new(Semaphore::new(UNDER_WAY_MOST as usize)),
             watch: None,
+            state_told: None,
             resized: HashMap::new(),
             uploads: HashMap::new(),
             sessions: None,
@@ -518,6 +525,15 @@ impl ConnectionTasks {
     fn ends_with_the_client(&mut self, task: &tokio::task::JoinHandle<()>) {
         self.started.retain(|task| !task.is_finished());
         self.started.push(task.abort_handle());
+    }
+
+    /// Notes the answer to `state`, so that a `watch` that follows does not send the same once
+    /// more. Not while a watch runs: its events take the client further, and a later watch that
+    /// finds the tabs as they were in this answer would then say nothing.
+    fn tells_state(&mut self, state: &Value) {
+        if self.watch.is_none() {
+            self.state_told = Some(state.to_string());
+        }
     }
 }
 
@@ -1092,11 +1108,21 @@ async fn handle_request(
             }));
             Ok(json!({}))
         }
+        "state" => {
+            let state = spawner
+                .spawn(|_, ctx| state::app_state(ctx))
+                .await
+                .map_err(|_| OpError::new("app_closing", "Warp is shutting down"))?;
+            tasks.tells_state(&state);
+            Ok(state)
+        }
         "watch" => {
             if let Some(task) = tasks.watch.take() {
                 task.abort();
             }
-            tasks.watch = Some(tokio::spawn(watch_state(spawner.clone(), out_tx.clone())));
+            let told = tasks.state_told.take();
+            let watch = watch_state(spawner.clone(), out_tx.clone(), told);
+            tasks.watch = Some(tokio::spawn(watch));
             Ok(json!({ "interval_ms": WATCH_INTERVAL.as_millis() as u64 }))
         }
         "unwatch" => {
@@ -1112,13 +1138,17 @@ async fn handle_request(
     }
 }
 
-/// Sends the whole state whenever it differs from what was sent last.
+/// Sends the whole state whenever it differs from what the client was told last. `told` is what
+/// it has already, as the answer to `state`; without that it is sent the state at once.
 ///
 /// The workspace has no change event for its tab list, so this compares on a
 /// timer. Building the state is cheap next to rendering a frame, and it only
 /// runs while a client is watching.
-async fn watch_state(spawner: BridgeSpawner, out_tx: mpsc::Sender<String>) {
-    let mut last: Option<String> = None;
+async fn watch_state(
+    spawner: BridgeSpawner,
+    out_tx: mpsc::Sender<String>,
+    mut told: Option<String>,
+) {
     let mut interval = tokio::time::interval(WATCH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1126,16 +1156,24 @@ async fn watch_state(spawner: BridgeSpawner, out_tx: mpsc::Sender<String>) {
         let Ok(state) = spawner.spawn(|_, ctx| state::app_state(ctx)).await else {
             return;
         };
-        let text = state.to_string();
-        if last.as_deref() == Some(text.as_str()) {
+        let Some(line) = state_event(&mut told, &state) else {
             continue;
-        }
-        let line = format!(r#"{{"event":"state","data":{text}}}"#);
-        last = Some(text);
+        };
         if out_tx.send(line).await.is_err() {
             return;
         }
     }
+}
+
+/// The event with this state, for a client that was told `told` last. `None` when that is it.
+fn state_event(told: &mut Option<String>, state: &Value) -> Option<String> {
+    let text = state.to_string();
+    if told.as_deref() == Some(text.as_str()) {
+        return None;
+    }
+    let line = format!(r#"{{"event":"state","data":{text}}}"#);
+    *told = Some(text);
+    Some(line)
 }
 
 #[cfg(test)]
@@ -1188,6 +1226,36 @@ mod tests {
         }
         assert!(asked.recv().await.is_none());
         assert_eq!(reader.await.expect("it ended"), Ok(()));
+    }
+
+    /// A phone asks for the state and then watches: it is not sent the same a second time.
+    #[tokio::test]
+    async fn a_client_that_has_the_state_is_sent_it_again_when_it_changed() {
+        let before = json!({ "windows": ["FERN"] });
+        let now = json!({ "windows": ["PINE"] });
+        let mut tasks = ConnectionTasks::default();
+        tasks.tells_state(&before);
+        let mut told = tasks.state_told.take();
+        assert_eq!(state_event(&mut told, &before), None);
+        let line = state_event(&mut told, &now).expect("it changed");
+        let event: Value = serde_json::from_str(&line).expect("a line of JSON");
+        assert_eq!(event, json!({ "event": "state", "data": now }));
+        assert_eq!(state_event(&mut told, &now), None);
+        assert!(state_event(&mut told, &before).is_some());
+        // One that never asked is sent it at once.
+        assert!(state_event(&mut None, &now).is_some());
+
+        // Asked for while a watch runs (somebody pulls the list down): the events after it take
+        // the client further, so it does not count for the next watch.
+        tasks.watch = Some(tokio::spawn(std::future::pending::<()>()));
+        tasks.tells_state(&before);
+        assert_eq!(tasks.state_told, None);
+        // Nothing watches any more: the next answer counts again.
+        if let Some(watch) = tasks.watch.take() {
+            watch.abort();
+        }
+        tasks.tells_state(&now);
+        assert_eq!(tasks.state_told, Some(now.to_string()));
     }
 
     /// The size a pane has belongs to the client that asked for it last.

@@ -159,7 +159,8 @@ impl Keeper for Tmux {
     fn sessions(&self, server: u32, look: &Look) -> Vec<Kept> {
         let question = ["list-sessions", "-F", "#{session_id}\t#{session_name}"];
         let ask = Self::at(server, &question, look);
-        let names = ask.and_then(|ask| look.ask(ask)).unwrap_or_default();
+        let names = ask.and_then(|ask| look.ask_now_and_then(ask));
+        let names = names.unwrap_or_default();
         let program = called(server, "tmux", look);
         let leads = look.address_of(server).map(|socket| leads_to(&socket));
         let leads = leads.unwrap_or_default();

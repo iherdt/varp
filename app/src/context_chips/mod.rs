@@ -135,7 +135,7 @@ const TIME_REFRESH_CONFIG: RefreshConfig = RefreshConfig::Periodically {
 const GIT_REFRESH_CONFIG: RefreshConfig =
     // TODO: Should we watch .git/HEAD instead? Needs to be relative to the current Git repo.
     RefreshConfig::Periodically {
-        interval: Duration::from_secs(30),
+        interval: Duration::from_secs(30 * 60), // Fork (Varp): 30 s upstream, for every tab, also hidden ones
     };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

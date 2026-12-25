@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::system::{Ask, Open, Process, System};
+use super::system::{Ask, Here, Open, Process, System};
 use super::*;
 
 /// A computer as it was written down.
@@ -15,6 +15,19 @@ pub(super) struct Written {
     answers: Vec<(&'static str, Option<&'static str>, &'static str)>,
     names: Vec<&'static str>,
     asked: Arc<Mutex<Vec<Ask>>>,
+    /// How long ago that was.
+    since: Duration,
+}
+
+impl Written {
+    fn answer(&self, ask: &Ask) -> Option<String> {
+        let line = ask.args.join(" ");
+        let fits = |(words, from, _): &&(&str, Option<&str>, &str)| {
+            line.contains(words) && (from.is_none() || *from == ask.from.as_deref())
+        };
+        let known = self.answers.iter().find(fits);
+        known.map(|(_, _, answer)| (*answer).to_owned())
+    }
 }
 
 impl System for Written {
@@ -55,12 +68,11 @@ impl System for Written {
     }
     fn ask(&self, ask: &Ask) -> Option<String> {
         self.asked.lock().unwrap().push(ask.clone());
-        let line = ask.args.join(" ");
-        let fits = |(words, from, _): &&(&str, Option<&str>, &str)| {
-            line.contains(words) && (from.is_none() || *from == ask.from.as_deref())
-        };
-        let known = self.answers.iter().find(fits);
-        known.map(|(_, _, answer)| (*answer).to_owned())
+        self.answer(ask)
+    }
+    fn said(&self, ask: &Ask, within: Duration) -> Option<String> {
+        let before = self.asked.lock().unwrap().contains(ask);
+        (before && self.since < within).then(|| self.answer(ask))?
     }
 }
 
@@ -134,6 +146,73 @@ fn a_tmux_client_shows_the_pane_its_terminal_is_on() {
         "one question for all of them"
     );
     assert!(look.is_kept(34) && !look.is_kept(22));
+}
+
+/// What a pane shows is asked in every look. Which sessions there are hardly changes, and every
+/// server on the computer is asked for them: once for the looks of a while.
+#[test]
+fn the_sessions_there_are_are_asked_for_now_and_then() {
+    let bound = "/private/tmp/tmux-501/default".to_owned();
+    let system = Written {
+        args: vec![(21, "tmux attach -t FERN"), (30, "tmux")],
+        open: vec![(
+            30,
+            Open::Socket {
+                own: 9,
+                peer: 0,
+                bound,
+                there: String::new(),
+            },
+        )],
+        answers: vec![
+            (
+                "list-clients",
+                None,
+                "c\t/dev/ttys001\t31\t30\t$0\tFERN\t\np\t31\n",
+            ),
+            ("list-sessions", None, "$0\tFERN\n$1\tPINE\n"),
+        ],
+        ..Written::default()
+    };
+    let listing = TAB.to_owned() + "21 20 S+ ttys001 tmux\n30 1 Ss ?? tmux\n31 30 Ss ttys002 zsh\n";
+    // How often each question was asked, after one more look.
+    let asked = |system: &Written| {
+        let look = look(&listing, system);
+        let all: Vec<String> = look.sessions().into_iter().map(|kept| kept.name).collect();
+        assert_eq!(all, ["FERN", "PINE"]);
+        assert_eq!(kept(&look).unwrap().name, "FERN");
+        let asked = system.asked.lock().unwrap();
+        ["list-clients", "list-sessions"].map(|question| {
+            let is_it = |ask: &&Ask| ask.args.iter().any(|word| word == question);
+            asked.iter().filter(is_it).count()
+        })
+    };
+    assert_eq!(asked(&system), [1, 1]);
+    assert_eq!(asked(&system), [2, 1]);
+    let later = Written {
+        since: SESSIONS_STAND_FOR,
+        ..system.clone()
+    };
+    assert_eq!(asked(&later), [3, 2]);
+}
+
+/// An answer is there for the looks that come after it, for as long as they say.
+#[test]
+fn what_a_tool_answered_before() {
+    let ask = |word: &str| Ask {
+        whom: "the test of what a tool answered before".to_owned(),
+        program: PathBuf::from("/bin/echo"),
+        args: vec![word.to_owned()],
+        env: Vec::new(),
+        from: None,
+    };
+    let (fern, pine) = (ask("FERN"), ask("PINE"));
+    let minute = Duration::from_secs(60);
+    assert_eq!(Here.said(&fern, minute), None);
+    assert_eq!(Here.ask(&fern).as_deref(), Some("FERN\n"));
+    assert_eq!(Here.said(&fern, minute).as_deref(), Some("FERN\n"));
+    assert_eq!(Here.said(&fern, Duration::ZERO), None);
+    assert_eq!(Here.said(&pine, minute), None);
 }
 
 #[test]

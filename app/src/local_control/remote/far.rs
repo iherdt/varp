@@ -161,6 +161,8 @@ const INSTALLED: &str = "==claude==";
 
 /// Every record of a running session, one per line, then the ids of the
 /// running processes. (No single quote in here: it is sent inside a pair.)
+/// Claude Code writes no line end after a record: `grep` puts one there, and it is one
+/// process for however many records there are.
 /// First the version of Claude Code installed there: its native installer links
 /// `claude` to a file named by the version.
 ///
@@ -171,7 +173,7 @@ const INSTALLED: &str = "==claude==";
 /// a session that runs in a tmux there (`Record::on_client`). A server is asked with its
 /// socket named, never by what the environment says, and is given two seconds: one that
 /// hangs must not keep the list from coming.
-const LIST: &str = r##"echo "==claude==$(readlink "$HOME/.local/bin/claude" 2>/dev/null)"; for f in "$HOME"/.claude/sessions/*.json; do [ -f "$f" ] && cat "$f" && echo; done; echo ==running==; ps -axo pid=; echo ==tmux==; m=; for p in tmux /opt/homebrew/bin/tmux /usr/local/bin/tmux; do command -v "$p" >/dev/null 2>&1 && m=$p && break; done; d="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; [ -n "$m" ] && for x in $(ls "$d" 2>/dev/null); do [ -S "$d/$x" ] || continue; echo ==server==; "$m" -S "$d/$x" list-clients -F "c #{window_id}.#{pane_id}" ";" list-panes -a -F "p #{window_id}.#{pane_id}" </dev/null 2>/dev/null & y=$!; ( sleep 2; kill $y ) </dev/null >/dev/null 2>&1 & z=$!; wait $y 2>/dev/null; kill $z 2>/dev/null; wait $z 2>/dev/null; done; echo ==tmux-end=="##;
+const LIST: &str = r##"echo "==claude==$(readlink "$HOME/.local/bin/claude" 2>/dev/null)"; grep -ah "" "$HOME"/.claude/sessions/*.json 2>/dev/null; echo ==running==; ps -axo pid=; echo ==tmux==; m=; for p in tmux /opt/homebrew/bin/tmux /usr/local/bin/tmux; do command -v "$p" >/dev/null 2>&1 && m=$p && break; done; d="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"; [ -n "$m" ] && for x in $(ls "$d" 2>/dev/null); do [ -S "$d/$x" ] || continue; echo ==server==; "$m" -S "$d/$x" list-clients -F "c #{window_id}.#{pane_id}" ";" list-panes -a -F "p #{window_id}.#{pane_id}" </dev/null 2>/dev/null & y=$!; ( sleep 2; kill $y ) </dev/null >/dev/null 2>&1 & z=$!; wait $y 2>/dev/null; kill $z 2>/dev/null; wait $z 2>/dev/null; done; echo ==tmux-end=="##;
 
 /// Around what the tmux servers of a far machine say in the answer to [`LIST`], and in front
 /// of what each of them says.
@@ -849,6 +851,11 @@ const SESSIONS_FRESH: Duration = Duration::from_secs(4);
 /// new attempt with every look.
 const SESSIONS_AWAY: Duration = Duration::from_secs(30);
 
+/// How long it is kept in mind that a far machine did not answer. Whoever looks
+/// again within that time does not wait for it: it is asked again meanwhile,
+/// once for all who look, when [`SESSIONS_AWAY`] is over.
+const SESSIONS_AWAY_KNOWN: Duration = Duration::from_secs(120);
+
 /// How long a list that is no longer fresh still answers, while a newer one
 /// is asked for meanwhile: looks that come every few seconds (the phone's list
 /// of tabs, the push watcher) never wait for the far machine. A look after a
@@ -863,8 +870,18 @@ static KNOWN_SESSIONS: Mutex<KnownSessions> = Mutex::new(Vec::new());
 /// The sessions that run on the far machine. `None` when it does not answer.
 /// Asked once for many panes, and again at the earliest after
 /// [`SESSIONS_FRESH`]: then the list before answers, up to [`SESSIONS_STALE`],
-/// while a thread asks for the new one.
+/// while a thread asks for the new one. That the machine does not answer is
+/// known in the same way, for [`SESSIONS_AWAY_KNOWN`]: only the first look
+/// after a pause waits for it.
 pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
+    sessions_by(route, list_sessions)
+}
+
+/// As [`sessions`], with what asks the machine.
+fn sessions_by(
+    route: &Route,
+    ask: impl FnOnce(&Route) -> Option<Vec<Record>> + Send + 'static,
+) -> Option<Vec<Record>> {
     if let Ok(mut known) = KNOWN_SESSIONS.lock() {
         known.retain(|(_, at, records, asking)| {
             *asking
@@ -872,12 +889,12 @@ pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
                     < if records.is_some() {
                         SESSIONS_STALE
                     } else {
-                        SESSIONS_AWAY
+                        SESSIONS_AWAY_KNOWN
                     }
         });
         if let Some(entry) = known.iter_mut().find(|(at, _, _, _)| at == route) {
             let stale = entry.1.elapsed() >= fresh_for(entry.2.is_some());
-            if stale && !entry.3 && entry.2.is_some() {
+            if stale && !entry.3 {
                 entry.3 = true;
                 let route = route.clone();
                 let refresh = std::thread::Builder::new()
@@ -886,7 +903,7 @@ pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
                         // Whatever happens in here, the route is not left marked as
                         // being asked for: the next look asks again.
                         let _done = Asked(route.clone());
-                        let records = list_sessions(&route);
+                        let records = ask(&route);
                         if let Ok(mut known) = KNOWN_SESSIONS.lock() {
                             known.retain(|(at, _, _, _)| *at != route);
                             known.push((route, Instant::now(), records, false));
@@ -896,12 +913,10 @@ pub(super) fn sessions(route: &Route) -> Option<Vec<Record>> {
                     entry.3 = false;
                 }
             }
-            if !stale || entry.2.is_some() {
-                return entry.2.clone();
-            }
+            return entry.2.clone();
         }
     }
-    let records = list_sessions(route);
+    let records = ask(route);
     if let Ok(mut known) = KNOWN_SESSIONS.lock() {
         known.retain(|(at, _, _, _)| at != route);
         known.push((route.clone(), Instant::now(), records.clone(), false));
@@ -964,8 +979,19 @@ fn named_found(printed: &str) -> Option<Vec<(String, u64)>> {
 
 /// The conversations kept on the far machine that carry a name, and when each
 /// session last did something. `None` when the machine does not answer. Asked
-/// again at the earliest after [`NAMED_FRESH`].
-pub(super) fn named(route: &Route) -> Option<Vec<(String, u64)>> {
+/// again at the earliest after [`NAMED_FRESH`], and only when the machine
+/// `answers`: one that has just not given its list of sessions would be waited
+/// for a second time. What it said before is given all the same.
+pub(super) fn named(route: &Route, answers: bool) -> Option<Vec<(String, u64)>> {
+    named_by(route, answers, list_named)
+}
+
+/// As [`named`], with what asks the machine.
+fn named_by(
+    route: &Route,
+    answers: bool,
+    ask: impl FnOnce(&Route) -> Option<Vec<(String, u64)>>,
+) -> Option<Vec<(String, u64)>> {
     type Known = Vec<(Route, Instant, Option<Vec<(String, u64)>>)>;
     static KNOWN: Mutex<Known> = Mutex::new(Vec::new());
     if let Ok(mut known) = KNOWN.lock() {
@@ -981,15 +1007,22 @@ pub(super) fn named(route: &Route) -> Option<Vec<(String, u64)>> {
             return found.clone();
         }
     }
-    let found = reach(route, false, |options, timeout| {
-        printed(ssh_with(route, NAMED, options), timeout.max(NAMED_TIMEOUT)).ok_or(Missing::Machine)
-    })
-    .ok()
-    .and_then(|printed| named_found(&printed));
+    if !answers {
+        return None;
+    }
+    let found = ask(route);
     if let Ok(mut known) = KNOWN.lock() {
         known.push((route.clone(), Instant::now(), found.clone()));
     }
     found
+}
+
+fn list_named(route: &Route) -> Option<Vec<(String, u64)>> {
+    reach(route, false, |options, timeout| {
+        printed(ssh_with(route, NAMED, options), timeout.max(NAMED_TIMEOUT)).ok_or(Missing::Machine)
+    })
+    .ok()
+    .and_then(|printed| named_found(&printed))
 }
 
 /// How long an answer about a far machine's sessions stands: its list for
@@ -1485,6 +1518,70 @@ mod tests {
         assert_eq!(named_found("==file==\n\"customTitle\":\"ASPEN\"\n"), None);
         assert_eq!(named_found("==named==\n"), Some(Vec::new()));
         assert!(!NAMED.contains('\''));
+    }
+
+    /// A machine that is known to be away holds nobody up: who looks hears at once that it does
+    /// not answer, and it is asked again meanwhile, once for all of them.
+    #[test]
+    fn a_machine_that_is_away_is_asked_again_while_nobody_waits() {
+        use std::sync::{Arc, mpsc};
+
+        let route = Route(vec!["fern.invalid".to_owned()]);
+        // It was asked so many seconds ago, and did not answer.
+        let away_for = |seconds: u64| {
+            let since = Instant::now().checked_sub(Duration::from_secs(seconds));
+            let mut known = KNOWN_SESSIONS.lock().unwrap();
+            known.retain(|(at, _, _, _)| *at != route);
+            known.push((route.clone(), since.unwrap(), None, false));
+        };
+        let asked = Arc::new(AtomicU64::new(0));
+        let (let_go, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        // By now it would answer, as soon as it is let go.
+        let look = || {
+            let (asked, held) = (asked.clone(), held.clone());
+            sessions_by(&route, move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                Some(Vec::new())
+            })
+        };
+
+        // It is left alone for a while.
+        away_for(5);
+        assert_eq!(look(), None);
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+        // Then it is asked, and nobody waits for that.
+        away_for(31);
+        assert_eq!(look(), None);
+        assert_eq!(look(), None);
+        let_go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while look().is_none() {
+            assert!(Instant::now() < deadline, "its answer did not come");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        // Nobody has looked for longer than that is kept in mind: the first who does waits.
+        away_for(121);
+        let_go.send(()).unwrap();
+        assert_eq!(look(), Some(Vec::new()));
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        let mut known = KNOWN_SESSIONS.lock().unwrap();
+        known.retain(|(at, _, _, _)| *at != route);
+    }
+
+    /// The names are asked for over the same road, which leads nowhere just then.
+    #[test]
+    fn a_machine_that_did_not_give_its_list_is_not_asked_for_names() {
+        let route = Route(vec!["pine.invalid".to_owned()]);
+        let names = Some(vec![("PINE".to_owned(), 1_797_418_800_000)]);
+        let said = names.clone();
+        assert_eq!(named_by(&route, false, |_| unreachable!("asked")), None);
+        assert_eq!(named_by(&route, true, |_| said), names);
+        // What it said is known from then on, whether it answers or not.
+        assert_eq!(named_by(&route, false, |_| unreachable!("asked")), names);
+        assert_eq!(named_by(&route, true, |_| unreachable!("asked")), names);
     }
 
     fn route_of(words: &[&str]) -> Option<Route> {
@@ -2336,6 +2433,16 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Two records as Claude Code writes them, without a line end.
+        let sessions = home.join(".claude").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let folders = [("FERN", "/home/me/my code"), ("PINE", "/home/me/a\\b")];
+        for (name, cwd) in folders {
+            let pid = std::process::id();
+            let record =
+                serde_json::json!({"pid": pid, "sessionId": name, "name": name, "cwd": cwd});
+            std::fs::write(sessions.join(format!("{name}.json")), record.to_string()).unwrap();
+        }
         let mut call = Command::new("/bin/sh");
         call.args(["-c", LIST])
             .env("HOME", &home)
@@ -2345,6 +2452,12 @@ mod tests {
             .stdin(Stdio::null())
             .stderr(Stdio::null());
         let listing = printed(call, Duration::from_secs(10)).expect("the list");
+        let found = running(&listing);
+        let found: Vec<(&str, &str)> = found
+            .iter()
+            .map(|record| (record.name.as_str(), record.cwd.as_str()))
+            .collect();
+        assert_eq!(found, folders);
         let (_, said) = listing.split_once(TMUX_SAYS).expect("what tmux says");
         let servers = tmux_servers(said).expect("all of it");
         assert_eq!(servers.len(), 1);
@@ -2352,18 +2465,20 @@ mod tests {
         assert_eq!(on_client("PINE:@2.%4", &servers), Some(false));
         assert_eq!(on_client("MAPLE:@9.%9", &servers), None);
 
-        // No socket there: nothing is asked, and the answer is whole all the same.
+        // No socket there: nothing is asked, and the answer is whole all the same. So it is
+        // where no session has ever run.
         let empty = home.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         let mut call = Command::new("/bin/sh");
         call.args(["-c", LIST])
-            .env("HOME", &home)
+            .env("HOME", &empty)
             .env("TMUX_TMPDIR", &empty)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env_remove("TMUX")
             .stdin(Stdio::null())
             .stderr(Stdio::null());
         let listing = printed(call, Duration::from_secs(10)).expect("the list");
+        assert!(running(&listing).is_empty());
         let (_, said) = listing.split_once(TMUX_SAYS).expect("what tmux says");
         assert_eq!(tmux_servers(said).map(|servers| servers.len()), Some(0));
         let _ = std::fs::remove_dir_all(&home);
