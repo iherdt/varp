@@ -253,6 +253,11 @@ pub(crate) fn plugin_manager_for_with_shell(
     shell_type: Option<ShellType>,
     path_env_var: Option<String>,
 ) -> Option<Box<dyn CliAgentPluginManager>> {
+    // The plugins are Warp's, installed from Warp's repositories: not offered or installed by a
+    // build without Warp's servers (Varp). One that a person has installed still reports.
+    if !warp_core::channel::ChannelState::has_warp_server() {
+        return None;
+    }
     match agent {
         CLIAgent::Claude => Some(Box::new(ClaudeCodePluginManager::new(
             shell_path,
