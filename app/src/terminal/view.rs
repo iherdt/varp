@@ -10144,8 +10144,8 @@ impl TerminalView {
         true
     }
 
-    /// Forwards wheel movement on the alt screen to the PTY, as SGR mouse
-    /// reports when the app requested them and arrow keys otherwise.
+    /// Forwards wheel movement on the alt screen to the PTY, as mouse reports
+    /// when the app asked for the mouse and arrow keys otherwise.
     fn alt_scroll(&mut self, lines_to_scroll: i32, point: Point, ctx: &mut ViewContext<Self>) {
         let report_mouse = !should_intercept_scroll(&self.model.lock(), ctx);
         if !report_mouse {
