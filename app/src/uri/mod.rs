@@ -135,6 +135,13 @@ impl FromStr for UriHost {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
+        // Varp: any app and any web page can open a link. Only those are followed that open
+        // something of this app; the others belong to Warp's account, cloud and agent.
+        if !warp_core::channel::ChannelState::has_warp_server()
+            && !matches!(s, "action" | "launch" | "settings" | "home" | "tab_config" | "session")
+        {
+            return Err(anyhow!("Received url with unexpected host: {}", s));
+        }
         match s {
             "auth" => Ok(Self::Auth),
             "team" => Ok(Self::Team),
@@ -404,7 +411,11 @@ impl UriHost {
                     .flatten()
                     .last()
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
+                    .map(|s| s.to_string())
+                    // Varp: the other pages belong to Warp's account, cloud and MCP servers.
+                    .filter(|page| {
+                        warp_core::channel::ChannelState::has_warp_server() || page == "appearance"
+                    });
 
                 match settings_sub_page.as_deref() {
                     Some("teams") => {
@@ -973,8 +984,13 @@ impl Action {
                 let (path, line_col) = parse_open_file_editor_url(url)?;
                 Ok(Self::OpenFileEditor { path, line_col })
             }
-            "/docker/open_subshell" => Ok(Self::Docker),
             "/open-repo" => Ok(Self::OpenRepo),
+            // The rest starts Warp's agents or its cloud, and the Docker link comes only from
+            // Warp's extension for Docker (Varp has none of them).
+            path if !warp_core::channel::ChannelState::has_warp_server() => Err(anyhow!(
+                "Received \"action\" intent with unexpected action: {path}"
+            )),
+            "/docker/open_subshell" => Ok(Self::Docker),
             "/cloud_agent_setup" => Ok(Self::CloudAgentSetup),
             "/new_cloud_agent_conversation" => Ok(Self::NewCloudAgentConversation),
             "/new_agent_conversation" => Ok(Self::NewAgentConversation),
@@ -1769,3 +1785,7 @@ fn decode_uuid_hex(hex: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 #[path = "uri_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "varp_gates_tests.rs"]
+mod varp_gates;

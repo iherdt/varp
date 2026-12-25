@@ -47,10 +47,12 @@ impl WarpDriveSettings {
     /// feature remains unavailable until then.
     pub fn is_warp_drive_available(app: &warpui::AppContext) -> bool {
         use warpui::SingletonEntity as _;
-        !FeatureFlag::SkipFirebaseAnonymousUser.is_enabled()
-            || !warp_server_auth::auth_state::AuthStateProvider::as_ref(app)
-                .get()
-                .is_anonymous_or_logged_out()
+        // Warp Drive lives on Warp's servers (Varp has none).
+        warp_core::channel::ChannelState::has_warp_server()
+            && (!FeatureFlag::SkipFirebaseAnonymousUser.is_enabled()
+                || !warp_server_auth::auth_state::AuthStateProvider::as_ref(app)
+                    .get()
+                    .is_anonymous_or_logged_out())
     }
     /// Returns whether Warp Drive should be considered enabled.
     /// Returns `false` when the user is anonymous or fully logged out,

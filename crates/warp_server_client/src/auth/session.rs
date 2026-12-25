@@ -242,6 +242,10 @@ impl AuthSession {
         if cfg!(feature = "skip_login") {
             bail!("skip_login enabled; failing all authenticated requests");
         }
+        // Varp: no account, so no token for anybody.
+        if !ChannelState::has_warp_server() {
+            bail!("this build has no server to sign in to");
+        }
 
         let Some(credentials) = self.auth_state.credentials() else {
             bail!("missing authentication credentials");
@@ -385,6 +389,12 @@ impl AuthSession {
         &self,
         token: LoginToken,
     ) -> StdResult<Credentials, UserAuthenticationError> {
+        // Varp: a token from a link or the command line signs nobody in.
+        if !ChannelState::has_warp_server() {
+            return Err(UserAuthenticationError::Unexpected(anyhow::anyhow!(
+                "this build has no server to sign in to"
+            )));
+        }
         match token {
             LoginToken::Firebase(firebase_token) => {
                 let tokens = self
