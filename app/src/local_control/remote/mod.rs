@@ -90,6 +90,13 @@ const OUTBOUND_QUEUE_LINES: usize = 1024;
 /// How often a watching client's view of the tab list is compared with the app.
 const WATCH_INTERVAL: Duration = Duration::from_millis(750);
 
+/// For how many of these looks in a row a new list of tabs lets a client's other lines go first
+/// ([`watch_state`]).
+const OTHERS_FIRST: u32 = 3;
+
+/// How the event with the list of tabs begins ([`state_event`]).
+const STATE_EVENT: &str = r#"{"event":"state","data":"#;
+
 pub(super) type BridgeSpawner = ModelSpawner<LocalControlBridge>;
 
 #[derive(Debug, Deserialize)]
@@ -102,7 +109,7 @@ pub(super) struct Request {
 }
 
 /// An error a client can act on.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct OpError {
     pub code: &'static str,
     pub message: String,
@@ -155,8 +162,11 @@ impl SingletonEntity for RemoteBridgeServer {}
 
 impl RemoteBridgeServer {
     pub fn new(ctx: &mut ModelContext<Self>) -> Self {
-        // Before the first window is made, so that no tab has an id of an earlier run.
-        warpui::EntityId::begin_at(state::first_id(std::time::SystemTime::now()));
+        // Before the first window is made, so that no tab and no window has an id of an earlier
+        // run.
+        let first = state::first_id(std::time::SystemTime::now());
+        warpui::EntityId::begin_at(first);
+        warpui::WindowId::begin_at(first);
         let mut server = Self {
             runtime: None,
             socket_path: None,
@@ -409,6 +419,9 @@ struct ConnectionTasks {
     /// The places for requests that are under way ([`UNDER_WAY_MOST`]).
     under_way: Arc<Semaphore>,
     watch: Option<tokio::task::JoinHandle<()>>,
+    /// A list of tabs that the watch sent is on its way: it waits in the queue or is being
+    /// written ([`write_lines`]).
+    list_waits: Arc<AtomicBool>,
     /// The state as this client was told it last while nothing watched: a `watch` begins from it.
     state_told: Option<String>,
     /// Panes this client asked to use its own size. They get their size back
@@ -432,6 +445,7 @@ impl Default for ConnectionTasks {
             started: Vec::new(),
             under_way: Arc::new(Semaphore::new(UNDER_WAY_MOST as usize)),
             watch: None,
+            list_waits: Arc::default(),
             state_told: None,
             resized: HashMap::new(),
             uploads: HashMap::new(),
@@ -827,18 +841,11 @@ async fn serve_stream(
     spawner: BridgeSpawner,
     phone: Option<String>,
 ) -> Result<(), String> {
-    let (read_half, mut write_half) = stream.into_split();
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_LINES);
-    let writer = tokio::spawn(async move {
-        while let Some(mut line) = out_rx.recv().await {
-            line.push('\n');
-            if write_half.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-        }
-    });
-
+    let (read_half, write_half) = stream.into_split();
+    let (out_tx, out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_LINES);
     let mut tasks = ConnectionTasks::default();
+    let writer = tokio::spawn(write_lines(write_half, out_rx, tasks.list_waits.clone()));
+
     let (asked_tx, mut asked) = mpsc::channel::<Request>(READ_AHEAD);
     let reader = tokio::spawn(read_requests(read_half, out_tx.clone(), asked_tx));
     while let Some(request) = asked.recv().await {
@@ -891,6 +898,24 @@ async fn serve_stream(
         let _ = writer.await;
     }
     read
+}
+
+/// Writes a client's lines in the order they were queued, and says when a list of tabs has gone
+/// out (`list_waits`). Ends when nothing can be written to the client any more.
+async fn write_lines<W>(mut to: W, mut lines: mpsc::Receiver<String>, list_waits: Arc<AtomicBool>)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    while let Some(mut line) = lines.recv().await {
+        let is_list = line.starts_with(STATE_EVENT);
+        line.push('\n');
+        if to.write_all(line.as_bytes()).await.is_err() {
+            return;
+        }
+        if is_list {
+            list_waits.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Reads what a client asks for, line by line, and hands it on. `hello` is answered right here:
@@ -1121,7 +1146,12 @@ async fn handle_request(
                 task.abort();
             }
             let told = tasks.state_told.take();
-            let watch = watch_state(spawner.clone(), out_tx.clone(), told);
+            let spawner = spawner.clone();
+            let look = move || {
+                let spawner = spawner.clone();
+                async move { spawner.spawn(|_, ctx| state::app_state(ctx)).await.ok() }
+            };
+            let watch = watch_state(look, out_tx.clone(), tasks.list_waits.clone(), told);
             tasks.watch = Some(tokio::spawn(watch));
             Ok(json!({ "interval_ms": WATCH_INTERVAL.as_millis() as u64 }))
         }
@@ -1144,24 +1174,55 @@ async fn handle_request(
 /// The workspace has no change event for its tab list, so this compares on a
 /// timer. Building the state is cheap next to rendering a frame, and it only
 /// runs while a client is watching.
-async fn watch_state(
-    spawner: BridgeSpawner,
+///
+/// On a slow line only the newest list is of use, and everything else a client is sent stands
+/// behind the lists that went before it. So a look is left out while the list before it is still
+/// on its way (`list_waits`), and also while other lines wait to go out, but then only
+/// [`OTHERS_FIRST`] times in a row: a conversation or the output of a terminal can keep a line
+/// busy for as long as it likes. Nothing is lost by it: what the client was told last stays as it
+/// is, and the next look that is made sends what is so by then.
+async fn watch_state<L, F>(
+    mut look: L,
     out_tx: mpsc::Sender<String>,
+    list_waits: Arc<AtomicBool>,
     mut told: Option<String>,
-) {
+) where
+    L: FnMut() -> F,
+    F: std::future::Future<Output = Option<Value>>,
+{
     let mut interval = tokio::time::interval(WATCH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut left_out = 0;
     loop {
         interval.tick().await;
-        let Ok(state) = spawner.spawn(|_, ctx| state::app_state(ctx)).await else {
+        // The writer has ended: the list it did not get out waits for ever.
+        if out_tx.is_closed() {
+            return;
+        }
+        if list_waits.load(Ordering::Relaxed) {
+            // The other lines get their turns after it.
+            left_out = 0;
+            continue;
+        }
+        let others_wait = out_tx.capacity() < out_tx.max_capacity();
+        if others_wait && told.is_some() && left_out < OTHERS_FIRST {
+            left_out += 1;
+            continue;
+        }
+        left_out = 0;
+        let Some(state) = look().await else {
             return;
         };
         let Some(line) = state_event(&mut told, &state) else {
             continue;
         };
-        if out_tx.send(line).await.is_err() {
+        // Its place first: a watch that is ended while it waits for one leaves nothing behind that
+        // says a list is on its way.
+        let Ok(place) = out_tx.reserve().await else {
             return;
-        }
+        };
+        list_waits.store(true, Ordering::Relaxed);
+        place.send(line);
     }
 }
 
@@ -1171,7 +1232,7 @@ fn state_event(told: &mut Option<String>, state: &Value) -> Option<String> {
     if told.as_deref() == Some(text.as_str()) {
         return None;
     }
-    let line = format!(r#"{{"event":"state","data":{text}}}"#);
+    let line = format!("{STATE_EVENT}{text}}}");
     *told = Some(text);
     Some(line)
 }
@@ -1256,6 +1317,82 @@ mod tests {
         }
         tasks.tells_state(&now);
         assert_eq!(tasks.state_told, Some(now.to_string()));
+    }
+
+    /// How many lines wait to be written.
+    fn waiting(out_tx: &mpsc::Sender<String>) -> usize {
+        out_tx.max_capacity() - out_tx.capacity()
+    }
+
+    /// On a line that takes nothing one list of tabs waits, and not one for each look. When the
+    /// line is free again the client gets the newest one, also when nothing changes any more.
+    #[tokio::test(start_paused = true)]
+    async fn one_list_waits_for_a_slow_client_and_the_newest_follows() {
+        let (out_tx, out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_LINES);
+        let list_waits = Arc::new(AtomicBool::new(false));
+        let tabs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let now = tabs.clone();
+        let look = move || {
+            let now = now.load(Ordering::Relaxed);
+            async move { Some(json!({ "windows": [now] })) }
+        };
+        let watch = tokio::spawn(watch_state(look, out_tx.clone(), list_waits.clone(), None));
+        for change in 1..=50 {
+            tabs.store(change, Ordering::Relaxed);
+            tokio::time::sleep(WATCH_INTERVAL).await;
+        }
+        assert_eq!(waiting(&out_tx), 1);
+
+        let (mac, phone) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(write_lines(mac, out_rx, list_waits));
+        let mut heard = BufReader::new(phone).lines();
+        let newest = r#"{"event":"state","data":{"windows":[50]}}"#;
+        let first = heard.next_line().await.expect("it is read");
+        assert!(first.is_some_and(|line| line.starts_with(STATE_EVENT) && line != newest));
+        let next = heard.next_line().await.expect("it is read");
+        assert_eq!(next.as_deref(), Some(newest));
+        // And that was all.
+        let more = tokio::time::timeout(WATCH_INTERVAL * 20, heard.next_line()).await;
+        assert!(more.is_err(), "{more:?}");
+        // The line breaks: the watch ends with it, also when a list was on its way.
+        drop(heard);
+        tabs.store(51, Ordering::Relaxed);
+        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        assert!(writer.is_finished() && watch.is_finished());
+    }
+
+    /// Other lines go first. A list follows at the next look when they are gone, and after a few
+    /// looks when they never are: on a busy line something waits at every look.
+    #[tokio::test(start_paused = true)]
+    async fn a_list_of_tabs_lets_other_lines_go_first_for_a_few_looks() {
+        let told = || Some(json!({ "windows": ["FERN"] }).to_string());
+        let look = || async { Some(json!({ "windows": ["PINE"] })) };
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_LINES);
+        out_tx.send("output".to_owned()).await.expect("it waits");
+        let watch = tokio::spawn(watch_state(look, out_tx.clone(), Arc::default(), told()));
+        tokio::time::sleep(WATCH_INTERVAL * 2).await;
+        assert_eq!(waiting(&out_tx), 1);
+        assert_eq!(out_rx.recv().await.as_deref(), Some("output"));
+        let free = tokio::time::Instant::now();
+        let list = out_rx.recv().await.expect("a list");
+        assert!(list.starts_with(STATE_EVENT), "{list}");
+        assert!(free.elapsed() < WATCH_INTERVAL * 2, "{:?}", free.elapsed());
+        watch.abort();
+
+        let (out_tx, _out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_LINES);
+        out_tx.send("output".to_owned()).await.expect("it waits");
+        let begun = tokio::time::Instant::now();
+        let watch = tokio::spawn(watch_state(look, out_tx.clone(), Arc::default(), told()));
+        while waiting(&out_tx) < 2 && begun.elapsed() < WATCH_INTERVAL * 100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let waited = begun.elapsed();
+        let looks = |count: u32| WATCH_INTERVAL * count;
+        assert!(
+            waited >= looks(OTHERS_FIRST) && waited < looks(OTHERS_FIRST + 1),
+            "{waited:?}"
+        );
+        watch.abort();
     }
 
     /// The size a pane has belongs to the client that asked for it last.

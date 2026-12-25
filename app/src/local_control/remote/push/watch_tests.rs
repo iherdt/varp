@@ -226,3 +226,82 @@ fn the_words_of_the_tab_list() {
     assert_eq!(Doing::of("shell"), None);
     assert_eq!(Doing::of(""), None);
 }
+
+#[test]
+fn what_did_not_get_out_is_due_again_for_as_long_as_it_is_so() {
+    let asking = one(Doing::Asking);
+    let mut watch = Watch::default();
+    watch.step(T0, &one(Doing::Working), || true);
+    watch.step(T0 + 5 * S, &asking, || true);
+    let due = watch.step(T0 + 15 * S, &asking, || true);
+    assert_eq!(due, ask());
+    // The relay was not reached: once more, after a pause.
+    watch.again(&due[0], T0 + 16 * S);
+    assert_eq!(watch.step(T0 + 20 * S, &asking, || true), vec![]);
+    // The person is back at the Mac: it waits for them to go, as at first.
+    assert_eq!(watch.step(T0 + 25 * S, &asking, || false), vec![]);
+    assert_eq!(watch.step(T0 + 30 * S, &asking, || true), ask());
+    // This time it got out: it is not told twice.
+    assert_eq!(watch.step(T0 + 600 * S, &asking, || true), vec![]);
+    // It goes on before one gets out: there is nothing to tell any more.
+    watch.step(T0 + 605 * S, &one(Doing::Working), || true);
+    watch.again(&due[0], T0 + 606 * S);
+    assert_eq!(
+        watch.step(T0 + 620 * S, &one(Doing::Working), || true),
+        vec![]
+    );
+    // And the next question settles like any other.
+    assert_eq!(watch.step(T0 + 625 * S, &asking, || true), vec![]);
+    assert_eq!(watch.step(T0 + 630 * S, &asking, || true), vec![]);
+    assert_eq!(watch.step(T0 + 635 * S, &asking, || true), ask());
+}
+
+#[test]
+fn the_end_of_the_work_is_due_again_too() {
+    let idle = one(Doing::Idle);
+    let mut watch = Watch::default();
+    watch.step(T0, &one(Doing::Working), || true);
+    watch.step(T0 + 100 * S, &idle, || true);
+    assert_eq!(watch.step(T0 + 105 * S, &idle, || true), done(100));
+    watch.again(&done(100)[0], T0 + 106 * S);
+    assert_eq!(watch.step(T0 + 110 * S, &idle, || true), vec![]);
+    assert_eq!(watch.step(T0 + 115 * S, &idle, || true), done(100));
+    // The person came back before it got out: they see it.
+    watch.again(&done(100)[0], T0 + 116 * S);
+    assert_eq!(watch.step(T0 + 125 * S, &idle, || false), vec![]);
+    assert_eq!(watch.step(T0 + 130 * S, &idle, || true), vec![]);
+    // Another turn ended before the first one was given up: that is what is told.
+    watch.step(T0 + 200 * S, &one(Doing::Working), || true);
+    watch.step(T0 + 260 * S, &idle, || true);
+    watch.again(&done(100)[0], T0 + 261 * S);
+    assert_eq!(watch.step(T0 + 270 * S, &idle, || true), done(60));
+    // A session that is gone, or was never there, is owed nothing.
+    watch.step(T0 + 275 * S, &[], || true);
+    watch.again(&done(60)[0], T0 + 276 * S);
+    assert_eq!(watch.step(T0 + 280 * S, &idle, || true), vec![]);
+}
+
+#[test]
+fn what_never_gets_out_is_tried_more_and_more_rarely_and_given_up_after_six_hours() {
+    let asking = one(Doing::Asking);
+    let mut watch = Watch::default();
+    watch.step(T0, &one(Doing::Working), || true);
+    let mut tries = Vec::new();
+    // A look every five seconds, for ten hours, and the relay is never reached.
+    for look in 1..=7200 {
+        let now = T0 + look * 5 * S;
+        for due in watch.step(now, &asking, || true) {
+            tries.push(now);
+            watch.again(&due, now);
+        }
+    }
+    let gaps: Vec<u64> = tries.windows(2).map(|two| two[1] - two[0]).collect();
+    assert_eq!(gaps[..3], [5 * S, 5 * S, 5 * S]);
+    assert_eq!(gaps.iter().max(), Some(&(60 * S)));
+    let lasted = tries[tries.len() - 1] - tries[0];
+    assert!(
+        (OWED_MOST..OWED_MOST + 61 * S).contains(&lasted),
+        "{lasted}"
+    );
+    assert!(tries.len() < 400, "{}", tries.len());
+}

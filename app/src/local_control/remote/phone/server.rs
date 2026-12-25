@@ -499,7 +499,8 @@ impl Client {
         }
         if command.as_deref() == Some("check") {
             // The phone asks whether it is still paired: so it can say so when
-            // the phone was removed here.
+            // the phone was removed here. Or whether it is in yet.
+            super::asks(&key);
             session.channel_success(id)?;
             let folder = self.server.folder.clone();
             tokio::spawn(async move {

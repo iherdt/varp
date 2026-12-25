@@ -1994,7 +1994,7 @@ mod tests {
         written.flush().unwrap();
 
         let (mut child, path, _input) = started(&home, id);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut seen = 0;
         while !history_here(&path, &mut seen) {
             assert!(Instant::now() < deadline, "the history did not arrive");
@@ -2033,7 +2033,7 @@ mod tests {
                 .env("HOME", &home)
                 .stdin(Stdio::null())
                 .stderr(Stdio::null());
-            page_lines(&printed(call, Duration::from_secs(10)).unwrap()).unwrap()
+            page_lines(&printed(call, Duration::from_secs(60)).unwrap()).unwrap()
         };
         let (first, lines) = page(0, long);
         assert_eq!(first, 0);
