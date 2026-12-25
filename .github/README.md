@@ -12,7 +12,7 @@
   &nbsp;·&nbsp;
   <a href="https://getvarp.app/download/mac/intel">Intel Mac</a>
   &nbsp;·&nbsp;
-  <a href="https://getvarp.app/releases/#linux-windows">Linux and Windows</a>
+  <a href="https://getvarp.app/releases/#linux-windows">Linux</a>
   &nbsp;·&nbsp;
   <a href="https://getvarp.app/docs/">Docs</a>
   &nbsp;·&nbsp;
@@ -66,7 +66,7 @@ Varp is a desktop app first: a full terminal with tabs, tab groups, split panes 
 | --- | --- | --- | --- |
 | Names, colors, pins, search and filters, in a list at the side or a row at the top. | Save the tabs of a window and open them again, with their names, folders and commands. | Varp understands tmux, screen, zellij, dtach and abduco, and a tab finds its way back. | Control windows, tabs and settings from a script with `varpctrl`. |
 
-The terminal also runs on Linux (AppImage, .deb, .rpm) and on Windows 10 and 11, as a [preview](https://getvarp.app/releases/#linux-windows). The previews cannot be paired with a phone yet.
+The terminal also runs on Linux (AppImage, .deb, .rpm), as a [preview](https://getvarp.app/releases/#linux-windows). The preview for Windows is being made anew and cannot be downloaded at the moment. The previews cannot be paired with a phone yet.
 
 ## Bring your own agents.
 
