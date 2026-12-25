@@ -32,6 +32,8 @@ const OPERATIONS: &[&str] = &[
     // single time however often they are sent.
     "pane.write.once",
     "pane.run",
+    // Not called by itself either: `pane.run` takes `once` as well.
+    "pane.run.once",
     "pane.rerun",
     "pane.detach",
     "pane.subscribe",
@@ -43,6 +45,8 @@ const OPERATIONS: &[&str] = &[
     "agent.do",
     // Not called by itself: `agent.do` takes `confirm` with a model.
     "agent.do.confirm",
+    // Nor this: with "say" it takes `once`, a name under which a message is sent a single time.
+    "agent.do.once",
     // Nor this: `agent.do` takes "restart" (see `agent::claude::restart`).
     "agent.restart",
     "agent.many",
@@ -298,25 +302,23 @@ fn pane_write(args: &Value, ctx: &mut Ctx) -> OpResult {
     // A phone whose connection died sends what it typed again over the next one, because it
     // cannot know whether the first try arrived. Under the same name it is typed once.
     let once = args.get("once").and_then(Value::as_str);
-    if once.is_some_and(|name| typed_once().lock().is_ok_and(|typed| typed.knows(name))) {
+    if was_typed(once) {
         return Ok(json!({ "written": count, "again": true }));
     }
     write(&PaneRef::from_args(args)?, bytes, ctx)?;
-    if let (Some(name), Ok(mut typed)) = (once, typed_once().lock()) {
-        typed.keep(name);
-    }
+    now_typed(once);
     Ok(json!({ "written": count }))
 }
 
-/// The names of what was typed with `once`, the newest [`TypedOnce::MOST`] of them: a phone
-/// sends the same keys again within seconds or not at all.
+/// The names of what was typed with `once`, keys and commands, the newest [`TypedOnce::MOST`] of
+/// them: a phone sends the same again within seconds or not at all.
 #[derive(Default)]
-struct TypedOnce(std::collections::VecDeque<String>);
+pub(super) struct TypedOnce(std::collections::VecDeque<String>);
 
 impl TypedOnce {
-    const MOST: usize = 256;
+    pub(super) const MOST: usize = 256;
     /// Longer than any name a phone makes; a longer one is not remembered.
-    const LONGEST: usize = 128;
+    pub(super) const LONGEST: usize = 128;
 
     fn knows(&self, name: &str) -> bool {
         self.0.iter().any(|known| known == name)
@@ -336,6 +338,17 @@ impl TypedOnce {
 fn typed_once() -> &'static std::sync::Mutex<TypedOnce> {
     static TYPED: std::sync::OnceLock<std::sync::Mutex<TypedOnce>> = std::sync::OnceLock::new();
     TYPED.get_or_init(Default::default)
+}
+
+/// Whether something was typed under this name before.
+fn was_typed(once: Option<&str>) -> bool {
+    once.is_some_and(|name| typed_once().lock().is_ok_and(|typed| typed.knows(name)))
+}
+
+fn now_typed(once: Option<&str>) {
+    if let (Some(name), Ok(mut typed)) = (once, typed_once().lock()) {
+        typed.keep(name);
+    }
 }
 
 /// Types into the program that runs in a pane.
@@ -403,6 +416,12 @@ fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
     if command.trim().is_empty() {
         return Err(OpError::bad_request("command is empty"));
     }
+    // Sent again as keys are ([`pane_write`]). Asked before the pane is looked at: it may be busy
+    // with this very command by then, or have closed with it.
+    let once = args.get("once").and_then(Value::as_str);
+    if was_typed(once) {
+        return Ok(json!({ "again": true }));
+    }
     let terminal_view = PaneRef::from_args(args)?.terminal_view(ctx)?;
     terminal_view.update(ctx, |terminal_view, ctx| {
         if state::is_busy(terminal_view) {
@@ -412,8 +431,10 @@ fn pane_run(args: &Value, ctx: &mut Ctx) -> OpResult {
             ));
         }
         terminal_view.execute_command_or_set_pending(&command, ctx);
-        Ok(json!({}))
-    })
+        Ok(())
+    })?;
+    now_typed(once);
+    Ok(json!({}))
 }
 
 /// Runs the pane's last command again: the one `state` reports as `last_command`.
@@ -767,7 +788,50 @@ fn optional_str(args: &Value, key: &str) -> Result<Option<String>, OpError> {
 
 #[cfg(test)]
 mod tests {
-    use super::TypedOnce;
+    use warpui::App;
+
+    use super::*;
+    use crate::workspace::view::tests::{initialize_app, mock_workspace};
+
+    /// A command whose answer was lost with the connection is sent again under the same name. It
+    /// does not run a second time, also when the pane is busy with it by then, or is gone.
+    #[test]
+    fn a_command_that_is_sent_again_runs_once() {
+        App::test((), |mut app| async move {
+            initialize_app(&mut app);
+            let bridge = app.add_singleton_model(LocalControlBridge::new);
+            let workspace = mock_workspace(&mut app);
+            let (tab, terminal) = workspace.update(&mut app, |workspace, ctx| {
+                workspace.add_terminal_tab(false, ctx);
+                let pane_group = workspace.tabs[1].pane_group.clone();
+                let pane_id = pane_group.as_ref(ctx).focused_pane_id(ctx);
+                let terminal = pane_group
+                    .as_ref(ctx)
+                    .terminal_view_from_pane_id(pane_id, ctx)
+                    .expect("a terminal");
+                (pane_group.id().to_string(), terminal)
+            });
+            let run = |tab: &str, once: &str, app: &mut App| {
+                let args = json!({ "tab": tab, "command": "make", "once": once });
+                bridge
+                    .update(app, |_, ctx| pane_run(&args, ctx))
+                    .map_err(|error| error.code)
+            };
+            assert_eq!(run(&tab, "MAPLE-run-1", &mut app), Ok(json!({})));
+            terminal.update(&mut app, |terminal, _| {
+                terminal
+                    .model
+                    .lock()
+                    .simulate_long_running_block("make", "");
+            });
+            let again = json!({ "again": true });
+            assert_eq!(run(&tab, "MAPLE-run-1", &mut app), Ok(again.clone()));
+            assert_eq!(run("gone", "MAPLE-run-1", &mut app), Ok(again));
+            // Another name is another command. One that did not run may be sent again.
+            assert_eq!(run(&tab, "MAPLE-run-2", &mut app), Err("pane_busy"));
+            assert_eq!(run(&tab, "MAPLE-run-2", &mut app), Err("pane_busy"));
+        });
+    }
 
     /// What a phone sends again under the same name is known; the oldest names go first, and
     /// a name that is empty or absurdly long is not remembered at all.

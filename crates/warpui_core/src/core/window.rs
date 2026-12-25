@@ -17,11 +17,18 @@ use crate::{AccessibilityData, AppContext, CursorInfo, EntityId, EntityIdMap, ke
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WindowId(usize);
 
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
 impl WindowId {
+    /// Varp: every id made from now on is this one or a later one, as with
+    /// [`EntityId::begin_at`]: a phone knows a window by its id, too.
+    pub fn begin_at(first: usize) {
+        NEXT_ID.fetch_max(first, Ordering::Relaxed);
+    }
+
     /// Constructs a new globally-unique window ID.
     #[allow(clippy::new_without_default)]
     pub fn new() -> WindowId {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let raw = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         WindowId(raw)
     }
