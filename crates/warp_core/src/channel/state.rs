@@ -24,6 +24,32 @@ lazy_static! {
     static ref APP_VERSION: Mutex<Option<&'static str>> = Mutex::new(None);
 }
 
+#[cfg(feature = "test-util")]
+thread_local! {
+    static WITHOUT_WARP_SERVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Varp: while a test holds this, its thread is in a build without Warp's servers
+/// ([`ChannelState::has_warp_server`]).
+#[cfg(feature = "test-util")]
+pub struct WithoutWarpServer(());
+
+#[cfg(feature = "test-util")]
+impl WithoutWarpServer {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        WITHOUT_WARP_SERVER.set(true);
+        Self(())
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl Drop for WithoutWarpServer {
+    fn drop(&mut self) {
+        WITHOUT_WARP_SERVER.set(false);
+    }
+}
+
 #[derive(Debug)]
 pub struct ChannelState {
     channel: Channel,
@@ -278,11 +304,19 @@ impl ChannelState {
     /// then nothing that needs a Warp account (sign-in, Warp Drive, AI, teams,
     /// billing, sharing) is offered.
     pub fn has_warp_server() -> bool {
-        // By the host name, not anywhere in the address.
-        let url = Self::server_root_url();
-        let rest = url.split_once("://").map_or(url.as_ref(), |(_, rest)| rest);
-        let host = rest.split(['/', ':', '?', '#']).next().unwrap_or_default();
-        !(host == "invalid" || host.ends_with(".invalid"))
+        cfg_if::cfg_if! {
+            if #[cfg(feature = "test-util")] {
+                // Not by the address: in a test that is a stand-in web server, which asking for it
+                // would start, and that fails inside an async test.
+                !WITHOUT_WARP_SERVER.get()
+            } else {
+                // By the host name, not anywhere in the address.
+                let url = Self::server_root_url();
+                let rest = url.split_once("://").map_or(url.as_ref(), |(_, rest)| rest);
+                let host = rest.split(['/', ':', '?', '#']).next().unwrap_or_default();
+                !(host == "invalid" || host.ends_with(".invalid"))
+            }
+        }
     }
 
     pub fn server_root_url() -> Cow<'static, str> {

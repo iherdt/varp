@@ -110,7 +110,9 @@ struct ParentTracingContext {
 pub fn init() -> anyhow::Result<Initialization> {
     let Some(base_endpoint) = std::env::var(CLOUD_AGENT_OTLP_ENDPOINT)
         .ok()
-        .filter(|endpoint| !endpoint.trim().is_empty())
+        // For Warp's cloud agents only: without Warp's servers (Varp) a variable in the
+        // environment must not make the app send traces anywhere.
+        .filter(|endpoint| ChannelState::has_warp_server() && !endpoint.trim().is_empty())
     else {
         install_no_subscriber()?;
         return Ok(Initialization::default());
