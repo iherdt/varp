@@ -34,18 +34,19 @@ mod screen;
 pub(super) mod which;
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
-use std::sync::{Mutex, PoisonError};
+use std::collections::{BTreeSet, VecDeque};
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 
 use self::screen::Pane;
 use super::keeper::Look;
-use super::ops::{self, PaneRef};
-use super::{BridgeSpawner, OpError, OpResult, chat, mirror, state};
+use super::ops::{self, PaneRef, TypedOnce};
+use super::{BridgeSpawner, OpError, OpResult, chat, mirror, state, whole};
 
 /// Version of [`Snapshot`]. New fields may come without a new version;
 /// a client leaves out what it does not know.
@@ -709,9 +710,54 @@ fn session_of(found: &Found) -> Option<String> {
     }
 }
 
+/// What came of the messages that were sent with `once`, by their names, the newest
+/// [`TypedOnce::MOST`] of them. One that is still being sent has its place here already.
+struct SaidOnce(VecDeque<(String, Arc<OnceCell<OpResult>>)>);
+
+static SAID: Mutex<SaidOnce> = Mutex::new(SaidOnce(VecDeque::new()));
+
+impl SaidOnce {
+    fn under(&mut self, name: &str) -> Arc<OnceCell<OpResult>> {
+        if let Some((_, said)) = self.0.iter().find(|(known, _)| known == name) {
+            return said.clone();
+        }
+        if self.0.len() == TypedOnce::MOST {
+            self.0.pop_front();
+        }
+        let said = Arc::new(OnceCell::new());
+        self.0.push_back((name.to_owned(), said.clone()));
+        said
+    }
+}
+
+/// Sends a message (`say`) unless one was sent under this name before: then this is what came of
+/// that one. A phone whose connection died sends its message again over the next, because it
+/// cannot know whether the first try arrived. That one goes on without its phone and may still be
+/// under way: then it is waited for. A panic of it is an answer like any other (`whole`), and when
+/// it was broken off, whoever waits sends the message.
+async fn said_once(name: &str, say: impl Future<Output = OpResult>) -> OpResult {
+    let said = SAID
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .under(name);
+    said.get_or_init(|| whole(say)).await.clone()
+}
+
 /// `agent.do`: asks the agent in a pane for something, with its own keys or
-/// through its server. The answer comes when it is done.
+/// through its server. The answer comes when it is done. A message may have a name (`once`).
 pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
+    let text = |key: &str| args.get(key).and_then(Value::as_str);
+    let once = text("once")
+        .filter(|name| !name.is_empty() && name.len() <= TypedOnce::LONGEST)
+        .filter(|_| text("do") == Some("say"));
+    match once {
+        Some(name) => said_once(name, ask(args, spawner)).await,
+        None => ask(args, spawner).await,
+    }
+}
+
+/// [`do_op`], whether or not it was asked for before.
+async fn ask(args: &Value, spawner: BridgeSpawner) -> OpResult {
     let (pane, key) = key(args)?;
     let task = screen::Task::from_args(args)?;
     // A model for many tabs at once from the phone (`agent.do.confirm`).
@@ -838,7 +884,90 @@ pub(super) async fn addon_op(args: Value) -> OpResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtWork, MISSES, Means, Now, Sought, expected, means};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::{Value, json};
+    use tokio::sync::oneshot;
+
+    use super::{
+        AtWork, MISSES, Means, Now, OpError, OpResult, SaidOnce, Sought, TypedOnce, expected,
+        means, said_once,
+    };
+
+    /// A phone sends its message again over a new connection while the first try is still under
+    /// way: the agent is told once, and both hear what came of it. So does whoever asks later.
+    #[tokio::test]
+    async fn a_message_that_is_sent_again_is_said_once() {
+        let said = Arc::new(AtomicUsize::new(0));
+        let say = |let_go: oneshot::Receiver<()>| {
+            let said = said.clone();
+            async move {
+                said.fetch_add(1, Ordering::Relaxed);
+                let _ = let_go.await;
+                Err::<Value, _>(OpError::new("busy", "the agent is busy"))
+            }
+        };
+        let (let_go, held) = oneshot::channel();
+        let first = tokio::spawn(said_once("FERN-say", say(held)));
+        let second = tokio::spawn(said_once("FERN-say", say(oneshot::channel().1)));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!first.is_finished() && !second.is_finished());
+        let _ = let_go.send(());
+        for outcome in [
+            first.await.expect("it ended"),
+            second.await.expect("it ended"),
+            said_once("FERN-say", say(oneshot::channel().1)).await,
+        ] {
+            assert_eq!(outcome.expect_err("what came of the first").code, "busy");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 1);
+        // Another name is another message.
+        let (_, broken_off) = oneshot::channel();
+        assert!(said_once("PINE-say", say(broken_off)).await.is_err());
+        assert_eq!(said.load(Ordering::Relaxed), 2);
+    }
+
+    async fn panics() -> OpResult {
+        panic!("made for the test")
+    }
+
+    /// Whoever waits for the first try hears of it also when that ends in a panic, and sends the
+    /// message when it was broken off.
+    #[tokio::test]
+    async fn nobody_waits_for_ever_for_the_first_try() {
+        let code = |result: OpResult| result.map_err(|error| error.code);
+        assert_eq!(
+            code(said_once("MAPLE-say", panics()).await),
+            Err("internal")
+        );
+        let again = said_once("MAPLE-say", async { Ok(json!("said twice")) }).await;
+        assert_eq!(code(again), Err("internal"));
+
+        let first = tokio::spawn(said_once("ASH-say", std::future::pending()));
+        let second = tokio::spawn(said_once("ASH-say", async { Ok(json!("said")) }));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!second.is_finished());
+        first.abort();
+        assert_eq!(code(second.await.expect("it ended")), Ok(json!("said")));
+    }
+
+    #[test]
+    fn only_the_newest_names_of_messages_are_kept() {
+        let mut said = SaidOnce(VecDeque::new());
+        let fern = said.under("FERN");
+        assert!(Arc::ptr_eq(&fern, &said.under("FERN")));
+        for number in 0..TypedOnce::MOST {
+            said.under(&format!("PINE-{number}"));
+        }
+        assert_eq!(said.0.len(), TypedOnce::MOST);
+        assert!(!Arc::ptr_eq(&fern, &said.under("FERN")));
+    }
 
     /// Not known is not gone: only its process says that an agent has ended.
     #[test]
