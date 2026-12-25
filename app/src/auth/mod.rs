@@ -116,6 +116,10 @@ pub fn web_logout_url_with_continue(continue_url: &str) -> Option<String> {
 /// If the app has running processes or dirty objects, we'll show a confirmation modal before logging out.
 /// If the user aborts, the user will not be logged out.
 pub fn maybe_log_out(app: &mut AppContext) {
+    // Varp: nobody is signed in, so there is nothing to ask.
+    if !warp_core::channel::ChannelState::has_warp_server() {
+        return;
+    }
     send_telemetry_sync_from_app_ctx!(TelemetryEvent::UserInitiatedLogOut, app);
 
     let sessions = SessionNavigationData::all_sessions(app).collect_vec();
@@ -270,6 +274,11 @@ pub fn log_out_and_open_web(app: &mut AppContext) {
 
 // Log out the user, clears workspace state, stops running processes, and deletes database.
 pub fn log_out(app: &mut AppContext) {
+    // Varp: nobody is signed in, and signing out would delete the local database with the
+    // person's tabs and history.
+    if !warp_core::channel::ChannelState::has_warp_server() {
+        return;
+    }
     send_telemetry_sync_from_app_ctx!(TelemetryEvent::LogOut, app);
 
     CodebaseIndexManager::handle(app).update(app, |index_manager, ctx| {

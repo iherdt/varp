@@ -1627,6 +1627,11 @@ pub(crate) fn initialize_app(
     }
 
     let (auth_state, pending_api_key) = match launch_mode.auth_initialization() {
+        // Without Warp's servers (Varp) an API key given on the command line or in the
+        // environment starts no sign-in.
+        AuthInitialization::PendingApiKey(_) if !ChannelState::has_warp_server() => {
+            (AuthState::initialize(ctx), None)
+        }
         AuthInitialization::Persisted => (AuthState::initialize(ctx), None),
         AuthInitialization::PendingApiKey(api_key) => (
             AuthState::initialize_for_credential_validation(ctx),
@@ -1870,6 +1875,12 @@ pub(crate) fn initialize_app(
     // Initialize a global model to track server-side experiment state.
     // This depends on the [`GlobalResourceHandlesProvider`] and so it must
     // be initialized after it.
+    // (Varp: no server, so no experiment of one; a cached one must not switch features.)
+    let experiments = if ChannelState::has_warp_server() {
+        experiments
+    } else {
+        Vec::new()
+    };
     ctx.add_singleton_model(|ctx| ServerExperiments::new_from_cache(experiments, ctx));
 
     ctx.add_singleton_model(|ctx| AIRequestUsageModel::new(ai_client, ctx));
