@@ -80,7 +80,7 @@ fn shown_bell() -> &'static watch::Sender<u64> {
     BELL.get_or_init(|| watch::Sender::new(0))
 }
 
-fn shown_changed() {
+pub(super) fn shown_changed() {
     shown_bell().send_modify(|count| *count = count.wrapping_add(1));
 }
 
@@ -107,6 +107,22 @@ pub(super) fn changed() {
 /// This Mac on the way by key, while that runs.
 pub(super) fn route() -> Option<invite::Route> {
     running().route.clone()
+}
+
+/// This Mac on the way by key, as its phones are told. None while the person has it off, also in
+/// the moment before its run has ended. While it is starting it is what it will be: a phone that
+/// asks just then must not take "starting" for "off" and forget the way.
+pub(super) fn here(folder: &Path) -> Option<invite::Route> {
+    if !store::route_enabled(folder) {
+        return None;
+    }
+    route().or_else(|| {
+        let key = SecretKey::from_bytes(&store::route_key(folder).ok()?);
+        Some(invite::Route {
+            id: *key.public().as_bytes(),
+            relay: store::route_relay(folder)?,
+        })
+    })
 }
 
 /// What Settings shows of it: whether it runs, and why not when something is wrong.
@@ -145,8 +161,10 @@ pub(super) fn stop() {
     shown_changed();
 }
 
-/// The person turned it off: the service forgets this Mac and its list.
+/// The person turned it off: the service forgets this Mac and its list. When it cannot be told
+/// now, it is told at the next start.
 pub(super) fn forget(runtime: &tokio::runtime::Handle, folder: PathBuf) {
+    store::set_route_off_untold(&folder, true);
     runtime.spawn(async move {
         let Ok(key) = store::route_key(&folder) else {
             return;
@@ -160,7 +178,7 @@ pub(super) fn forget(runtime: &tokio::runtime::Handle, folder: PathBuf) {
                 return;
             }
             match say(&folder, &SecretKey::from_bytes(&key), true).await {
-                Ok(_) => return,
+                Ok(_) => return store::set_route_off_untold(&folder, false),
                 Err(error) => log::info!("route: the service was not told that it is off: {error}"),
             }
         }
@@ -446,8 +464,9 @@ pub(in crate::local_control::remote) fn register(args: &Value, phone: Option<&st
         .as_str()
         .filter(|id| invite::unhex::<32>(id).is_some() && !id.bytes().any(|byte| byte.is_ascii_uppercase()))
         .ok_or("id: the phone's id on the way by key, 64 hex digits")?;
-    let ticket = route().map(|route| route.ticket());
-    if let (Some(phone), Some(folder), true) = (phone, store::folder(), ticket.is_some())
+    let folder = store::folder();
+    let ticket = folder.as_deref().and_then(here).map(|route| route.ticket());
+    if let (Some(phone), Some(folder), true) = (phone, folder, ticket.is_some())
         && store::set_route(&folder, phone, id)
     {
         changed();
@@ -480,6 +499,24 @@ mod tests {
         assert_eq!(*bell.borrow(), before.wrapping_add(1));
         let heard = tokio::time::timeout(Duration::from_secs(5), changes.next()).await;
         assert_eq!(heard, Ok(Some(())));
+    }
+
+    /// A phone hears a ticket while the way is on, also while it is only starting, and none from
+    /// the moment it is turned off, also while its run has not ended yet.
+    #[test]
+    fn a_phone_is_told_what_was_chosen_and_not_what_runs() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let folder = dir.path().join("remote");
+        assert_eq!(here(&folder), None);
+        store::set_route_enabled(&folder, true).expect("the choice is written");
+        // On for the first time: where the relay is has not been said yet.
+        assert_eq!(here(&folder), None);
+        store::set_route_relay(&folder, "https://relay.example/");
+        let id = *SecretKey::from_bytes(&store::route_key(&folder).expect("a key")).public().as_bytes();
+        let ticket = here(&folder).map(|route| route.ticket());
+        assert_eq!(ticket, Some(format!("{}@https://relay.example/", invite::hex(&id))));
+        store::set_route_enabled(&folder, false).expect("the choice is written");
+        assert_eq!(here(&folder), None);
     }
 
     /// The same lines the service puts together (route/service/src/worker.js, `signed`), and a

@@ -29,14 +29,15 @@ pub struct Phone {
 }
 
 pub fn folder() -> Option<PathBuf> {
+    // Never the home folder of whoever runs the tests: what is chosen there would decide what
+    // they see.
     #[cfg(test)]
-    if let Some(folder) = TEST_FOLDER.get() {
-        return Some(folder.clone());
-    }
+    return TEST_FOLDER.get().cloned();
+    #[cfg(not(test))]
     Some(dirs::home_dir()?.join(".varp").join("remote"))
 }
 
-/// Tests keep their host key and phones here, never in the home folder.
+/// Tests keep their host key and phones here; without it they have no folder at all.
 #[cfg(test)]
 pub static TEST_FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -152,6 +153,36 @@ pub fn set_route_enabled(folder: &Path, on: bool) -> Result<(), String> {
     ensure(folder).map_err(|err| format!("create {}: {err}", folder.display()))?;
     let path = folder.join("route");
     write(&path, if on { b"on\n" } else { b"off\n" }).map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+/// Which phone turned the way by key on or off last, which of the two, and when. None when it was
+/// done at this Mac.
+pub fn route_by(folder: &Path) -> Option<(String, bool, u64)> {
+    let text = std::fs::read_to_string(folder.join("route_by")).ok()?;
+    let said: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some((said["name"].as_str()?.to_owned(), said["on"].as_bool()?, said["at"].as_u64()?))
+}
+
+pub fn set_route_by(folder: &Path, by: Option<(&str, bool)>) {
+    let path = folder.join("route_by");
+    let _ = match by {
+        Some((name, on)) => {
+            let said = serde_json::json!({ "name": name, "on": on, "at": now() });
+            write(&path, said.to_string().as_bytes())
+        }
+        None => std::fs::remove_file(&path),
+    };
+}
+
+/// Whether the route service has not heard yet that the way by key was turned off: it did not
+/// answer, or Varp was quit before. It is told at the next start (route.rs, `forget`).
+pub fn route_off_untold(folder: &Path) -> bool {
+    folder.join("route_off_untold").exists()
+}
+
+pub fn set_route_off_untold(folder: &Path, untold: bool) {
+    let path = folder.join("route_off_untold");
+    let _ = if untold { write(&path, b"") } else { std::fs::remove_file(&path) };
 }
 
 /// This Mac's key on the way by key, made on first use: 32 bytes, kept as hex, mode 600.

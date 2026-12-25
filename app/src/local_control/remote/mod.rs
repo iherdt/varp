@@ -366,11 +366,36 @@ const PUSH: &str = "push";
 /// answers, is not read from meanwhile.
 const UNDER_WAY_MOST: u32 = 8;
 
+/// How many requests of one client are read and wait for the one before them to be answered.
+const READ_AHEAD: usize = 32;
+
 /// The place of one request that is under way, given back when it is answered.
 type Slot = Option<OwnedSemaphorePermit>;
 
+/// Which client asked last for the size of a pane, by pane. One that ends gives a pane its own
+/// size back only while nobody else has asked since: a phone that lost its connection is back on
+/// a new one long before the old one is known to have ended.
+static SIZED_BY: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn sized_by() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, u64>> {
+    SIZED_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the size of this pane is still the one this client asked for. It is nobody's then.
+fn gives_back(pane: &str, client: u64) -> bool {
+    let mut sized = sized_by();
+    let own = sized.get(pane) == Some(&client);
+    if own {
+        sized.remove(pane);
+    }
+    own
+}
+
 /// Everything one client has running besides plain requests.
 struct ConnectionTasks {
+    /// This client among all since the app started ([`SIZED_BY`]).
+    number: u64,
     open: Opened,
     /// The last of the requests that are answered one after the other while the client goes
     /// on, by what they are about: the key of a subscription, or [`PUSH`].
@@ -393,7 +418,9 @@ struct ConnectionTasks {
 
 impl Default for ConnectionTasks {
     fn default() -> Self {
+        static CLIENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
+            number: CLIENTS.fetch_add(1, Ordering::Relaxed),
             open: Opened::default(),
             pending: HashMap::new(),
             started: Vec::new(),
@@ -796,44 +823,9 @@ async fn serve_stream(
     });
 
     let mut tasks = ConnectionTasks::default();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = (&mut reader)
-            .take(MAX_REQUEST_BYTES as u64 + 1)
-            .read_line(&mut line)
-            .await
-            .map_err(|err| err.to_string())?;
-        if read == 0 {
-            break;
-        }
-        if read > MAX_REQUEST_BYTES {
-            let _ = out_tx
-                .send(response_line(
-                    &Value::Null,
-                    Err(OpError::bad_request("request is too long")),
-                ))
-                .await;
-            break;
-        }
-        let text = line.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let request: Request = match serde_json::from_str(text) {
-            Ok(request) => request,
-            Err(err) => {
-                let reply = response_line(
-                    &Value::Null,
-                    Err(OpError::bad_request(format!("not a request: {err}"))),
-                );
-                if out_tx.send(reply).await.is_err() {
-                    break;
-                }
-                continue;
-            }
-        };
+    let (asked_tx, mut asked) = mpsc::channel::<Request>(READ_AHEAD);
+    let reader = tokio::spawn(read_requests(read_half, out_tx.clone(), asked_tx));
+    while let Some(request) = asked.recv().await {
         let id = request.id.clone();
         // A place among the requests under way, for one that is answered later. With all
         // places taken this waits, and nothing more is read from the client meanwhile.
@@ -855,6 +847,10 @@ async fn serve_stream(
             break;
         }
     }
+    // Ended already when the client is done. Else nothing can be written to it any more, and
+    // nothing more is read from it.
+    reader.abort();
+    let read = reader.await.unwrap_or(Ok(()));
 
     // The client has said all it had to say, or is gone. What it asked for and is still under
     // way is answered all the same, for as long as something can be written to it: a client
@@ -864,7 +860,11 @@ async fn serve_stream(
     let writer_ended = all_answered(&under_way, &mut writer).await;
 
     // A viewer that left without saying so must not leave panes at its size.
-    for (_, pane) in tasks.resized.drain() {
+    let number = tasks.number;
+    for (key, pane) in tasks.resized.drain() {
+        if !gives_back(&key, number) {
+            continue;
+        }
         let _ = spawner
             .spawn(move |_, ctx| ops::pane_resize(&pane, None, ctx))
             .await;
@@ -874,7 +874,59 @@ async fn serve_stream(
     if !writer_ended {
         let _ = writer.await;
     }
-    Ok(())
+    read
+}
+
+/// Reads what a client asks for, line by line, and hands it on. `hello` is answered right here:
+/// not after what is under way, and not on the app's main thread. With it a phone asks whether
+/// its line is alive, and a Mac that is busy, or shows a question nobody has answered yet, is.
+async fn read_requests(
+    read_half: tokio::net::unix::OwnedReadHalf,
+    out_tx: mpsc::Sender<String>,
+    asked: mpsc::Sender<Request>,
+) -> Result<(), String> {
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_REQUEST_BYTES as u64 + 1)
+            .read_line(&mut line)
+            .await
+            .map_err(|err| err.to_string())?;
+        if read == 0 {
+            return Ok(());
+        }
+        if read > MAX_REQUEST_BYTES {
+            let _ = out_tx
+                .send(response_line(
+                    &Value::Null,
+                    Err(OpError::bad_request("request is too long")),
+                ))
+                .await;
+            return Ok(());
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let goes_on = match serde_json::from_str::<Request>(text) {
+            Ok(request) if request.op == "hello" => {
+                out_tx.send(response_line(&request.id, Ok(ops::hello()))).await.is_ok()
+            }
+            Ok(request) => asked.send(request).await.is_ok(),
+            Err(err) => {
+                let reply = response_line(
+                    &Value::Null,
+                    Err(OpError::bad_request(format!("not a request: {err}"))),
+                );
+                out_tx.send(reply).await.is_ok()
+            }
+        };
+        if !goes_on {
+            return Ok(());
+        }
+    }
 }
 
 /// The requests that are answered in line, each before the next one is read: what a person
@@ -917,6 +969,7 @@ async fn handle_request(
             let pane = ops::PaneRef::from_args(&request.args)?;
             let size = ops::requested_size(&request.args)?;
             let target = pane.clone();
+            sized_by().insert(pane.key(), tasks.number);
             let result = spawner
                 .spawn(move |_, ctx| ops::pane_resize(&target, Some(size), ctx))
                 .await
@@ -927,6 +980,7 @@ async fn handle_request(
         "pane.restore" => {
             let pane = ops::PaneRef::from_args(&request.args)?;
             tasks.resized.remove(&pane.key());
+            sized_by().remove(&pane.key());
             spawner
                 .spawn(move |_, ctx| ops::pane_resize(&pane, None, ctx))
                 .await
@@ -1101,6 +1155,52 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), wait)
             .await
             .ok()
+    }
+
+    /// `hello` is answered while everything else a client asked for waits: it is how a phone asks
+    /// whether its line is alive.
+    #[tokio::test]
+    async fn a_sign_of_life_does_not_wait_for_what_is_under_way() {
+        let (phone, mac) = tokio::net::UnixStream::pair().expect("a pair of sockets");
+        let (read_half, _write_half) = mac.into_split();
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
+        // Nobody takes what is asked for: the app is busy.
+        let (asked_tx, mut asked) = mpsc::channel::<Request>(READ_AHEAD);
+        let reader = tokio::spawn(read_requests(read_half, out_tx, asked_tx));
+        let (_phone_reads, mut phone_writes) = phone.into_split();
+        for number in 1..READ_AHEAD {
+            let line = format!("{{\"id\":{number},\"op\":\"state\",\"args\":{{}}}}\n");
+            phone_writes.write_all(line.as_bytes()).await.expect("it is written");
+        }
+        phone_writes
+            .write_all(b"no request\n{\"id\":\"alive\",\"op\":\"hello\"}\n")
+            .await
+            .expect("it is written");
+        let refused = out_rx.recv().await.expect("an answer");
+        assert!(refused.contains("not a request"), "{refused}");
+        let (id, data) = answered(&mut out_rx).await;
+        assert_eq!(id, json!("alive"));
+        assert_eq!(data["protocol"], json!(REMOTE_PROTOCOL_VERSION));
+        // The rest waits in its order, and the end of the client ends the reading.
+        drop(phone_writes);
+        for number in 1..READ_AHEAD {
+            assert_eq!(asked.recv().await.expect("a request").id, json!(number));
+        }
+        assert!(asked.recv().await.is_none());
+        assert_eq!(reader.await.expect("it ended"), Ok(()));
+    }
+
+    /// The size a pane has belongs to the client that asked for it last.
+    #[test]
+    fn a_client_that_ends_takes_only_its_own_size_along() {
+        let (old, new) = (ConnectionTasks::default().number, ConnectionTasks::default().number);
+        assert_ne!(old, new);
+        sized_by().insert("pane of FERN".to_owned(), old);
+        // The phone is back on a new connection and asks again; then the old one ends.
+        sized_by().insert("pane of FERN".to_owned(), new);
+        assert!(!gives_back("pane of FERN", old));
+        assert!(gives_back("pane of FERN", new));
+        assert!(!gives_back("pane of FERN", new));
     }
 
     /// One slow request does not keep the others waiting, and requests about the same
