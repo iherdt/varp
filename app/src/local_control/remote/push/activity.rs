@@ -784,6 +784,36 @@ mod tests {
         assert!(!covers("phone-x", "s-9"));
     }
 
+    /// The activities are held while a look reads a whole conversation, which can take seconds.
+    /// A phone that says something about an activity meanwhile waits for that alone: the one
+    /// thread that serves all phones goes on.
+    #[tokio::test]
+    async fn a_phone_that_waits_for_the_activities_holds_up_nobody_else() {
+        // The session runs here, as a look has found: nothing is looked at for the answer.
+        saw(vec!["s-7".to_owned()], super::super::now());
+        let (holds, held) = tokio::sync::oneshot::channel::<()>();
+        let (let_go, read) = std::sync::mpsc::channel::<()>();
+        let look = std::thread::spawn(move || {
+            let _all = activities();
+            let _ = holds.send(());
+            let _ = read.recv_timeout(Duration::from_secs(10));
+        });
+        held.await.expect("a look holds the activities");
+        let asked = tokio::spawn(async {
+            let args = json!({ "device": "phone-z", "session": "s-7", "address": null });
+            super::super::op("push.activity", &args, None).await
+        });
+        // This test has one thread, as the bridge has.
+        let begun = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(begun.elapsed() < Duration::from_secs(5), "it was held up");
+        assert!(!asked.is_finished());
+        let _ = let_go.send(());
+        let answer = asked.await.expect("it is answered").expect("it is taken");
+        assert_eq!(answer, json!({}));
+        look.join().expect("the look ended");
+    }
+
     #[test]
     fn a_far_copy_is_opened_once_and_tried_again_later() {
         // No copy yet, and a key to seal what it shows with.
