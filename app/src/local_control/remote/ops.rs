@@ -165,7 +165,8 @@ pub(super) fn handle(
     }
 }
 
-fn hello() -> Value {
+/// Made without the app's main thread: `serve_stream` answers it while the app is busy.
+pub(super) fn hello() -> Value {
     json!({
         "protocol": REMOTE_PROTOCOL_VERSION,
         "operations": OPERATIONS,
