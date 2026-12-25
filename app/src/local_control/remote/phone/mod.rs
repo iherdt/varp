@@ -13,6 +13,7 @@
 
 mod bonjour;
 mod invite;
+mod names;
 mod notice;
 mod route;
 mod server;
