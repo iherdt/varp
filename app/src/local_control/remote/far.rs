@@ -2031,6 +2031,8 @@ mod tests {
             let mut call = Command::new("/bin/sh");
             call.args(["-c", &page_script(id, from as u64, before as u64)])
                 .env("HOME", &home)
+                // (Other tests of the app change the path of this process for a while.)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .stdin(Stdio::null())
                 .stderr(Stdio::null());
             page_lines(&printed(call, Duration::from_secs(60)).unwrap()).unwrap()
