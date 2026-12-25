@@ -786,6 +786,15 @@ impl SettingsWidget for PhoneWidget {
                 true,
             )
         };
+        // Said here too: the notification of it is missed while Varp has no window open.
+        let status = match &snapshot.route_by {
+            Some((name, on, at)) if *on == snapshot.route => format!(
+                "{status} Turned {} by \u{201c}{name}\u{201d} {}.",
+                if *on { "on" } else { "off" },
+                Self::when(*at)
+            ),
+            _ => status,
+        };
         column.add_child(
             Flex::column()
                 .with_cross_axis_alignment(CrossAxisAlignment::Start)

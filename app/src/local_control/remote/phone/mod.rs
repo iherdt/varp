@@ -150,6 +150,8 @@ pub struct Snapshot {
     pub route: bool,
     pub route_runs: bool,
     pub route_problem: Option<String>,
+    /// The phone that turned it on or off last, which of the two, and when (Unix seconds).
+    pub route_by: Option<(String, bool, u64)>,
 }
 
 /// Something of the snapshot changed without a click in Settings: a phone turned the way by
@@ -175,6 +177,7 @@ pub fn snapshot() -> Snapshot {
         route: store::folder().is_some_and(|folder| store::route_enabled(&folder)),
         route_runs,
         route_problem,
+        route_by: store::folder().and_then(|folder| store::route_by(&folder)),
         typed: state.invite.as_ref().and(state.typed.clone()),
         away: if state.invite.is_some() {
             state.away.clone()
@@ -263,8 +266,19 @@ fn stop_listening() {
 /// this Mac without a VPN, through a relay or directly (route.rs). Off: the key no longer
 /// answers and the route service forgets this Mac; connections that came that way end.
 pub fn set_route_enabled(on: bool) -> Result<(), String> {
+    turn_route(on)?;
+    // Done at this Mac: no phone's name stands beside it.
+    if let Some(folder) = store::folder() {
+        store::set_route_by(&folder, None);
+    }
+    Ok(())
+}
+
+fn turn_route(on: bool) -> Result<(), String> {
     let folder = store::folder().ok_or("no home folder")?;
     store::set_route_enabled(&folder, on)?;
+    // Off: the service still has to hear of it, now or when it can be asked.
+    store::set_route_off_untold(&folder, !on);
     let Some((runtime, _)) = runtime() else {
         return Ok(());
     };
@@ -292,19 +306,27 @@ pub(super) fn route_set(args: &serde_json::Value, phone: Option<&str>) -> Result
         return Ok(serde_json::json!({ "on": on, "changed": false }));
     };
     if on {
-        set_route_enabled(true)?;
+        turn_route(true)?;
     } else {
         store::set_route_enabled(&folder, false)?;
         match runtime() {
             Some((runtime, _)) => {
-                runtime.spawn(async {
+                let folder = folder.clone();
+                runtime.spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                    let _ = tokio::task::spawn_blocking(|| set_route_enabled(false)).await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        // Turned on again meanwhile, by another phone or at this Mac: what
+                        // still runs goes on.
+                        if store::route_enabled(&folder) { Ok(()) } else { turn_route(false) }
+                    })
+                    .await;
                 });
             }
-            None => set_route_enabled(false)?,
+            None => turn_route(false)?,
         }
     }
+    store::set_route_by(&folder, Some((&name, on)));
+    route::shown_changed();
     log::info!(
         "the way by key was turned {} from the phone \u{201c}{name}\u{201d}",
         if on { "on" } else { "off" }
@@ -379,7 +401,7 @@ pub fn open_pairing() -> Result<Invite, String> {
         expires: SystemTime::now() + invite::LIFETIME,
         name: mac_name(),
         addresses: addresses(),
-        route: route::route(),
+        route: route::here(&folder),
     };
     let mut state = state();
     answer_locked(&mut state, Answer::Deny);
@@ -550,8 +572,15 @@ pub(super) fn start(runtime: &tokio::runtime::Handle, spawner: super::BridgeSpaw
     *RUNTIME
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((runtime.clone(), spawner));
-    if store::folder().is_some_and(|folder| store::enabled(&folder)) {
+    let Some(folder) = store::folder() else {
+        return;
+    };
+    if store::enabled(&folder) {
         listen();
+    }
+    // Turned off while the route service could not be asked: it hears of it now.
+    if !store::route_enabled(&folder) && store::route_off_untold(&folder) {
+        route::forget(runtime, folder);
     }
 }
 
@@ -789,7 +818,7 @@ where
                 "mac": mac_name(),
                 "addresses": addresses(),
                 // Where it is reached by its key, while that is on (route.rs).
-                "route": route::route().map(|route| route.ticket()),
+                "route": store::folder().and_then(|folder| route::here(&folder)).map(|route| route.ticket()),
             })
             .to_string()
         }
