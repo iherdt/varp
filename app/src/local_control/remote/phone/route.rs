@@ -27,7 +27,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
 use super::server::Caller;
-use super::{invite, store};
+use super::{invite, names, store};
 
 /// The route service: who may use the relay, and where the relay is.
 const SERVICE: &str = "https://route.getvarp.app";
@@ -270,6 +270,7 @@ async fn once(
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(key.clone())
         .relay_mode(RelayMode::Custom(RelayMap::from(url)))
+        .dns_resolver(names::of_the_system())
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await
