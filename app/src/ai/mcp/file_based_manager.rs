@@ -402,9 +402,15 @@ impl FileBasedMCPManager {
             FileBasedMCPServerType::ProjectScoped
         };
         let should_autostart = match server_type {
-            FileBasedMCPServerType::GlobalWarp => true,
+            // For Warp's own agent, which needs Warp's servers: without them (Varp) nothing
+            // would use what was started.
+            FileBasedMCPServerType::GlobalWarp => {
+                warp_core::channel::ChannelState::has_warp_server()
+            }
             FileBasedMCPServerType::GlobalThirdParty => {
-                !self.defer_global_warp_autostart && file_based_mcp_enabled
+                warp_core::channel::ChannelState::has_warp_server()
+                    && !self.defer_global_warp_autostart
+                    && file_based_mcp_enabled
             }
             FileBasedMCPServerType::ProjectScoped => false,
         };

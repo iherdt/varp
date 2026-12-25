@@ -131,6 +131,12 @@ impl AuthState {
             return state;
         }
 
+        // Without Warp's servers there is no account (Varp): nothing is read from the keychain,
+        // and nobody is ever signed in, whatever an earlier build may have left there.
+        if !ChannelState::has_warp_server() {
+            return state;
+        }
+
         // Try WARP_USER_SECRET environment variable.
         if let Some(persisted) = option_env!("WARP_USER_SECRET")
             .and_then(|s| serde_json::from_str::<PersistedUser>(s).ok())
