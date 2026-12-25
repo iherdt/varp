@@ -10,6 +10,9 @@
 //! when. Nothing else goes to the relay, which can read this much: an
 //! activity's update cannot be sealed, as iOS shows it without the app.
 //!
+//! The phone knows only what the relay took ([`came`]). What it did not take,
+//! because it was not reached, is told at a later look, for as long as it is so.
+//!
 //! Activities are kept in memory only: they last hours, not days, and the
 //! phone ends one it finds finished when it is opened.
 
@@ -20,10 +23,11 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::super::far::{self, Route};
+use super::Why;
 use super::devices;
 use super::progress::{Progress, Shown};
 use super::seal;
-use super::watch::Doing;
+use super::watch::{Doing, OWED_MOST, pause};
 use super::words::Source;
 
 /// How many activities this Mac keeps at most, for all phones together.
@@ -42,6 +46,14 @@ const MISSING_LOOKS: u8 = 3;
 const NEVER_STARTED: u64 = 120_000;
 
 const RELAY_ANSWERS: Duration = Duration::from_secs(20);
+
+/// What was handed to the relay has come to an end after this long in any case (milliseconds):
+/// longer than [`RELAY_ANSWERS`].
+const UNDER_WAY: u64 = 30_000;
+
+/// An activity whose end was taken is known for this much longer (milliseconds): the notification
+/// about the same end is due a moment later, and is not needed then ([`covers`]).
+const ENDED_KEPT: u64 = 300_000;
 
 /// What the activity shows besides its phase is told again at most this
 /// often (milliseconds): iOS takes only so many updates.
@@ -100,7 +112,15 @@ pub(super) struct Activity {
     /// Milliseconds.
     pub expires: u64,
     pub since: u64,
+    /// What the phone was told last: the relay took it.
     told: Phase,
+    /// The agent has worked since: the next question is another one than the phone was told of.
+    answered: bool,
+    /// What the phone is still to be told: the relay has not taken it yet.
+    owed: Option<Owed>,
+    /// Until when something for it may be on its way to the relay. It is told nothing more
+    /// meanwhile, so that what is told first arrives first.
+    under_way: u64,
     worked: bool,
     idle: u8,
     /// Looks in a row that did not find the session.
@@ -111,16 +131,26 @@ pub(super) struct Activity {
     /// The phone's name for this Mac.
     name: String,
     progress: Option<Progress>,
+    /// What the phone was told last besides the phase.
     shown: Option<Shown>,
     shown_at: u64,
-    /// Told that it ended: gone after this look.
-    ended: bool,
+    /// When the relay took its end. An activity that ended stays until then.
+    ended: Option<u64>,
     /// The copy of a far session's conversation, while the activity lasts.
     feed: Option<far::Feed>,
     /// When opening that copy last failed.
     far_failed: u64,
     /// The key of the paired phone that handed it over: removing that phone ends it.
     phone: Option<String>,
+}
+
+/// A phase that a phone is still to be told.
+#[derive(Debug, Clone, Copy)]
+struct Owed {
+    phase: Phase,
+    /// Since when it is so, and before when it is not tried again (milliseconds).
+    since: u64,
+    next: u64,
 }
 
 /// What is to be told to one activity.
@@ -131,8 +161,11 @@ pub(super) struct Tell {
     pub end: bool,
     pub phase: Phase,
     pub alert: bool,
-    /// What is shown, sealed.
+    /// Since when it is so (milliseconds).
+    pub at: u64,
+    /// What is shown, sealed, and as it is.
     pub data: Option<String>,
+    shown: Option<Shown>,
 }
 
 static ACTIVITIES: Mutex<Vec<Activity>> = Mutex::new(Vec::new());
@@ -182,6 +215,9 @@ fn kept() -> Vec<Activity> {
                 expires: item["expires"].as_u64()?,
                 since: item["since"].as_u64()?,
                 told: Phase::of(item["told"].as_str()?)?,
+                answered: false,
+                owed: None,
+                under_way: 0,
                 worked: item["worked"].as_bool().unwrap_or(false),
                 idle: 0,
                 missing: 0,
@@ -190,7 +226,7 @@ fn kept() -> Vec<Activity> {
                 progress: None,
                 shown: None,
                 shown_at: 0,
-                ended: false,
+                ended: None,
                 feed: None,
                 far_failed: 0,
                 phone: text("phone"),
@@ -204,7 +240,7 @@ fn keep(all: &[Activity]) {
     static LAST: Mutex<String> = Mutex::new(String::new());
     let items: Vec<Value> = all
         .iter()
-        .filter(|activity| !activity.ended)
+        .filter(|activity| activity.ended.is_none())
         .map(|activity| {
             json!({
                 "device": activity.device,
@@ -311,7 +347,8 @@ pub(super) fn op(args: &Value, now: u64, here: bool, phone: Option<&str>) -> Res
     let name = args["name"].as_str().unwrap_or_default().chars().take(60).collect();
     all.retain(|activity| activity.expires > now);
     if all.len() >= MOST {
-        all.remove(0);
+        let ended = all.iter().position(|activity| activity.ended.is_some());
+        all.remove(ended.unwrap_or(0));
     }
     all.push(Activity {
         device: device.to_owned(),
@@ -321,6 +358,9 @@ pub(super) fn op(args: &Value, now: u64, here: bool, phone: Option<&str>) -> Res
         expires,
         since: now,
         told: Phase::Working,
+        answered: false,
+        owed: None,
+        under_way: 0,
         worked: false,
         idle: 0,
         missing: 0,
@@ -329,12 +369,12 @@ pub(super) fn op(args: &Value, now: u64, here: bool, phone: Option<&str>) -> Res
         progress: None,
         shown: None,
         shown_at: 0,
-        ended: false,
+        ended: None,
         feed: None,
         far_failed: 0,
         phone: phone.map(str::to_owned),
     });
-    if let (Some(before), Some(new)) = (before.filter(|before| !before.ended), all.last_mut()) {
+    if let (Some(before), Some(new)) = (before.filter(|before| before.ended.is_none()), all.last_mut()) {
         new.progress = before.progress;
         new.feed = before.feed;
         new.far_failed = before.far_failed;
@@ -358,16 +398,26 @@ pub(super) fn forget(devices: &[String], phone: &str) {
     }
 }
 
-/// Whether `device` has an activity for `session`: it is told there, and
-/// needs no notification besides.
-pub(super) fn covers(device: &str, session: &str) -> bool {
-    activities()
-        .iter()
-        .any(|activity| activity.device == device && activity.session == session)
+/// Whether the activity that `device` has for `session` told it that the session is in `phase`:
+/// then it needs no notification besides. `Some(false)`: it is still to be told, there. `None`:
+/// it has no such activity, or none that anything reaches.
+pub(super) fn covers(device: &str, session: &str, phase: Phase) -> Option<bool> {
+    covered(&activities(), device, session, phase)
+}
+
+fn covered(all: &[Activity], device: &str, session: &str, phase: Phase) -> Option<bool> {
+    let activity = all.iter().find(|activity| activity.device == device && activity.session == session)?;
+    Some(activity.told == phase && !activity.answered)
 }
 
 pub(super) fn any() -> bool {
     !activities().is_empty()
+}
+
+/// Whether one of them still follows its session, which may be on another machine. One that has
+/// ended is only known for a while.
+pub(super) fn any_follows() -> bool {
+    activities().iter().any(|activity| activity.ended.is_none())
 }
 
 /// The sessions this Mac knows of, by id, as the last look found them: a
@@ -411,7 +461,7 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
         let seen = sessions.iter().find(|seen| seen.id == activity.session);
         if let Some((data, shown)) = seen.and_then(|seen| show(activity, seen, tell.phase, &host)) {
             tell.data = Some(data);
-            activity.shown = Some(shown);
+            tell.shown = Some(shown);
             activity.shown_at = now;
         }
         trace(format!(
@@ -423,17 +473,18 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
             seen.is_some_and(|seen| seen.far.is_some()),
             activity.feed.is_some(),
             tell.data.as_ref().map_or(0, String::len),
-            activity.shown.as_ref().is_some_and(|shown| shown.question.is_some()),
-            activity.shown.as_ref().map_or(0, |shown| shown.choices.len()),
+            tell.shown.as_ref().is_some_and(|shown| shown.question.is_some()),
+            tell.shown.as_ref().map_or(0, |shown| shown.choices.len()),
         ));
     }
-    all.retain(|activity| !activity.ended);
     // What is shown changed while the phase stayed: told now and then.
     for activity in all.iter_mut() {
         let asked = activity.told == Phase::Asking
             && activity.shown.as_ref().is_none_or(|shown| shown.question.is_none() && shown.choices.is_empty());
         let every = if asked { QUESTION_SOON } else { SHOWN_EVERY };
-        if tells.iter().any(|tell| tell.address == activity.address) || now.saturating_sub(activity.shown_at) < every {
+        // Not while the phone does not know the phase yet, or something is on its way to it.
+        let busy = activity.ended.is_some() || activity.owed.is_some() || now < activity.under_way;
+        if busy || now.saturating_sub(activity.shown_at) < every {
             continue;
         }
         let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) else { continue };
@@ -449,15 +500,17 @@ pub(super) fn look(sessions: &[Seen], now: u64) -> Vec<Tell> {
             shown.question.is_some(),
             shown.choices.len()
         ));
-        activity.shown = Some(shown);
         activity.shown_at = now;
+        activity.under_way = now + UNDER_WAY;
         tells.push(Tell {
             relay: activity.relay.clone(),
             address: activity.address.clone(),
             end: false,
             phase: activity.told,
             alert: false,
+            at: now,
             data: Some(data),
+            shown: Some(shown),
         });
     }
     keep(&all);
@@ -490,7 +543,7 @@ fn follow_far(sessions: &[Seen], now: u64) {
     let mut wanted: Vec<(String, String, Far)> = Vec::new();
     {
         let mut all = activities();
-        for activity in all.iter_mut() {
+        for activity in all.iter_mut().filter(|activity| activity.ended.is_none()) {
             let Some(seen) = sessions.iter().find(|seen| seen.id == activity.session) else { continue };
             let Some((route, name)) = &seen.far else { continue };
             let what = match activity.feed.as_mut().map(far::Feed::tend) {
@@ -522,7 +575,7 @@ fn follow_far(sessions: &[Seen], now: u64) {
         let mut all = activities();
         // An activity that ended meanwhile needs no copy: it goes as `done` does.
         let Some(activity) = all.iter_mut().find(|activity| activity.address == address && activity.session == session) else { continue };
-        if activity.feed.is_some() {
+        if activity.feed.is_some() || activity.ended.is_some() {
             continue;
         }
         match done {
@@ -576,75 +629,135 @@ fn show(activity: &mut Activity, seen: &Seen, phase: Phase, host: &str) -> Optio
     Some((data, shown))
 }
 
+/// What each activity is to be told now. The same again at every later look for as long as it is
+/// so and the relay has not taken it ([`came`]), with a pause after each try.
 fn step(all: &mut Vec<Activity>, sessions: &[(String, Option<Doing>)], now: u64) -> Vec<Tell> {
     let mut tells = Vec::new();
     all.retain_mut(|activity| {
         if activity.expires <= now {
             return false;
         }
-        let mut tell = |end: bool, phase: Phase, alert: bool| {
-            tells.push(Tell {
-                relay: activity.relay.clone(),
-                address: activity.address.clone(),
-                end,
-                phase,
-                alert,
-                data: None,
-            });
-        };
         let doing = sessions.iter().find(|(key, _)| *key == activity.session).map(|(_, doing)| *doing);
+        if let Some(at) = activity.ended {
+            // What the agent does from now on the phone hears by notifications.
+            let begun = matches!(doing, Some(Some(Doing::Working | Doing::Asking)));
+            return !begun && now.saturating_sub(at) < ENDED_KEPT;
+        }
         activity.missing = if doing.is_none() { activity.missing.saturating_add(1) } else { 0 };
-        match doing {
+        // What the phone does not know yet: whether it is the end, the phase, whether to alert.
+        // What it does is not known just now: then everything stays as it is.
+        let due = match doing {
+            None if activity.missing < MISSING_LOOKS => return true,
             // The session went away: the tab was closed, the agent ended.
-            None if activity.missing < MISSING_LOOKS => true,
             None if now.saturating_sub(activity.since) > NEVER_STARTED || activity.worked => {
-                tell(true, Phase::Stopped, false);
-                activity.ended = true;
-                true
+                Some((true, Phase::Stopped, false))
             }
-            None | Some(None) => true,
+            None | Some(None) => return true,
             Some(Some(Doing::Working)) => {
                 activity.worked = true;
+                activity.answered = true;
                 activity.idle = 0;
-                if activity.told != Phase::Working {
-                    activity.told = Phase::Working;
-                    tell(false, Phase::Working, false);
-                }
-                true
+                (activity.told != Phase::Working).then_some((false, Phase::Working, false))
             }
             Some(Some(Doing::Asking)) => {
                 activity.worked = true;
                 activity.idle = 0;
-                if activity.told != Phase::Asking {
-                    activity.told = Phase::Asking;
-                    tell(false, Phase::Asking, true);
-                }
-                true
+                let known = activity.told == Phase::Asking && !activity.answered;
+                (!known).then_some((false, Phase::Asking, true))
             }
             Some(Some(Doing::Idle)) => {
                 activity.idle = activity.idle.saturating_add(1);
                 let finished = activity.worked && activity.idle >= IDLE_LOOKS;
                 let never = !activity.worked && now.saturating_sub(activity.since) > NEVER_STARTED;
-                if finished || never {
-                    tell(true, Phase::Done, finished);
-                    activity.ended = true;
-                }
-                true
+                (finished || never).then_some((true, Phase::Done, finished))
             }
+        };
+        let Some((end, phase, alert)) = due else {
+            activity.owed = None;
+            return true;
+        };
+        let owed = match activity.owed {
+            Some(owed) if owed.phase == phase => owed,
+            _ => Owed { phase, since: now, next: now },
+        };
+        activity.owed = Some(owed);
+        if now < activity.under_way || now < owed.next {
+            return true;
         }
+        if now.saturating_sub(owed.since) >= OWED_MOST {
+            // Given up. An activity that has ended goes with that.
+            return !end;
+        }
+        activity.under_way = now + UNDER_WAY;
+        tells.push(Tell {
+            relay: activity.relay.clone(),
+            address: activity.address.clone(),
+            end,
+            phase,
+            alert,
+            at: owed.since,
+            data: None,
+            shown: None,
+        });
+        true
     });
     tells
 }
 
-/// Hands one update to the relay. An address the relay no longer takes is
-/// forgotten.
-pub(super) async fn send(tell: Tell, now: u64) {
+/// Puts down what became of `tell`. `why` says why the relay did not take it, `None` that it did.
+fn came(all: &mut Vec<Activity>, tell: &Tell, why: Option<Why>, now: u64) {
+    all.retain_mut(|activity| {
+        if activity.address != tell.address {
+            return true;
+        }
+        activity.under_way = 0;
+        // Something else may be owed by now, also another question or another end than this one:
+        // the relay may take longer than the agent takes to go on.
+        let owed = activity.owed.as_mut().filter(|owed| owed.phase == tell.phase && owed.since == tell.at);
+        match why {
+            Some(Why::Passes) => {
+                match owed {
+                    Some(owed) => owed.next = now + pause(now.saturating_sub(owed.since)),
+                    // Only what is shown did not get out: that is not tried at every look for as
+                    // long as the relay is away.
+                    None => activity.shown_at = now + SHOWN_EVERY,
+                }
+                return true;
+            }
+            // Nothing reaches it any more: the phone gets notifications again.
+            Some(Why::Gone) => return false,
+            Some(Why::Refused) if tell.end => return false,
+            // It is not told a second time what the relay will not take a second time either.
+            Some(Why::Refused) | None => {}
+        }
+        if owed.is_some() {
+            activity.owed = None;
+            activity.answered = false;
+        } else if tell.end {
+            // The agent has begun something new since: the phone hears of that by notifications.
+            return false;
+        }
+        activity.told = tell.phase;
+        if tell.shown.is_some() {
+            activity.shown.clone_from(&tell.shown);
+        }
+        if tell.end {
+            activity.ended = Some(now);
+            // The copy of a far conversation ends with it.
+            (activity.feed, activity.progress) = (None, None);
+        }
+        true
+    });
+}
+
+/// Hands one update to the relay, and puts down what became of it. No look waits for this.
+pub(super) async fn send(tell: Tell) {
     let body = json!({
         "to": tell.address,
         "activity": {
             "event": if tell.end { "end" } else { "update" },
             "phase": tell.phase.word(),
-            "at": now / 1000,
+            "at": tell.at / 1000,
             "alert": tell.alert,
             "data": tell.data,
         },
@@ -656,56 +769,70 @@ pub(super) async fn send(tell: Tell, now: u64) {
         .json(&body)
         .send()
         .await;
-    match sent {
-        Ok(response) if response.status().as_u16() == 200 => {}
+    let why = match sent {
+        Ok(response) if response.status().as_u16() == 200 => None,
         Ok(response) => {
             let status = response.status().as_u16();
             log::info!("a Live Activity was not told: the relay answered {status}");
             trace(format!("relay answered {status}"));
-            if status == 410 || status == 400 {
-                let mut all = activities();
-                all.retain(|activity| activity.address != tell.address);
-                keep(&all);
-            }
+            Some(if status == 410 || status == 400 { Why::Gone } else { Why::of(status) })
         }
         Err(_) => {
             log::info!("a Live Activity was not told: the relay could not be reached");
             trace("relay not reached".to_owned());
+            Some(Why::Passes)
         }
-    }
+    };
+    // Not on this thread, which serves all phones: a look may hold the activities for seconds.
+    let put_down = tokio::task::spawn_blocking(move || {
+        let mut all = activities();
+        came(&mut all, &tell, why, super::now());
+        keep(&all);
+    });
+    let _ = put_down.await;
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::watch::Watch;
     use super::*;
+
+    const HOUR: u64 = 3_600_000;
 
     fn started(session: &str, at: u64) -> Activity {
         Activity {
             device: "phone".to_owned(),
             session: session.to_owned(),
             relay: "https://push.example".to_owned(),
-            address: "v1.a".to_owned(),
-            expires: at + 3_600_000,
+            address: format!("v1.{session}"),
+            expires: at + 12 * HOUR,
             since: at,
             told: Phase::Working,
+            answered: false,
+            owed: None,
+            under_way: 0,
             worked: false,
             idle: 0,
-        missing: 0,
+            missing: 0,
             key: None,
             name: String::new(),
             progress: None,
             shown: None,
             shown_at: 0,
-            ended: false,
+            ended: None,
             feed: None,
             far_failed: 0,
             phone: None,
         }
     }
 
+    /// A look after which the relay takes everything at once.
     fn step(all: &mut Vec<Activity>, sessions: &[(String, Option<Doing>)], now: u64) -> Vec<Tell> {
         let tells = super::step(all, sessions, now);
-        all.retain(|activity| !activity.ended);
+        for tell in &tells {
+            came(all, tell, None, now);
+        }
+        all.retain(|activity| activity.ended.is_none());
         tells
     }
 
@@ -763,10 +890,198 @@ mod tests {
         assert!(all.is_empty());
     }
 
+    /// The phone knows only what the relay took: the rest is told again, after a pause, with the
+    /// time from which on it was so.
+    #[test]
+    fn what_the_relay_did_not_take_is_told_again() {
+        let mut all = vec![started("s", 0)];
+        let look = |all: &mut Vec<Activity>, doing: Doing, now: u64| {
+            super::step(all, &[("s".to_owned(), Some(doing))], now)
+        };
+        assert!(look(&mut all, Doing::Working, 5_000).is_empty());
+        let asks = look(&mut all, Doing::Asking, 10_000);
+        assert_eq!(told(&asks), vec![(false, Phase::Asking, true)]);
+        // On its way: nothing more meanwhile, and the phone is not known to have it.
+        assert!(look(&mut all, Doing::Asking, 15_000).is_empty());
+        assert_eq!(covered(&all, "phone", "s", Phase::Asking), Some(false));
+        came(&mut all, &asks[0], Some(Why::Passes), 16_000);
+        assert!(look(&mut all, Doing::Asking, 20_000).is_empty());
+        let asks = look(&mut all, Doing::Asking, 25_000);
+        assert_eq!(told(&asks), vec![(false, Phase::Asking, true)]);
+        assert_eq!(asks[0].at, 10_000);
+        came(&mut all, &asks[0], None, 26_000);
+        assert_eq!(covered(&all, "phone", "s", Phase::Asking), Some(true));
+        assert!(look(&mut all, Doing::Asking, 30_000).is_empty());
+
+        // It works again, which the phone never hears of, and asks something else: that is news.
+        let works = look(&mut all, Doing::Working, 35_000);
+        assert_eq!(told(&works), vec![(false, Phase::Working, false)]);
+        came(&mut all, &works[0], Some(Why::Passes), 36_000);
+        assert_eq!(covered(&all, "phone", "s", Phase::Asking), Some(false));
+        let asks = look(&mut all, Doing::Asking, 40_000);
+        assert_eq!(told(&asks), vec![(false, Phase::Asking, true)]);
+        came(&mut all, &asks[0], None, 41_000);
+
+        // Something else is on its way when the work ends: the end waits for it, and its time does
+        // not change with that.
+        let mut other = vec![started("s", 0)];
+        look(&mut other, Doing::Working, 5_000);
+        let asks = look(&mut other, Doing::Asking, 10_000);
+        look(&mut other, Doing::Idle, 15_000);
+        assert!(look(&mut other, Doing::Idle, 20_000).is_empty());
+        came(&mut other, &asks[0], None, 24_000);
+        let end = look(&mut other, Doing::Idle, 25_000);
+        assert_eq!((told(&end), end[0].at), (vec![(true, Phase::Done, true)], 20_000));
+
+        // The end: the activity stays until it was taken, and is given up after some hours.
+        look(&mut all, Doing::Idle, 45_000);
+        let end = look(&mut all, Doing::Idle, 50_000);
+        assert_eq!(told(&end), vec![(true, Phase::Done, true)]);
+        came(&mut all, &end[0], Some(Why::Passes), 51_000);
+        assert_eq!(covered(&all, "phone", "s", Phase::Done), Some(false));
+        let end = look(&mut all, Doing::Idle, 50_000 + 5 * HOUR);
+        assert_eq!((told(&end), end[0].at), (vec![(true, Phase::Done, true)], 50_000));
+        came(&mut all, &end[0], Some(Why::Passes), 51_000 + 5 * HOUR);
+        assert_eq!(all.len(), 1);
+        assert!(look(&mut all, Doing::Idle, 50_000 + 6 * HOUR).is_empty());
+        assert!(all.is_empty());
+    }
+
+    /// The relay may take longer than the agent takes to go on. A question that comes before the
+    /// one before it is known to have arrived is told as well, and what follows an end is not
+    /// taken for that end.
+    #[test]
+    fn what_comes_while_the_relay_is_slow_is_news_too() {
+        let mut all = vec![started("s", 0)];
+        let look = |all: &mut Vec<Activity>, doing: Doing, now: u64| {
+            super::step(all, &[("s".to_owned(), Some(doing))], now)
+        };
+        look(&mut all, Doing::Working, 5_000);
+        let first = look(&mut all, Doing::Asking, 10_000);
+        assert!(look(&mut all, Doing::Working, 15_000).is_empty());
+        assert!(look(&mut all, Doing::Asking, 20_000).is_empty());
+        came(&mut all, &first[0], None, 21_000);
+        assert_eq!(covered(&all, "phone", "s", Phase::Asking), Some(false));
+        let second = look(&mut all, Doing::Asking, 25_000);
+        assert_eq!((told(&second), second[0].at), (vec![(false, Phase::Asking, true)], 20_000));
+        came(&mut all, &second[0], None, 26_000);
+        assert_eq!(covered(&all, "phone", "s", Phase::Asking), Some(true));
+
+        // Only what is shown did not get out: it is not tried again at the very next look.
+        let shown = Tell { alert: false, at: 27_000, ..second[0].clone() };
+        came(&mut all, &shown, Some(Why::Passes), 28_000);
+        assert_eq!(all[0].shown_at, 28_000 + SHOWN_EVERY);
+        assert_eq!(covered(&all, "phone", "s", Phase::Asking), Some(true));
+
+        look(&mut all, Doing::Idle, 30_000);
+        let end = look(&mut all, Doing::Idle, 35_000);
+        assert_eq!(told(&end), vec![(true, Phase::Done, true)]);
+        assert!(look(&mut all, Doing::Working, 40_000).is_empty());
+        came(&mut all, &end[0], None, 41_000);
+        assert_eq!(covered(&all, "phone", "s", Phase::Done), None);
+    }
+
+    /// Nothing reaches a banner whose address is no good any more: its phone gets notifications
+    /// again. One update that the relay will not take is not tried a second time.
+    #[test]
+    fn what_the_relay_refuses_is_not_told_again() {
+        let asking = [("s".to_owned(), Some(Doing::Asking))];
+        let mut all = vec![started("s", 0)];
+        let asks = super::step(&mut all, &asking, 5_000);
+        came(&mut all, &asks[0], Some(Why::Refused), 6_000);
+        assert!(super::step(&mut all, &asking, 90_000).is_empty());
+        assert_eq!(all.len(), 1);
+        for why in [Why::Gone, Why::Refused] {
+            let mut all = vec![started("s", 0), started("t", 0)];
+            let gone = super::step(&mut all, &[], 200_000);
+            assert!(gone.is_empty(), "missing from one look only");
+            super::step(&mut all, &[], 205_000);
+            let ends = super::step(&mut all, &[], 210_000);
+            assert_eq!(ends.len(), 2);
+            came(&mut all, &ends[0], Some(why), 211_000);
+            assert_eq!(covered(&all, "phone", "s", Phase::Stopped), None);
+            assert_eq!(covered(&all, "phone", "t", Phase::Stopped), Some(false));
+        }
+    }
+
+    /// A session that has finished is told to a phone once, in the order `run` goes: by the
+    /// activity the phone has for it, or by a notification when nothing reaches that activity.
+    #[test]
+    fn a_session_that_finished_is_told_once_to_a_phone_with_an_activity() {
+        for (why, ends, notifications) in [(None, 1, 0), (Some(Why::Gone), 0, 1)] {
+            let mut all = vec![started("s", 0)];
+            let mut watch = Watch::default();
+            let mut heard = (0, 0);
+            for look in 1..=20 {
+                let now = look * 5_000;
+                let doing = if look <= 3 { Doing::Working } else { Doing::Idle };
+                let due = watch.step(now, &[("s".to_owned(), Some(doing), 0)], || true);
+                let tells = super::step(&mut all, &[("s".to_owned(), Some(doing))], now);
+                // The notification is not needed, or not yet: as in `about`.
+                for due in due {
+                    match covered(&all, "phone", "s", Phase::Done) {
+                        Some(true) => {}
+                        Some(false) => watch.again(&due, now),
+                        None => heard.1 += 1,
+                    }
+                }
+                for tell in tells {
+                    came(&mut all, &tell, why, now + 1_000);
+                    heard.0 += usize::from(why.is_none() && tell.alert);
+                }
+            }
+            assert_eq!(heard, (ends, notifications), "{why:?}");
+        }
+        // What the agent does after that is news again.
+        let mut all = vec![started("s", 0)];
+        let look = |doing| [("s".to_owned(), Some(doing))];
+        super::step(&mut all, &look(Doing::Working), 5_000);
+        super::step(&mut all, &look(Doing::Idle), 10_000);
+        let end = super::step(&mut all, &look(Doing::Idle), 15_000);
+        came(&mut all, &end[0], None, 16_000);
+        super::step(&mut all, &look(Doing::Idle), 20_000);
+        assert_eq!(covered(&all, "phone", "s", Phase::Done), Some(true));
+        super::step(&mut all, &look(Doing::Working), 25_000);
+        assert_eq!(covered(&all, "phone", "s", Phase::Done), None);
+    }
+
+    /// The same with the relay itself, which is not reached.
+    #[tokio::test]
+    async fn an_activity_hears_later_when_the_relay_is_not_reached() {
+        // In a test the app's settings come with a stand-in web server that cannot be made on
+        // one of the runtime's own threads: made here, before the first request.
+        let settings = tokio::task::spawn_blocking(|| {
+            let _ = warp_core::channel::ChannelState::server_root_url();
+        });
+        settings.await.expect("the settings");
+        let now = super::super::now();
+        let args = json!({ "device": "phone-n", "session": "s-n", "relay": "http://127.0.0.1:9",
+            "address": "v1.nobody", "expires": now + 12 * HOUR });
+        op(&args, now, true, None).expect("taken");
+        // Taken out of what all tests share before anything else looks at it.
+        let own = || -> Vec<Activity> {
+            let mut all = activities();
+            let (own, others) = std::mem::take(&mut *all).into_iter().partition(|activity: &Activity| activity.session == "s-n");
+            *all = others;
+            own
+        };
+        let mut all = own();
+        let asking = [("s-n".to_owned(), Some(Doing::Asking))];
+        let asks = super::step(&mut all, &asking, now);
+        assert_eq!(told(&asks), vec![(false, Phase::Asking, true)]);
+        activities().append(&mut all);
+        send(asks[0].clone()).await;
+        let mut all = own();
+        assert_eq!(covered(&all, "phone-n", "s-n", Phase::Asking), Some(false));
+        let again = super::step(&mut all, &asking, now + 60_000);
+        assert_eq!(told(&again), vec![(false, Phase::Asking, true)]);
+    }
+
     #[test]
     fn a_phone_hands_over_an_activity_and_takes_it_back() {
         let args = json!({ "device": "phone-x", "session": "s-9",
             "relay": "https://push.example/", "address": "v1.abc", "expires": 9_000_000u64 });
+        let covers = |device: &str, session: &str| covers(device, session, Phase::Asking).is_some();
         assert_eq!(op(&args, 1_000, false, None).expect("answered"), json!({ "here": false }));
         assert!(!covers("phone-x", "s-9"));
         op(&args, 1_000, true, None).expect("taken");
