@@ -18,12 +18,26 @@
 //! A session is told about from the second look on. What it was doing when it
 //! was first seen is where it starts: nobody is told that an agent asks which
 //! has been asking since before the app ran.
+//!
+//! What was due and did not get out, because the relay was not reached, is due
+//! again a little later ([`Watch::again`]), for as long as it is so. Whether the
+//! person is there is asked anew then. So every phone has a [`Watch`] of its own:
+//! one that heard of it is not told twice because another one did not.
 
 use std::collections::HashMap;
 
 /// Milliseconds.
 pub(super) const ASK_SETTLES: u64 = 10_000;
 pub(super) const DONE_SETTLES: u64 = 5_000;
+
+/// What did not get out is tried again for this long at most.
+pub(super) const OWED_MOST: u64 = 6 * 3_600_000;
+
+/// For how long it is left alone after a try, when the first one was `ago`: only until the next
+/// look at first, for a line that is away for a moment, and never for more than a minute.
+pub(super) fn pause(ago: u64) -> u64 {
+    (ago / 4).clamp(5_000, 60_000)
+}
 
 /// What an agent does, as far as a notification cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +72,14 @@ pub(super) enum Due {
     },
 }
 
+impl Due {
+    pub(super) fn session(&self) -> &str {
+        match self {
+            Self::Ask { session } | Self::Done { session, .. } => session,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Track {
     doing: Doing,
@@ -67,6 +89,8 @@ struct Track {
     asking: Option<(u64, bool)>,
     /// A turn that ended and is not told yet: when, and how long it took.
     finished: Option<(u64, u64)>,
+    /// What was due did not get out: when that was first known, and when it is tried again.
+    owed: Option<(u64, u64)>,
 }
 
 /// The sessions that are followed, by a key that tells them apart.
@@ -107,6 +131,7 @@ impl Watch {
                         working_since: working.then(|| since.unwrap_or(now)),
                         asking: (doing == Doing::Asking).then_some((now, true)),
                         finished: None,
+                        owed: None,
                     };
                     self.tracks.insert(session.clone(), track);
                     continue;
@@ -132,6 +157,10 @@ impl Watch {
                     }
                 }
                 track.doing = doing;
+                track.owed = None;
+            }
+            if track.owed.is_some_and(|(_, next)| now < next) {
+                continue;
             }
             if let Some((since, told)) = &mut track.asking
                 && !*told
@@ -156,6 +185,28 @@ impl Watch {
             }
         }
         due
+    }
+
+    /// `due` did not get out. It is due again after a pause ([`pause`]), for as long as the agent
+    /// does nothing else, and for [`OWED_MOST`] at most.
+    pub(super) fn again(&mut self, due: &Due, now: u64) {
+        let Some(track) = self.tracks.get_mut(due.session()) else {
+            return;
+        };
+        let (first, _) = track.owed.unwrap_or((now, now));
+        let ago = now.saturating_sub(first);
+        if ago >= OWED_MOST {
+            return;
+        }
+        match (due, &mut track.asking) {
+            (Due::Ask { .. }, Some((_, told))) => *told = false,
+            // It has settled already. A turn that ended after it takes its place.
+            (Due::Done { worked, .. }, None) if track.doing == Doing::Idle => {
+                track.finished.get_or_insert((0, *worked));
+            }
+            _ => return,
+        }
+        track.owed = Some((first, now + pause(ago)));
     }
 }
 

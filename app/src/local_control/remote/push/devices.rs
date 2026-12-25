@@ -226,10 +226,6 @@ pub(super) fn all() -> Vec<Device> {
     current().clone().unwrap_or_default()
 }
 
-pub(super) fn any() -> bool {
-    current().as_ref().is_some_and(|devices| !devices.is_empty())
-}
-
 pub(super) fn get(device: &str) -> Option<Device> {
     current()
         .as_ref()?

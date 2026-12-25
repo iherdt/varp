@@ -16,8 +16,8 @@ use crate::terminal::model::TerminalModel;
 use crate::workspace::Workspace;
 
 /// Where the ids of this run begin: behind those of every run before it, 65,536 for each second
-/// that went by. An id is a number of its own then, and never that of another tab after the app
-/// was started again.
+/// that went by. An id is a number of its own then, and never that of another tab or window after
+/// the app was started again.
 pub(super) fn first_id(now: SystemTime) -> usize {
     let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     (seconds << 16) as usize
@@ -317,7 +317,7 @@ mod tests {
     use std::time::Duration;
 
     use warp_terminal::model::BlockIndex;
-    use warpui::App;
+    use warpui::{App, WindowId};
 
     use super::*;
     use crate::terminal::event::BlockMetadataReceivedEvent;
@@ -339,6 +339,22 @@ mod tests {
         // Counted from 0, the first tab of this run would have the id of an earlier one.
         assert_ne!(at(STARTED), 0);
         assert_ne!(first_id(SystemTime::now()), 0);
+    }
+
+    /// Windows are numbered on from where a run begins, as tabs are, and never back.
+    #[test]
+    fn a_window_has_no_id_of_an_earlier_run() {
+        let next = || {
+            WindowId::new()
+                .to_string()
+                .parse::<usize>()
+                .expect("a number")
+        };
+        let first = next() + 1_000;
+        WindowId::begin_at(first);
+        assert!(next() >= first);
+        WindowId::begin_at(0);
+        assert!(next() > first);
     }
 
     #[test]

@@ -18,10 +18,10 @@ mod route;
 mod server;
 mod store;
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 pub use invite::Invite;
 pub(super) use route::register as route_register;
@@ -42,6 +42,10 @@ pub struct Request {
     /// Which request this is: a click meant for an earlier one does not answer it.
     round: u64,
     answer: Option<oneshot::Sender<Answer>>,
+    /// The key of the phone, and what rings when it asks over another connection whether it is
+    /// in yet ([`asks`]).
+    key: String,
+    asks: Arc<Notify>,
 }
 
 /// What the person did with a waiting phone.
@@ -51,6 +55,8 @@ enum Answer {
     Deny,
     /// Clicked a code the phone does not show.
     Mismatch,
+    /// Nothing: the phone was gone first ([`gone`]).
+    Gone,
 }
 
 /// A waiting phone as Settings > Remote Control shows it.
@@ -111,6 +117,11 @@ const MOST_EXCHANGES: u8 = 8;
 
 /// How long a phone has to say the value it promised.
 const EXCHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// For how long a phone that waits for the click may be silent once its connection has ended. It
+/// asks `check` over others, three seconds after the last one ended. On a poor line one that comes
+/// to nothing takes a quarter of a minute, and two of them in a row are no sign that it is gone.
+const ASKS_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// How long phones found on the network are refused after one was turned away.
 const NEARBY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -441,6 +452,34 @@ pub(super) fn takes_unpaired() -> bool {
     pairing_open() || state().request.is_some()
 }
 
+/// A phone asks whether it is in yet (`check`): the one that waits for the click still waits.
+fn asks(key: &str) {
+    if let Some(request) = state()
+        .request
+        .as_ref()
+        .filter(|request| request.key == key)
+    {
+        request.asks.notify_one();
+    }
+}
+
+/// Comes back when the phone that waits for the click is gone: its channel has ended, and it has
+/// stopped asking over other connections too. A click would let in a phone that has thrown its
+/// key away.
+async fn gone<S>(stream: &mut S, asks: &Notify)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+    // It has said all it has to say: what is read here is the end of the channel.
+    let mut more = [0u8; 32];
+    while stream.read(&mut more).await.is_ok_and(|read| read > 0) {}
+    while tokio::time::timeout(ASKS_WITHIN, asks.notified())
+        .await
+        .is_ok()
+    {}
+}
+
 pub fn close_pairing() {
     let mut state = state();
     answer_locked(&mut state, Answer::Deny);
@@ -737,6 +776,7 @@ where
             }
         }
     };
+    let asks = Arc::new(Notify::new());
     let (receiver, expires, round) = {
         let mut state = state();
         // The exchange took a moment: pairing may have ended, or another phone got there first.
@@ -765,6 +805,8 @@ where
             contested: false,
             round,
             answer: Some(sender),
+            key: phone_key.clone(),
+            asks: asks.clone(),
         });
         (receiver, expires, round)
     };
@@ -775,9 +817,13 @@ where
         .duration_since(SystemTime::now())
         .unwrap_or_default()
         + std::time::Duration::from_secs(60);
-    let answer = match tokio::time::timeout(wait, receiver).await {
-        Ok(Ok(answer)) => answer,
-        _ => Answer::Deny,
+    let answer = tokio::select! {
+        biased;
+        answer = tokio::time::timeout(wait, receiver) => match answer {
+            Ok(Ok(answer)) => answer,
+            _ => Answer::Deny,
+        },
+        _ = gone(stream, &asks) => Answer::Gone,
     };
     {
         // Any answer ends pairing: the code is used up.
@@ -794,14 +840,14 @@ where
         if state.invite_round == opened {
             state.invite = None;
         }
-        if nearby && answer != Answer::Allow {
+        if nearby && matches!(answer, Answer::Deny | Answer::Mismatch) {
             state.nearby_refused = Some(std::time::Instant::now());
         }
     }
-    log::info!("pairing: the person answered {answer:?}");
+    log::info!("pairing: it ended with {answer:?}");
     match answer {
         Answer::Allow => {}
-        Answer::Deny => return fail("denied"),
+        Answer::Deny | Answer::Gone => return fail("denied"),
         Answer::Mismatch => return fail("mismatch"),
     }
     let saved = store::folder()
@@ -1142,6 +1188,34 @@ mod tests {
         assert_eq!(route_wish(&folder, &on, Some("ssh-ed25519 AAAAfern")), Ok((true, None)));
         assert_eq!(route_wish(&folder, &off, Some("ssh-ed25519 AAAAfern")), Ok((false, Some("FERN".to_owned()))));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The question is withdrawn when the phone is gone, and not before: a phone whose connection
+    /// broke asks over others whether it is in, and still gets there by the click.
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_still_asks_is_not_gone() {
+        const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+        let asks = Notify::new();
+        let (mut mac, phone) = tokio::io::duplex(64);
+        // It waits for the click on its own channel, and has nothing to say.
+        let waits = tokio::time::timeout(10 * MINUTE, gone(&mut mac, &asks)).await;
+        assert!(waits.is_err());
+        drop(phone);
+        let broke = tokio::time::Instant::now();
+        let asking = async {
+            for _ in 0..12 {
+                tokio::time::sleep(MINUTE / 6).await;
+                asks.notify_one();
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = gone(&mut mac, &asks) => {}
+            _ = asking => {}
+        }
+        let lasted = broke.elapsed();
+        let last = 2 * MINUTE + ASKS_WITHIN;
+        assert!(lasted >= last && lasted < last + MINUTE / 6, "{lasted:?}");
     }
 
     #[test]

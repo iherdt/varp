@@ -20,6 +20,10 @@
 //!   nothing is sent;
 //! - a phone on which the session is open right now (`push.seen`) is not told
 //!   about that session.
+//!
+//! What the relay did not take because it was not reached is told later, for as
+//! long as it is so ([`Why::Passes`], `watch`): a Mac on a poor line may have no
+//! internet just when an agent asks.
 
 mod activity;
 mod devices;
@@ -36,7 +40,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
 
+use self::activity::Phase;
 use self::devices::{Device, Last};
 use self::watch::{Doing, Due, Watch};
 use self::words::Source;
@@ -139,7 +145,7 @@ pub(super) async fn op(op: &str, args: &Value, phone: Option<&str>) -> OpResult 
             tell(&device, "test", &message, None, TEST_KEPT)
                 .await
                 .map(|()| json!({}))
-                .map_err(|error| OpError::new("push_failed", error))
+                .map_err(|(_, error)| OpError::new("push_failed", error))
         }
         "push.activity" => {
             let session = args["session"].as_str().unwrap_or_default().to_owned();
@@ -205,7 +211,7 @@ pub(super) fn paired(phone: &str) {
                 "host": host,
                 "text": text,
             });
-            if let Err(error) = tell(&device, "paired", &message, None, DONE_KEPT).await {
+            if let Err((_, error)) = tell(&device, "paired", &message, None, DONE_KEPT).await {
                 log::info!("a phone was not told of the new one: {error}");
             }
         }
@@ -238,30 +244,60 @@ async fn shows(session: String) -> bool {
     .unwrap_or(false)
 }
 
+/// A notification on its way to the relay.
+struct Telling {
+    /// The phone it is for.
+    phone: String,
+    due: Due,
+    /// Whether it is due again.
+    task: JoinHandle<bool>,
+}
+
 async fn run(spawner: BridgeSpawner) {
-    let mut watch = Watch::default();
+    // What each phone was told, by its id.
+    let mut watches: HashMap<String, Watch> = HashMap::new();
+    // No look waits for the relay: one that is not reached says so after a while only.
+    let mut telling: Vec<Telling> = Vec::new();
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
-        let wanted = tokio::task::spawn_blocking(devices::any).await;
-        if !wanted.unwrap_or(false) && !activity::any() {
-            // A phone that registers later starts with what is so then.
-            watch = Watch::default();
+        let (ended, going): (Vec<_>, Vec<_>) =
+            telling.into_iter().partition(|one| one.task.is_finished());
+        telling = going;
+        for one in ended {
+            if let (Ok(true), Some(watch)) = (one.task.await, watches.get_mut(&one.phone)) {
+                watch.again(&one.due, now());
+            }
+        }
+        let phones = tokio::task::spawn_blocking(devices::all)
+            .await
+            .unwrap_or_default();
+        // A phone that registers later starts with what is so then.
+        watches.retain(|id, _| phones.iter().any(|phone| phone.device == *id));
+        if phones.is_empty() && !activity::any() {
             continue;
         }
         let Ok(panes) = spawner.spawn(|_, ctx| shown::panes(ctx)).await else {
             return;
         };
-        // The watch goes along and comes back: asking who is there asks tmux.
+        // The watches go along and come back: asking who is there asks tmux.
         let looked = tokio::task::spawn_blocking(move || {
-            // Sessions of other machines matter only to an activity.
-            let Some((sessions, seen_here, far)) = look(panes, activity::any()) else {
-                return (watch, None);
+            // Sessions of other machines matter only to an activity, and only until it has ended.
+            let Some((sessions, seen_here, far)) = look(panes, activity::any_follows()) else {
+                return (watches, None);
             };
             let seen: Vec<_> = sessions
                 .iter()
                 .map(|session| (session.key.clone(), session.doing, session.since))
                 .collect();
-            let due = watch.step(now(), &seen, || there::away(&seen_here));
+            // Asked once for all phones, and only when something is due.
+            let mut known = None;
+            let mut away = || *known.get_or_insert_with(|| there::away(&seen_here));
+            let mut due = Vec::new();
+            for phone in phones {
+                let watch = watches.entry(phone.device.clone()).or_default();
+                let news = watch.step(now(), &seen, &mut away);
+                due.extend(news.into_iter().map(|due| (phone.clone(), due)));
+            }
             let ids = sessions.iter().map(|session| session.id.clone()).chain(far.iter().map(|seen| seen.id.clone())).collect();
             activity::saw(ids, now());
             let tells = match activity::any() {
@@ -280,29 +316,39 @@ async fn run(spawner: BridgeSpawner) {
                 }
                 false => Vec::new(),
             };
-            (watch, Some((sessions, due, tells)))
+            (watches, Some((sessions, due, tells)))
         });
         let Ok((kept, found)) = looked.await else {
-            watch = Watch::default();
+            watches = HashMap::new();
             continue;
         };
-        watch = kept;
+        watches = kept;
         // It could not be told what runs: nothing has changed for all that is known.
         let Some((sessions, due, tells)) = found else {
             continue;
         };
         for tell in tells {
-            activity::send(tell, now()).await;
+            tokio::spawn(activity::send(tell));
         }
-        for due in due {
-            let (key, kind, worked) = match &due {
-                Due::Ask { session } => (session, "ask", None),
-                Due::Done { session, worked } => (session, "done", Some(*worked)),
-            };
-            let Some(session) = sessions.iter().find(|session| session.key == *key) else {
+        for (phone, due) in due {
+            let Some(session) = sessions.iter().find(|session| session.key == due.session()) else {
                 continue;
             };
-            about(session.clone(), kind, worked).await;
+            // One at a time about a session: what is older must not arrive after what is newer.
+            let waits = telling
+                .iter()
+                .any(|one| one.phone == phone.device && one.due.session() == due.session());
+            if waits {
+                if let Some(watch) = watches.get_mut(&phone.device) {
+                    watch.again(&due, now());
+                }
+                continue;
+            }
+            telling.push(Telling {
+                phone: phone.device.clone(),
+                task: tokio::spawn(about(phone, session.clone(), due.clone())),
+                due,
+            });
         }
     }
 }
@@ -401,26 +447,25 @@ fn wants(device: &Device, session: &Session, kind: &str, worked: Option<u64>) ->
     wanted && !device.muted.contains(name)
 }
 
-/// Tells every phone that wants to hear it.
-async fn about(session: Session, kind: &'static str, worked: Option<u64>) {
-    let Ok(all) = tokio::task::spawn_blocking(devices::all).await else {
-        return;
+/// Tells a phone what is `due`, if it wants to hear it. Whether it is due again: the relay did not
+/// take it for now, or a Live Activity of that phone has yet to tell it.
+async fn about(device: Device, session: Session, due: Due) -> bool {
+    let (kind, worked, phase) = match due {
+        Due::Ask { .. } => ("ask", None, Phase::Asking),
+        Due::Done { worked, .. } => ("done", Some(worked), Phase::Done),
     };
-    let phones: Vec<Device> = all
-        .into_iter()
-        .filter(|device| wants(device, &session, kind, worked))
-        // A Live Activity of that phone tells about this session already.
-        .filter(|device| !activity::covers(&device.device, &session.id))
-        .filter(|device| {
-            let open = session
-                .shown
-                .as_ref()
-                .is_some_and(|(_, pane)| looks_at(&device.device, pane));
-            !open
-        })
-        .collect();
-    if phones.is_empty() {
-        return;
+    if !wants(&device, &session, kind, worked) {
+        return false;
+    }
+    let shown = session.shown.as_ref();
+    if shown.is_some_and(|(_, pane)| looks_at(&device.device, pane)) {
+        return false;
+    }
+    // Not on this thread, which serves all phones: a look may hold the activities for seconds.
+    let (phone, id) = (device.device.clone(), session.id.clone());
+    let covers = tokio::task::spawn_blocking(move || activity::covers(&phone, &id, phase));
+    if let Some(told) = covers.await.ok().flatten() {
+        return !told;
     }
     let source = session.words.clone();
     let text = tokio::task::spawn_blocking(move || match kind {
@@ -430,33 +475,37 @@ async fn about(session: Session, kind: &'static str, worked: Option<u64>) {
     .await
     .ok()
     .flatten();
-    for device in phones {
-        let mut message = json!({
-            "v": 1,
-            "id": uuid::Uuid::new_v4().to_string(),
-            "kind": kind,
-            "at": now(),
-            "machine": device.machine,
-            "host": ops::gethostname(),
-            "agent": { "id": session.agent.0, "name": session.agent.1 },
-            "session": { "id": session.id, "name": session.name },
-        });
-        if let Some((tab, pane)) = &session.shown {
-            message["tab"] = json!(tab);
-            message["pane"] = json!(pane);
-        }
-        if let Some(text) = &text {
-            message["text"] = json!(text);
-        }
-        if let Some(worked) = worked {
-            message["worked"] = json!(worked);
-        }
-        let kept = if kind == "ask" { ASK_KEPT } else { DONE_KEPT };
-        let collapse = collapse(&device, &session.key);
-        if let Err(error) = tell(&device, kind, &message, Some(collapse), kept).await {
-            log::info!("a notification did not go out: {error}");
-        }
+    let mut message = json!({
+        "v": 1,
+        "id": uuid::Uuid::new_v4().to_string(),
+        "kind": kind,
+        "at": now(),
+        "machine": device.machine,
+        "host": ops::gethostname(),
+        "agent": { "id": session.agent.0, "name": session.agent.1 },
+        "session": { "id": session.id, "name": session.name },
+    });
+    if let Some((tab, pane)) = &session.shown {
+        message["tab"] = json!(tab);
+        message["pane"] = json!(pane);
     }
+    if let Some(text) = &text {
+        message["text"] = json!(text);
+    }
+    if let Some(worked) = worked {
+        message["worked"] = json!(worked);
+    }
+    let kept = if kind == "ask" { ASK_KEPT } else { DONE_KEPT };
+    let collapse = collapse(&device, &session.key);
+    let Err((why, error)) = tell(&device, kind, &message, Some(collapse), kept).await else {
+        return false;
+    };
+    // Said once for as long as it stays the same: it may be tried for hours.
+    let before = device.last.as_ref().and_then(|last| last.error.as_deref());
+    if before != Some(error.as_str()) {
+        log::info!("a notification did not go out: {error}");
+    }
+    why == Why::Passes
 }
 
 /// What makes a later notification about a session take the place of the one
@@ -474,6 +523,27 @@ fn collapse(device: &Device, session: &str) -> String {
         .collect()
 }
 
+/// Why the relay did not take something, as far as it matters for what is done next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// The address is of no use any more: the phone has to register again.
+    Gone,
+    /// It passes: the relay was not reached, or has too much to do.
+    Passes,
+    /// The relay does not take this, now or later.
+    Refused,
+}
+
+impl Why {
+    /// By the status of an answer that says nothing about the address.
+    fn of(status: u16) -> Self {
+        match status {
+            429 | 500..=599 => Self::Passes,
+            _ => Self::Refused,
+        }
+    }
+}
+
 /// Seals `message` for the phone and hands it to the relay. The error says
 /// what went wrong, in words a person can read.
 async fn tell(
@@ -482,7 +552,7 @@ async fn tell(
     message: &Value,
     collapse: Option<String>,
     kept: u64,
-) -> Result<(), String> {
+) -> Result<(), (Why, String)> {
     let result = hand_over(device, message, collapse, kept).await;
     let last = Last {
         at: now(),
@@ -493,13 +563,13 @@ async fn tell(
     let id = device.device.clone();
     // An address the relay no longer passes on to is of no use: the phone
     // sees that it is not registered and registers again.
-    let forget = matches!(&result, Err((true, _)));
+    let forget = matches!(&result, Err((Why::Gone, _)));
     let _ = tokio::task::spawn_blocking(move || match forget {
         true => drop(devices::remove(&id)),
         false => devices::told(&id, last),
     })
     .await;
-    result.map_err(|(_, error)| error)
+    result
 }
 
 /// The most of a relay's answer that is read: it says a word, and a reason at most.
@@ -510,7 +580,12 @@ const RELAY_SAYS_MOST: usize = 16 * 1024;
 fn relay_client() -> &'static http_client::Client {
     static CLIENT: OnceLock<http_client::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            // A connection that died with the network under it is given up. Without this every
+            // later try goes into the same one, also when the network is back.
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .http2_keep_alive_timeout(Duration::from_secs(15));
         http_client::Client::from_client_builder(builder).unwrap_or_else(|_| http_client::Client::new_external())
     })
 }
@@ -536,34 +611,34 @@ fn fits(read: usize, more: usize) -> bool {
     read.checked_add(more).is_some_and(|all| all <= RELAY_SAYS_MOST)
 }
 
-/// What an answer of the relay that is not "taken" means: whether the address is of no use
-/// any more, and what to say about it.
-fn refusal(status: u16, said: &Value) -> (bool, String) {
-    let failed = |text: &str| (false, text.to_owned());
+/// What an answer of the relay that is not "taken" means: what is done about it, and what to
+/// say about it.
+fn refusal(status: u16, said: &Value) -> (Why, String) {
+    let failed = |text: &str| (Why::of(status), text.to_owned());
     let word = said["error"].as_str().unwrap_or_default();
     match word {
-        "gone" => (true, "the phone no longer takes notifications".to_owned()),
-        "expired" | "bad_address" => (true, "the phone's address is no longer good".to_owned()),
+        "gone" => (Why::Gone, "the phone no longer takes notifications".to_owned()),
+        "expired" | "bad_address" => (Why::Gone, "the phone's address is no longer good".to_owned()),
         "rate" => failed("too many notifications at once"),
         "too_large" => failed("the message was too long"),
         "upstream" => {
             let reason = said["reason"].as_str().filter(|reason| !reason.is_empty());
             let reason = reason.map_or(String::new(), |reason| format!(" ({reason})"));
-            (false, format!("the push service did not take it{reason}"))
+            failed(&format!("the push service did not take it{reason}"))
         }
-        _ => (false, format!("the relay answered {status}")),
+        _ => failed(&format!("the relay answered {status}")),
     }
 }
 
-/// The error is whether the address is of no use any more, and what the
-/// relay said.
+/// Hands `message` to the relay, sealed. The error is why it was not taken, and what the relay
+/// said.
 async fn hand_over(
     device: &Device,
     message: &Value,
     collapse: Option<String>,
     kept: u64,
-) -> Result<(), (bool, String)> {
-    let failed = |text: &str| (false, text.to_owned());
+) -> Result<(), (Why, String)> {
+    let failed = |text: &str| (Why::Refused, text.to_owned());
     let key = device
         .key()
         .ok_or_else(|| failed("the phone's key is not one"))?;
@@ -580,7 +655,7 @@ async fn hand_over(
         .send();
     let response = request
         .await
-        .map_err(|_| failed("the relay could not be reached"))?;
+        .map_err(|_| (Why::Passes, "the relay could not be reached".to_owned()))?;
     let status = response.status().as_u16();
     if status == 200 {
         return Ok(());
@@ -687,30 +762,35 @@ mod tests {
         phone.address = "v1.nothing".to_owned();
         let refused = runtime.block_on(hand_over(&phone, &message, None, 60));
         println!("{refused:?}");
-        assert!(matches!(refused, Err((true, _))));
+        assert!(matches!(refused, Err((Why::Gone, _))));
         phone.relay = "http://127.0.0.1:9".to_owned();
         let unreachable = runtime.block_on(hand_over(&phone, &message, None, 60));
         println!("{unreachable:?}");
-        assert!(matches!(unreachable, Err((false, _))));
+        assert!(matches!(unreachable, Err((Why::Passes, _))));
     }
 
     #[test]
     fn what_a_relay_that_refuses_means() {
         // The address is of no use any more: the phone is forgotten.
-        assert!(refusal(410, &json!({ "error": "gone" })).0);
-        assert!(refusal(400, &json!({ "error": "expired" })).0);
-        assert!(refusal(400, &json!({ "error": "bad_address" })).0);
-        // Anything else may work the next time.
-        assert_eq!(refusal(429, &json!({ "error": "rate" })), (false, "too many notifications at once".to_owned()));
+        assert_eq!(refusal(410, &json!({ "error": "gone" })).0, Why::Gone);
+        assert_eq!(refusal(410, &json!({ "error": "expired" })).0, Why::Gone);
+        assert_eq!(refusal(400, &json!({ "error": "bad_address" })).0, Why::Gone);
+        // Too much to do, there or at the push service: told again later.
+        assert_eq!(
+            refusal(429, &json!({ "error": "rate" })),
+            (Why::Passes, "too many notifications at once".to_owned())
+        );
         assert_eq!(
             refusal(502, &json!({ "error": "upstream", "reason": "BadDeviceToken" })),
-            (false, "the push service did not take it (BadDeviceToken)".to_owned())
+            (Why::Passes, "the push service did not take it (BadDeviceToken)".to_owned())
         );
+        // What is too long now is too long later.
+        assert_eq!(refusal(400, &json!({ "error": "too_large" })).0, Why::Refused);
         // A relay that points elsewhere is not followed there: that is an answer like any
         // other, and never a reason to forget the phone.
-        assert_eq!(refusal(302, &Value::Null), (false, "the relay answered 302".to_owned()));
+        assert_eq!(refusal(302, &Value::Null), (Why::Refused, "the relay answered 302".to_owned()));
         // Nor is an answer that is too long to be the relay's, or no JSON.
-        assert_eq!(refusal(500, &json!("gone")), (false, "the relay answered 500".to_owned()));
+        assert_eq!(refusal(500, &json!("gone")), (Why::Passes, "the relay answered 500".to_owned()));
     }
 
     #[test]
