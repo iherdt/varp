@@ -504,6 +504,38 @@ fn whole(percent: f64) -> u8 {
     percent.round().clamp(0.0, 100.0) as u8
 }
 
+/// How much of the month's spending limit is used, while this session draws from it: extra usage
+/// is switched on, and a limit that counts for the session is used up. Not before, and not once
+/// that limit has started over, although something was spent in this month.
+fn extra_usage(numbers: &Numbers, limits: &[Meter], model: Option<&str>) -> Option<Meter> {
+    let usage = numbers.usage.as_ref()?;
+    let extra = &usage["utilization"]["extra_usage"];
+    let used_up = limits.iter().any(|limit| {
+        let counts = match limit.id.strip_prefix("week:") {
+            // One model's share is no matter for a session with another one.
+            Some(of) => model.is_some_and(|model| model.to_lowercase().contains(of)),
+            None => true,
+        };
+        counts && limit.percent >= 100
+    });
+    let draws = used_up
+        && extra["is_enabled"] == true
+        && extra["used_credits"]
+            .as_f64()
+            .is_some_and(|used| used > 0.0);
+    draws.then_some(())?;
+    Some(Meter {
+        id: "extra".to_owned(),
+        label: "Extra usage".to_owned(),
+        percent: whole(extra["utilization"].as_f64()?),
+        used: None,
+        size: None,
+        resets_at: None,
+        source: Source::Saved,
+        at: usage["fetchedAtMs"].as_u64().unwrap_or_default(),
+    })
+}
+
 fn context(report: &Report) -> Option<Meter> {
     let window = &report.status["context_window"];
     Some(Meter {
@@ -630,7 +662,11 @@ fn snapshot(
         .into_iter()
         .collect();
     if anthropic {
-        meters.extend(limits(numbers, now));
+        let limits = limits(numbers, now);
+        let name = model.as_ref().map(|model| model.name.as_str());
+        // Right behind the context: a phone has room for the first few only.
+        meters.extend(extra_usage(numbers, &limits, name));
+        meters.extend(limits);
     }
     let is = match record.status.as_str() {
         "busy" => Some(Doing::Working),
@@ -804,6 +840,48 @@ mod tests {
         assert_eq!(found.tokens, Some(214_000));
         assert_eq!(found.model.unwrap().name, "Opus 5.5");
         assert_eq!(found.effort.as_deref(), Some("max"));
+    }
+
+    /// The share of the month's spending limit, only while the session draws from it.
+    #[test]
+    fn extra_usage_shows_once_a_limit_is_used_up() {
+        let end = NOW + 100 * HOUR;
+        let found = |week: u64, fable: u64, end: u64, extra: Value| {
+            let mut usage = saved(week, fable, end);
+            usage["utilization"]["extra_usage"] = extra;
+            let numbers = Numbers {
+                models: Vec::new(),
+                own: Some(report(NOW - HOUR, week.min(100), end)),
+                others: Vec::new(),
+                usage: Some(usage),
+            };
+            let found = snapshot(&record(), false, None, &numbers, NOW);
+            let mut meters = found.meters.iter();
+            let at = meters.position(|meter| meter.id == "extra");
+            at.map(|at| (at, found.meters[at].percent))
+        };
+        let on = json!({"is_enabled": true, "monthly_limit": 2000, "used_credits": 1801, "utilization": 90.05});
+        assert_eq!(found(100, 45, end, on.clone()), Some((1, 90)));
+        assert_eq!(
+            found(97, 45, end, on.clone()),
+            None,
+            "the plan still covers it"
+        );
+        assert_eq!(
+            found(60, 100, end, on.clone()),
+            Some((1, 90)),
+            "its own model's share"
+        );
+        assert_eq!(
+            found(100, 100, NOW - HOUR, on),
+            None,
+            "the week has started over"
+        );
+        let off = json!({"is_enabled": false, "used_credits": 1801, "utilization": 90.05});
+        assert_eq!(found(100, 45, end, off), None);
+        let unused = json!({"is_enabled": true, "used_credits": 0, "utilization": 0});
+        assert_eq!(found(100, 45, end, unused), None);
+        assert_eq!(found(100, 45, end, Value::Null), None);
     }
 
     #[test]
