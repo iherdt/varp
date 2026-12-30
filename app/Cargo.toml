@@ -306,6 +306,7 @@ objc2-foundation = { workspace = true, features = [
     "NSBundle",
     "NSLocale",
     "NSPathUtilities",
+    "NSProcessInfo",
     "NSString",
     "NSURL",
 ] }
