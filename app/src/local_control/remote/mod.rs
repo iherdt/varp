@@ -40,6 +40,7 @@
 pub(crate) mod agent;
 mod chat;
 mod closing;
+pub(crate) mod desk;
 mod far;
 mod files;
 pub(crate) mod keeper;
@@ -281,6 +282,8 @@ impl RemoteBridgeServer {
         push::start(runtime.handle(), spawner.clone());
         // Varp: once a day, whether a new version is out (see `update`).
         update::start(runtime.handle(), spawner.clone());
+        // Varp: the computer kept awake, and the item in the menu bar (see `desk`).
+        desk::start(runtime.handle(), spawner.clone());
         // The phone's own way in (Varp; see `phone`).
         phone::start(runtime.handle(), spawner);
         log::info!("remote bridge started");

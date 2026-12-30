@@ -205,7 +205,7 @@ pub(super) fn gethostname() -> Option<String> {
 ///
 /// The request is built in process for a client the bridge already let in (a paired
 /// phone, or a program on the socket while Scripting is on), so it needs no grant.
-fn control(bridge: &mut LocalControlBridge, args: &Value, ctx: &mut Ctx) -> OpResult {
+pub(super) fn control(bridge: &mut LocalControlBridge, args: &Value, ctx: &mut Ctx) -> OpResult {
     let action = required_str(args, "action")?;
     // A tab needs a window, and the app goes on without one when its last was closed.
     if action == "tab.create" && workspaces(ctx).is_empty() {
