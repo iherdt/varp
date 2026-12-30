@@ -109,6 +109,27 @@ xcrun actool \
   "$PWD/script/personal/icon/AppIcon.icon" > /dev/null
 [[ -f "$APP_PATH/Contents/Resources/Assets.car" ]] || { echo "The Varp icon did not compile." >&2; exit 1; }
 
+# Sparkle installs a new version with a click (app/src/local_control/remote/sparkle.rs).
+# Its framework is not in this repository: it comes from the Sparkle project's own release
+# (github.com/sparkle-project/Sparkle, MIT), the file named by VARP_SPARKLE, and only when it
+# is that very release. Without it the app is built all the same, and offers a new version
+# as a download.
+SPARKLE="${VARP_SPARKLE:-/Volumes/ilext/varp/vendor/Sparkle-2.11.2.tar.xz}"
+SPARKLE_SUM="5bf1bedbee125ed4de7fa2499969976ba5bd8e2a5bd0c2e3a6ad8757178ac528"
+export VARP_SPARKLE_IN=no
+/bin/rm -rf "$APP_PATH/Contents/Frameworks/Sparkle.framework"
+if [[ -f "$SPARKLE" ]]; then
+  [[ "$(shasum -a 256 "$SPARKLE" | cut -d' ' -f1)" == "$SPARKLE_SUM" ]] || { echo "$SPARKLE is not Sparkle 2.11.2 as the project released it." >&2; exit 1; }
+  UNPACKED="$(mktemp -d "${TMPDIR:-/tmp}/varp-sparkle.XXXXXX")"
+  tar -xJf "$SPARKLE" -C "$UNPACKED"
+  mkdir -p "$APP_PATH/Contents/Frameworks"
+  ditto "$UNPACKED/Sparkle.framework" "$APP_PATH/Contents/Frameworks/Sparkle.framework"
+  /bin/rm -rf "$UNPACKED"
+  export VARP_SPARKLE_IN=yes
+else
+  echo "No Sparkle at $SPARKLE: this build offers a new version as a download only."
+fi
+
 # The texts macOS shows when a program in a tab asks for the camera, the
 # calendar and so on name the app. They are written by script/update_plist.
 python3 - "$APP_PATH/Contents/Info.plist" <<'PY'
@@ -119,10 +140,11 @@ with open(path, "rb") as handle:
 for key, value in info.items():
     if key.endswith("UsageDescription") and isinstance(value, str):
         info[key] = value.replace("in Warp ", "in Varp ")
-# The version people see (script/personal/VERSION); the build number stays
-# the upstream release tag.
+# The version people see (script/personal/VERSION). The build number is the same:
+# Sparkle tells a newer version by it. (The upstream release tag stays in WarpVersion.)
 with open("script/personal/VERSION") as handle:
     info["CFBundleShortVersionString"] = handle.read().strip()
+info["CFBundleVersion"] = info["CFBundleShortVersionString"]
 # Built from (see the release script).
 import os
 info["VarpCommit"] = os.environ.get("VARP_COMMIT", "")
@@ -135,6 +157,15 @@ info["LSMinimumSystemVersion"] = "10.15" if intel else "14.0"
 # same entry. The shells in the tabs do not inherit it.
 if intel:
     info["LSEnvironment"] = {"MallocNanoZone": "0"}
+# Sparkle: where it asks for a new version (a feed for each kind of Mac), and the key the
+# download is checked against (the public half, as in app/src/local_control/remote/update.rs).
+for key in ("SUFeedURL", "SUPublicEDKey", "SUEnableAutomaticChecks"):
+    info.pop(key, None)
+if os.environ.get("VARP_SPARKLE_IN") == "yes":
+    info["SUFeedURL"] = "https://getvarp.app/updates/appcast-%s.xml" % ("x86_64" if intel else "arm64")
+    info["SUPublicEDKey"] = "p+BXUwGFYbZwCzhGSR9dXzM6nVpucwJzGTaN/SdYg24="
+    # Asked nothing at its second start: Settings > About has the choice.
+    info["SUEnableAutomaticChecks"] = True
 # Phones on the same network find Varp's phone server over Bonjour.
 info["NSBonjourServices"] = ["_varp._tcp"]
 info["NSLocalNetworkUsageDescription"] = "Varp lets your phone find this Mac on your network."

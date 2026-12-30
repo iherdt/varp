@@ -89,6 +89,9 @@ pub fn initialize_settings_for_tests_with_mode_and_headlessness(
     BlockVisibilitySettings::register(app);
     BlockListSettings::register(app);
     ChangelogSettings::register(app);
+    // Fork (Varp): its own settings, which the settings pages read.
+    crate::settings::VarpUpdateSettings::register(app);
+    crate::settings::VarpDeskSettings::register(app);
     CloudPreferencesSettings::register(app);
     CommandSearchSettings::register(app);
     DebugSettings::register(app);
