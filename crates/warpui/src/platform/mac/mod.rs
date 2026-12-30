@@ -11,6 +11,7 @@ mod keycode;
 mod menus;
 mod notification;
 pub(super) mod rendering;
+mod status_item;
 mod text_layout;
 pub mod utils;
 mod window;
@@ -26,6 +27,7 @@ use objc::{msg_send, sel, sel_impl};
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
 pub use rendering::is_low_power_gpu_available;
+pub use status_item::{StatusItem, set_status_item};
 pub use window::{Window, WindowExt};
 
 /// Create an autoreleased NSString from a string reference.
