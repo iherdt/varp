@@ -95,8 +95,9 @@ while IFS= read -r -d '' item; do
   ! LC_ALL=C grep -aq "$HOME" "$item" || fail "the builder's home folder is in ${item#$STAGED/}"
 done < <(find "$STAGED/Contents" -type f -perm -u+x -print0)
 
-# The version people see; the build number stays the build's release tag.
+# The version people see, and the build number that Sparkle compares.
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGED/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$STAGED/Contents/Info.plist"
 
 # Inside out: every nested piece of code first, then the app, each
 # with the hardened runtime and a secure timestamp, as notarization requires.
@@ -111,7 +112,7 @@ done < <(find "$STAGED/Contents" -type f -perm -u+x -print0)
 while IFS= read -r item; do
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
 done < <(find "$STAGED/Contents" \( -name '*.dylib' -o -name '*.framework' -o -name '*.bundle' -o -name '*.xpc' \
-  -o -name '*.plugin' -o -name '*.docktileplugin' -o -name '*.appex' \) -print | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2-)
+  -o -name '*.app' -o -name '*.plugin' -o -name '*.docktileplugin' -o -name '*.appex' \) -print | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2-)
 for item in "$STAGED/Contents/MacOS/"*; do
   [[ "$(basename "$item")" == "$(defaults read "$STAGED/Contents/Info" CFBundleExecutable)" ]] && continue
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$item"
@@ -162,6 +163,35 @@ printf '{"version":"%s","url":"https://github.com/iherdt/varp-macos/releases/tag
 openssl pkeyutl -sign -inkey "$UPDATE_KEY" -rawin -in "$OUT/mac.json" | base64 > "$OUT/mac.json.sig"
 [[ "$(wc -c < "$OUT/mac.json.sig")" -gt 80 ]] || fail "the version file was not signed (openssl with Ed25519 needed)"
 echo "Version file: $OUT/mac.json (+ .sig), for website/updates/"
+
+# The feed that Sparkle in the app reads (appcast-ARCH.xml, beside mac.json): this version, its disk
+# image on GitHub, and the image's signature with the same key. Sparkle installs nothing whose signature
+# does not check against the key in the app. Varp from 1.0.17 on reads it.
+if [[ -d "$STAGED/Contents/Frameworks/Sparkle.framework" ]]; then
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$INFO")" == "https://getvarp.app/updates/appcast-$ARCH.xml" ]] || fail "the feed in the app is not appcast-$ARCH.xml"
+  SIGNATURE="$(openssl pkeyutl -sign -inkey "$UPDATE_KEY" -rawin -in "$DMG" | base64 | tr -d '\n')"
+  [[ "${#SIGNATURE}" == 88 ]] || fail "the disk image was not signed for Sparkle"
+  cat > "$OUT/appcast-$ARCH.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Varp for Mac</title>
+    <link>https://getvarp.app/releases/</link>
+    <item>
+      <title>Varp $VERSION</title>
+      <link>https://getvarp.app/releases/$VERSION/</link>
+      <pubDate>$(LC_ALL=C date -u "+%a, %d %b %Y %H:%M:%S +0000")</pubDate>
+      <sparkle:version>$VERSION</sparkle:version>
+      <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>$LOWEST</sparkle:minimumSystemVersion>
+      <sparkle:releaseNotesLink>https://getvarp.app/releases/$VERSION/</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/iherdt/varp/releases/download/v$VERSION/Varp-$VERSION-$ARCH.dmg" length="$(stat -f %z "$DMG")" type="application/octet-stream" sparkle:edSignature="$SIGNATURE"/>
+    </item>
+  </channel>
+</rss>
+XML
+  echo "Sparkle's feed: $OUT/appcast-$ARCH.xml, for website/updates/"
+fi
 
 if ! git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null; then
   echo "Tag the source: git tag v$VERSION $COMMIT && git push origin v$VERSION"

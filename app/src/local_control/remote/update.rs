@@ -19,7 +19,7 @@ use warpui::SingletonEntity as _;
 use warpui::notification::UserNotification;
 
 use super::BridgeSpawner;
-use crate::settings::VarpUpdateSettings;
+use crate::settings::{UpdatesEvery, VarpUpdateSettings};
 use crate::workspace::Workspace;
 
 /// The newest version, and its signature (Ed25519 over the file's exact bytes, base64) in
@@ -36,7 +36,6 @@ const DOWNLOADS: [&str; 2] = [
     "https://github.com/iherdt/varp-macos/releases/",
 ];
 const FIRST_AFTER: Duration = Duration::from_secs(60);
-const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const ANSWERS_WITHIN: Duration = Duration::from_secs(20);
 /// The file is a few hundred bytes; anything much bigger is not it.
 const MOST_BYTES: usize = 16 * 1024;
@@ -63,7 +62,10 @@ static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
 /// What Settings > About shows.
 pub fn status() -> Status {
-    STATUS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    STATUS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Looks now (Settings > About, "Check Now"), also when the daily look is off.
@@ -88,11 +90,24 @@ async fn run(spawner: BridgeSpawner) {
     let mut wait = FIRST_AFTER;
     loop {
         let asked = tokio::time::timeout(wait, WAKE.notified()).await.is_ok();
-        wait = EVERY;
-        let on = spawner
-            .spawn(|_, ctx| *VarpUpdateSettings::as_ref(ctx).check_for_new_versions)
-            .await
-            .unwrap_or(false);
+        // What the person chose, and Sparkle told of it where it is there (it starts with this).
+        let chosen = spawner
+            .spawn(|_, ctx| {
+                let settings = VarpUpdateSettings::as_ref(ctx);
+                let on = *settings.check_for_new_versions;
+                let every = *settings.check_for_new_versions_every;
+                #[cfg(target_os = "macos")]
+                let installs = {
+                    super::sparkle::apply(on.then_some(every), *settings.install_new_versions);
+                    super::sparkle::is_there()
+                };
+                #[cfg(not(target_os = "macos"))]
+                let installs = false;
+                (on, every, installs)
+            })
+            .await;
+        let (on, every, installs) = chosen.unwrap_or((false, UpdatesEvery::Day, false));
+        wait = Duration::from_secs(every.seconds());
         if !on && !asked {
             continue;
         }
@@ -103,7 +118,8 @@ async fn run(spawner: BridgeSpawner) {
                 if !asked && told_before(&available.version) {
                     continue;
                 }
-                if !asked {
+                // (Where Sparkle is, it shows the new version in a window of its own.)
+                if !asked && !installs {
                     tell(&spawner, available).await;
                 }
             }
@@ -133,7 +149,10 @@ async fn look() -> Result<Option<Available>, String> {
             .await
             .map_err(|_| "getvarp.app could not be reached".to_owned())?;
         if !response.status().is_success() {
-            return Err(format!("getvarp.app answered {}", response.status().as_u16()));
+            return Err(format!(
+                "getvarp.app answered {}",
+                response.status().as_u16()
+            ));
         }
         let bytes = response
             .bytes()
@@ -166,7 +185,10 @@ fn checked(file: &[u8], signature: &[u8]) -> Result<Available, String> {
     if parts(&manifest.version).is_none() {
         return Err("the version is not understood".to_owned());
     }
-    if !DOWNLOADS.iter().any(|downloads| manifest.url.starts_with(downloads)) {
+    if !DOWNLOADS
+        .iter()
+        .any(|downloads| manifest.url.starts_with(downloads))
+    {
         return Err("the download is not on the project's releases".to_owned());
     }
     Ok(Available {
@@ -276,8 +298,10 @@ mod tests {
     #[test]
     #[ignore]
     fn a_file_signed_by_the_release_script_passes() {
-        let file = std::fs::read(std::env::var("VARP_UPDATE_FILE").expect("VARP_UPDATE_FILE")).expect("file");
-        let sig = std::fs::read(std::env::var("VARP_UPDATE_SIG").expect("VARP_UPDATE_SIG")).expect("sig");
+        let file = std::fs::read(std::env::var("VARP_UPDATE_FILE").expect("VARP_UPDATE_FILE"))
+            .expect("file");
+        let sig =
+            std::fs::read(std::env::var("VARP_UPDATE_SIG").expect("VARP_UPDATE_SIG")).expect("sig");
         let found = checked(&file, &sig).expect("checks");
         assert!(!found.version.is_empty());
         let mut changed = file.clone();
