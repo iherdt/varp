@@ -54,6 +54,8 @@ mod pictures;
 mod previews;
 mod push;
 mod sessions;
+#[cfg(target_os = "macos")]
+pub(crate) mod sparkle;
 pub(crate) mod shown;
 pub(crate) mod state;
 mod steps;
