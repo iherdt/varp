@@ -124,6 +124,8 @@ if [[ -f "$SPARKLE" ]]; then
   tar -xJf "$SPARKLE" -C "$UNPACKED"
   mkdir -p "$APP_PATH/Contents/Frameworks"
   ditto "$UNPACKED/Sparkle.framework" "$APP_PATH/Contents/Frameworks/Sparkle.framework"
+  # Its licence goes along, beside Varp's own.
+  cp "$UNPACKED/LICENSE" "$APP_PATH/Contents/Resources/LICENSE-Sparkle"
   /bin/rm -rf "$UNPACKED"
   export VARP_SPARKLE_IN=yes
 else
