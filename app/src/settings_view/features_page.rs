@@ -89,6 +89,10 @@ use crate::settings::{
     TabBehavior, UserNativeRedirectPreference, VimModeEnabled, VimStatusBar,
     VimUnnamedSystemClipboard, WarpCompletionsEnabled,
 };
+// Fork (Varp): the computer kept awake, and the item in the menu bar.
+use crate::settings::{
+    KeepAwake, KeepAwakeOnBattery, KeepAwakeSetting, ShowInMenuBar, VarpDeskSettings,
+};
 use crate::terminal::alt_screen_reporting::{
     AltScreenReporting, FocusReportingEnabled, MouseReportingEnabled, ScrollReportingEnabled,
 };
@@ -817,6 +821,9 @@ pub enum FeaturesPageAction {
     SetNotificationToastDuration,
     ToggleShowWarningBeforeQuitting,
     ToggleLoginItem,
+    SetKeepAwake(KeepAwake),
+    ToggleKeepAwakeOnBattery,
+    ToggleShowInMenuBar,
     ToggleQuitOnLastWindowClosed,
     ToggleSmartSelection,
     SetWordCharAllowlist,
@@ -1203,6 +1210,18 @@ impl FeaturesPageAction {
                 action: "ToggleLoginItem".to_string(),
                 value: to_string(*GeneralSettings::as_ref(ctx).add_app_as_login_item.value()),
             },
+            Self::SetKeepAwake(when) => TelemetryEvent::FeaturesPageAction {
+                action: "SetKeepAwake".to_string(),
+                value: format!("{when:?}"),
+            },
+            Self::ToggleKeepAwakeOnBattery => TelemetryEvent::FeaturesPageAction {
+                action: "ToggleKeepAwakeOnBattery".to_string(),
+                value: to_string(*VarpDeskSettings::as_ref(ctx).keep_awake_on_battery.value()),
+            },
+            Self::ToggleShowInMenuBar => TelemetryEvent::FeaturesPageAction {
+                action: "ToggleShowInMenuBar".to_string(),
+                value: to_string(*VarpDeskSettings::as_ref(ctx).show_in_menu_bar.value()),
+            },
             Self::ToggleQuitOnLastWindowClosed => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleQuitOnLastWindowClosed".to_string(),
                 value: to_string(
@@ -1442,6 +1461,7 @@ pub struct FeaturesPageView {
     button_mouse_states: MouseStateHandles,
     ctrl_tab_behavior_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
     right_click_behavior_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
+    keep_awake_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
 
     global_hotkey_dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
     activation_hotkey_keybinding_editor_state: KeybindingEditorState,
@@ -2212,6 +2232,27 @@ impl TypedActionView for FeaturesPageView {
             ToggleLoginItem => GeneralSettings::handle(ctx).update(ctx, |settings, ctx| {
                 report_if_error!(settings.add_app_as_login_item.toggle_and_save_value(ctx));
             }),
+            SetKeepAwake(when) => {
+                VarpDeskSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(settings.keep_awake.set_value(*when, ctx));
+                });
+                #[cfg(unix)]
+                crate::local_control::remote::desk::changed();
+            }
+            ToggleKeepAwakeOnBattery => {
+                VarpDeskSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(settings.keep_awake_on_battery.toggle_and_save_value(ctx));
+                });
+                #[cfg(unix)]
+                crate::local_control::remote::desk::changed();
+            }
+            ToggleShowInMenuBar => {
+                VarpDeskSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(settings.show_in_menu_bar.toggle_and_save_value(ctx));
+                });
+                #[cfg(unix)]
+                crate::local_control::remote::desk::changed();
+            }
             ToggleAtContextMenuInTerminalMode => {
                 InputSettings::handle(ctx).update(ctx, |input_settings, ctx| {
                     report_if_error!(
@@ -2570,6 +2611,13 @@ impl FeaturesPageView {
         let right_click_behavior_dropdown = ctx.add_typed_action_view(Dropdown::new);
         Self::update_right_click_behavior_dropdown(right_click_behavior_dropdown.clone(), ctx);
 
+        let keep_awake_dropdown = ctx.add_typed_action_view(Dropdown::new);
+        Self::update_keep_awake_dropdown(keep_awake_dropdown.clone(), ctx);
+        ctx.subscribe_to_model(&VarpDeskSettings::handle(ctx), |me, _, _, ctx| {
+            Self::update_keep_awake_dropdown(me.keep_awake_dropdown.clone(), ctx);
+            ctx.notify();
+        });
+
         ctx.subscribe_to_model(&KeysSettings::handle(ctx), |me, _, event, ctx| {
             if matches!(
                 event,
@@ -2814,6 +2862,7 @@ impl FeaturesPageView {
             tab_behavior_dropdown,
             ctrl_tab_behavior_dropdown,
             right_click_behavior_dropdown,
+            keep_awake_dropdown,
             graphics_backend_dropdown,
             new_tab_placement_dropdown,
             startup_layout_dropdown,
@@ -2883,6 +2932,17 @@ impl FeaturesPageView {
             .is_supported_on_current_platform()
         {
             general_widgets.push(Box::new(LoginItemWidget::default()));
+        }
+
+        let desk_settings = VarpDeskSettings::as_ref(ctx);
+        if desk_settings.keep_awake.is_supported_on_current_platform() {
+            general_widgets.push(Box::new(KeepAwakeWidget::default()));
+        }
+        if desk_settings
+            .show_in_menu_bar
+            .is_supported_on_current_platform()
+        {
+            general_widgets.push(Box::new(MenuBarWidget::default()));
         }
 
         let changelog_settings = ChangelogSettings::as_ref(ctx);
@@ -3210,6 +3270,29 @@ impl FeaturesPageView {
                 ctx,
             );
             dropdown.set_selected_by_index(selected_index, ctx);
+        });
+    }
+
+    fn update_keep_awake_dropdown(
+        dropdown: ViewHandle<Dropdown<FeaturesPageAction>>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        dropdown.update(ctx, |dropdown, ctx| {
+            let current = *VarpDeskSettings::as_ref(ctx).keep_awake;
+            let selected = KeepAwake::ALL.iter().position(|when| *when == current);
+            dropdown.set_items(
+                KeepAwake::ALL
+                    .into_iter()
+                    .map(|when| {
+                        DropdownItem::new(
+                            when.as_dropdown_label(),
+                            FeaturesPageAction::SetKeepAwake(when),
+                        )
+                    })
+                    .collect(),
+                ctx,
+            );
+            dropdown.set_selected_by_index(selected.unwrap_or(0), ctx);
         });
     }
 
@@ -6448,6 +6531,127 @@ impl SettingsWidget for MiddleClickPasteWidget {
                 .build()
                 .on_click(move |ctx, _, _| {
                     ctx.dispatch_typed_action(FeaturesPageAction::ToggleMiddleClickPaste);
+                })
+                .finish(),
+            None,
+        )
+    }
+}
+
+/// Fork (Varp): when the computer is kept from sleeping (`local_control::remote::desk`).
+#[derive(Default)]
+struct KeepAwakeWidget {
+    on_battery: SwitchStateHandle,
+}
+
+impl SettingsWidget for KeepAwakeWidget {
+    type View = FeaturesPageView;
+
+    fn search_terms(&self) -> &str {
+        "keep computer awake sleep standby battery agent working caffeinate"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let mut column = Flex::column();
+        let settings = VarpDeskSettings::as_ref(app);
+        let keeps = *settings.keep_awake != KeepAwake::Never;
+        add_setting(&mut column, &settings.keep_awake, || {
+            render_dropdown_item(
+                appearance,
+                "Keep the computer awake:",
+                keeps.then_some(
+                    "The screen may still turn off. A laptop with its lid closed sleeps anyway.",
+                ),
+                None,
+                LocalOnlyIconState::for_setting(
+                    KeepAwakeSetting::storage_key(),
+                    KeepAwakeSetting::sync_to_cloud(),
+                    &mut view
+                        .button_mouse_states
+                        .local_only_icon_tooltip_states
+                        .borrow_mut(),
+                    app,
+                ),
+                None,
+                &view.keep_awake_dropdown,
+            )
+        });
+        if keeps {
+            column.add_child(render_body_item::<FeaturesPageAction>(
+                "Keep it awake on battery power as well".into(),
+                None,
+                LocalOnlyIconState::for_setting(
+                    KeepAwakeOnBattery::storage_key(),
+                    KeepAwakeOnBattery::sync_to_cloud(),
+                    &mut view
+                        .button_mouse_states
+                        .local_only_icon_tooltip_states
+                        .borrow_mut(),
+                    app,
+                ),
+                ToggleState::Enabled,
+                appearance,
+                appearance
+                    .ui_builder()
+                    .switch(self.on_battery.clone())
+                    .check(*settings.keep_awake_on_battery)
+                    .build()
+                    .on_click(move |ctx, _, _| {
+                        ctx.dispatch_typed_action(FeaturesPageAction::ToggleKeepAwakeOnBattery);
+                    })
+                    .finish(),
+                None,
+            ));
+        }
+        column.finish()
+    }
+}
+
+/// Fork (Varp): the item in the menu bar (`local_control::remote::desk`).
+#[derive(Default)]
+struct MenuBarWidget {
+    switch_state: SwitchStateHandle,
+}
+
+impl SettingsWidget for MenuBarWidget {
+    type View = FeaturesPageView;
+
+    fn search_terms(&self) -> &str {
+        "show in menu bar status item icon agents working waiting"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        render_body_item::<FeaturesPageAction>(
+            "Show Varp in the menu bar, with the agents that work or wait".into(),
+            None,
+            LocalOnlyIconState::for_setting(
+                ShowInMenuBar::storage_key(),
+                ShowInMenuBar::sync_to_cloud(),
+                &mut view
+                    .button_mouse_states
+                    .local_only_icon_tooltip_states
+                    .borrow_mut(),
+                app,
+            ),
+            ToggleState::Enabled,
+            appearance,
+            appearance
+                .ui_builder()
+                .switch(self.switch_state.clone())
+                .check(*VarpDeskSettings::as_ref(app).show_in_menu_bar)
+                .build()
+                .on_click(move |ctx, _, _| {
+                    ctx.dispatch_typed_action(FeaturesPageAction::ToggleShowInMenuBar);
                 })
                 .finish(),
             None,

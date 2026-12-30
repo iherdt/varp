@@ -1132,6 +1132,12 @@ fn make_new_elements_menu_items(ctx: &AppContext) -> Vec<MenuItem> {
 }
 
 /// \return a callback that dispatches a CustomAction, appropriate for plugging into a CustomMenuItem.
+/// Fork (Varp): the settings, as the app's own menu opens them, for the item in the menu bar
+/// (`local_control::remote::desk`).
+pub(crate) fn show_settings(ctx: &mut AppContext) {
+    custom_action_dispatcher(CustomAction::ShowSettings)(ctx)
+}
+
 fn custom_action_dispatcher(action: CustomAction) -> impl Fn(&mut AppContext) + 'static {
     move |ctx| {
         if let Some(wid) = WindowManager::handle(ctx).as_ref(ctx).active_window() {
