@@ -204,6 +204,10 @@ what you need from me, in a few lines, and decide everything else yourself. Othe
 this computer are reached with `varpctrl agent list`, `varpctrl agent say` and `varpctrl agent \
 read`.";
 
+/// What ends it: said to a session that leads (`leads`), as a message like [`LEAD`].
+pub const UNLEAD: &str = "From now on you no longer lead: do the work yourself again, and start \
+agents only where I ask for them.";
+
 impl Task {
     pub fn from_args(args: &Value) -> Result<Self, OpError> {
         let text = |key: &str| {
@@ -227,6 +231,7 @@ impl Task {
             "interrupt" => Self::Interrupt,
             "say" => Self::Say(text("text")?),
             "lead" => Self::Say(LEAD.to_owned()),
+            "unlead" => Self::Say(UNLEAD.to_owned()),
             "model" => Self::Model(text("id")?),
             "effort" => Self::Effort(text("id")?),
             "connectors" => Self::Connectors,

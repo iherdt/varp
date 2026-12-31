@@ -4,7 +4,8 @@
 //! A session that leads an area of work hands parts of it to other sessions and reads what came
 //! of them. It needs three things for that, and nothing that depends on which agent runs where:
 //! to see who is there (`list`), to say something to one of them (`say`) and to read its answer
-//! (`read`). `start` opens a tab for a session that is not shown yet.
+//! (`read`). `start` opens a tab for a session that is not shown yet. `lead` makes a session
+//! one that leads, which Varp remembers and `list` says, and `lead --stop` ends that.
 //!
 //! A session hands work to agents of its own as well, which have no tab. `threads` lists what
 //! they do, `thread` prints what one of them answered last, and `plan` prints the plan a session
@@ -48,10 +49,13 @@ pub enum AgentCommand {
     },
 
     /// Make a session lead an area of work: Varp tells it to hand the parts to agents of its own
-    /// and to come back only with what is done and what it needs.
+    /// and to come back only with what is done and what it needs. Varp remembers that it leads.
     Lead {
         /// The session's name, as `agent list` shows it.
         name: String,
+        /// End it: Varp tells the session that it no longer leads.
+        #[arg(long)]
+        stop: bool,
         /// Try again for this many seconds while the session cannot take a message.
         #[arg(long, default_value_t = 0)]
         wait: u64,
@@ -264,6 +268,8 @@ struct Shown {
     /// `working`, `idle`, `waiting for an answer`, or empty when it is not known.
     doing: &'static str,
     helpers: u64,
+    /// Since when it leads, in milliseconds since 1970, when it does.
+    lead: Option<u64>,
     tab: String,
     pane: String,
     title: String,
@@ -279,6 +285,7 @@ impl Shown {
             "agent": self.agent,
             "doing": self.doing,
             "agents_working": self.helpers,
+            "lead": self.lead,
             "tab": self.tab,
             "pane": self.pane,
             "tab_title": self.title,
@@ -329,6 +336,7 @@ fn shown(state: &Value, sessions: &Value) -> Vec<Shown> {
                     _ => "",
                 },
                 helpers: session["helpers"].as_u64().unwrap_or(0),
+                lead: session["lead"].as_u64(),
                 tab,
                 pane: text(&session["pane"]),
                 title,
@@ -425,7 +433,18 @@ fn ask(name: &str, what: Value, wait: u64) -> Result<Value, ControlError> {
             args[key] = value.clone();
         }
         match varp.call("agent.do", args) {
-            Ok(_) => return Ok(json!({ "sent": true, "to": to.name, "session": to.session })),
+            Ok(answer) => {
+                let mut sent = json!({ "sent": true, "to": to.name, "session": to.session });
+                // What Varp says of it: since when a session leads, and whether that is new.
+                for (key, value) in answer.as_object().into_iter().flatten() {
+                    sent[key] = value.clone();
+                }
+                // It led already, or did not lead: nothing was said to it.
+                if sent["new"] == false || sent["was"] == false {
+                    sent["sent"] = json!(false);
+                }
+                return Ok(sent);
+            }
             Err(refused) if passes(&refused) && started.elapsed() < Duration::from_secs(wait) => {
                 std::thread::sleep(AGAIN_AFTER);
             }
@@ -461,6 +480,7 @@ fn read(name: &str) -> Result<Value, ControlError> {
         "session": of.session,
         "doing": of.doing,
         "agents_working": of.helpers,
+        "lead": of.lead,
         "asked": asked,
         "answer": texts,
     }))
@@ -605,18 +625,41 @@ fn start(name: &str, with: &str) -> Result<Value, ControlError> {
     Ok(json!({ "started": name, "command": command, "tab": opened["tabs"][0] }))
 }
 
+/// What came of `lead` (or with `stop`, of ending it) for the session `name`, in a sentence.
+/// `sent`: the answer of [`ask`].
+fn lead_words(name: &str, stop: bool, sent: &Value) -> String {
+    match (stop, sent["new"] == false, sent["was"] == false) {
+        (false, true, _) => format!("{name} leads already."),
+        (false, false, _) => format!("{name} leads now."),
+        (true, _, true) => format!("{name} does not lead."),
+        (true, _, false) => format!("{name} no longer leads."),
+    }
+}
+
 fn print_list(all: &[Shown]) {
     if all.is_empty() {
         println!("No tab shows an agent's session.");
         return;
     }
+    for line in list_lines(all) {
+        println!("{line}");
+    }
+}
+
+/// A line for each session: its name, its agent, what it is doing, whether it leads and how many
+/// agents of its own work, and the group of its tab.
+fn list_lines(all: &[Shown]) -> Vec<String> {
     let width = all.iter().map(|shown| shown.name.chars().count()).max();
     let width = width.unwrap_or(0).max(4);
+    let mut lines = Vec::new();
     for shown in all {
         let mut doing = match shown.doing {
             "" => "not known".to_owned(),
             doing => doing.to_owned(),
         };
+        if shown.lead.is_some() {
+            doing.push_str(", leads");
+        }
         if shown.helpers > 0 {
             let agents = if shown.helpers == 1 {
                 "agent"
@@ -629,13 +672,14 @@ fn print_list(all: &[Shown]) {
             "" => String::new(),
             group => format!("  [{group}]"),
         };
-        println!(
+        lines.push(format!(
             "{:width$}  {:8}  {doing}{group}",
             shown.name,
             shown.agent,
             width = width
-        );
+        ));
     }
+    lines
 }
 
 fn print_answer(read: &Value) {
@@ -685,10 +729,15 @@ pub(super) fn run_agent_command(
             }
             write(&sent)
         }
-        AgentCommand::Lead { name, wait } => {
-            let sent = ask(&name, json!({ "do": "lead" }), wait)?;
+        AgentCommand::Lead { name, stop, wait } => {
+            let what = match stop {
+                true => "unlead",
+                false => "lead",
+            };
+            let sent = ask(&name, json!({ "do": what }), wait)?;
             if pretty {
-                println!("{} leads now.", sent["to"].as_str().unwrap_or(&name));
+                let name = sent["to"].as_str().unwrap_or(&name);
+                println!("{}", lead_words(name, stop, &sent));
                 return Ok(());
             }
             write(&sent)
@@ -786,7 +835,7 @@ mod tests {
             { "tab": "11", "pane": "2", "name": "", "session": "s-none", "status": "idle",
               "agent": "codex" },
             { "tab": "12", "pane": "3", "name": "Pine", "session": "s-pine", "status": "waiting",
-              "agent": "claude" },
+              "agent": "claude", "lead": 1_800_000_000_000u64 },
         ]}})
     }
 
@@ -809,6 +858,43 @@ mod tests {
             ("claude", "")
         );
         assert_eq!(all[2].doing, "waiting for an answer");
+    }
+
+    #[test]
+    fn the_list_says_which_sessions_lead() {
+        let all = shown(&state(), &sessions());
+        assert_eq!(
+            all.iter().map(|shown| shown.lead).collect::<Vec<_>>(),
+            [None, None, Some(1_800_000_000_000)]
+        );
+        assert_eq!(
+            list_lines(&all),
+            [
+                "FERN    claude    working, 3 agents working  [Garden]",
+                "claude  codex     idle",
+                "Pine    claude    waiting for an answer, leads  [Garden]",
+            ]
+        );
+        // And for a script: since when, or nothing.
+        assert_eq!(all[0].told()["lead"], Value::Null);
+        assert_eq!(all[2].told()["lead"], 1_800_000_000_000u64);
+    }
+
+    #[test]
+    fn what_came_of_lead_in_a_sentence() {
+        let new = json!({ "sent": true, "to": "FERN", "lead": 5, "new": true });
+        let already = json!({ "sent": false, "to": "FERN", "lead": 5, "new": false });
+        assert_eq!(lead_words("FERN", false, &new), "FERN leads now.");
+        assert_eq!(lead_words("FERN", false, &already), "FERN leads already.");
+        let ended = json!({ "sent": true, "to": "FERN", "was": true });
+        let never = json!({ "sent": false, "to": "FERN", "was": false });
+        assert_eq!(lead_words("FERN", true, &ended), "FERN no longer leads.");
+        assert_eq!(lead_words("FERN", true, &never), "FERN does not lead.");
+        // A Varp that keeps no mark for this session (it runs on another computer) says
+        // nothing of it: the words were said.
+        let plain = json!({ "sent": true, "to": "FERN" });
+        assert_eq!(lead_words("FERN", false, &plain), "FERN leads now.");
+        assert_eq!(lead_words("FERN", true, &plain), "FERN no longer leads.");
     }
 
     #[test]

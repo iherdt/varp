@@ -11,6 +11,8 @@
 //! ```text
 //! {"t":"user","id":..,"text":..,"images":n,"sizes":[[w,h],null]}
 //!     what the person sent
+//!     (with `lead` when it is the words that make a session lead, `true`, or those that end
+//!     it, `false`; see `agent::leads`)
 //! {"t":"text","id":..,"text":..}              the agent's words (Markdown)
 //!     (`user`, `text` and `note` also carry `at`, the time of their record,
 //!     when the file has one)
@@ -37,6 +39,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::agent::{LEAD, UNLEAD};
 use super::sessions;
 
 /// How far back from the end of the file the history is read.
@@ -650,7 +653,9 @@ impl Reader {
             return Vec::new();
         };
         if self.kind == Lines::Items {
-            return reported(&entry).into_iter().collect();
+            let mut item = reported(&entry);
+            item.iter_mut().for_each(mark_lead);
+            return item.into_iter().collect();
         }
         let mut found = Vec::new();
         found.extend(self.link(&entry));
@@ -668,6 +673,7 @@ impl Reader {
                     item["at"] = json!(at);
                 }
             }
+            mark_lead(item);
         }
         found.extend(items);
         found
@@ -843,6 +849,21 @@ impl Reader {
         }
         found
     }
+}
+
+/// Marks the words that make a session lead and those that end it (`agent::leads`): a `user`
+/// item whose text is exactly the one or the other says so in `lead`, so that a client can show
+/// it as what it is. The text stays in the item, for a client that does not know the mark.
+pub(super) fn mark_lead(item: &mut Value) {
+    if item["t"] != "user" {
+        return;
+    }
+    let lead = match item["text"].as_str() {
+        Some(LEAD) => true,
+        Some(UNLEAD) => false,
+        _ => return,
+    };
+    item["lead"] = json!(lead);
 }
 
 /// Whether a record is the person's doing: a message, or the start of a slash
@@ -1438,6 +1459,51 @@ mod tests {
             1
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The words that make a session lead, and those that end it, are marked in the items: a
+    /// client shows them as what they are. Everything else is as it was.
+    #[test]
+    fn the_words_for_a_lead_are_marked() {
+        let user = |id: &str, text: &str| json!({"type": "user", "uuid": id, "message": {"content": text}});
+        let mut reader = Reader::default();
+        assert_eq!(
+            items(&mut reader, user("u1", LEAD)),
+            vec![json!({"t": "user", "id": "u1", "text": LEAD, "lead": true})]
+        );
+        assert_eq!(
+            items(&mut reader, user("u2", &format!("  {UNLEAD}\n"))),
+            vec![json!({"t": "user", "id": "u2", "text": UNLEAD, "lead": false})]
+        );
+        // Only the words themselves: not a message that has them in it, and not the agent's.
+        let more = format!("{UNLEAD} And tidy up.");
+        assert_eq!(
+            items(&mut reader, user("u3", &more)),
+            vec![json!({"t": "user", "id": "u3", "text": more})]
+        );
+        let echoed = json!({"type": "assistant", "uuid": "a1", "message": {
+            "content": [{"type": "text", "text": LEAD}]}});
+        assert_eq!(
+            items(&mut reader, echoed),
+            vec![json!({"t": "text", "id": "a1:0", "text": LEAD})]
+        );
+        // An agent that writes its conversation itself: the same.
+        let mut own = Reader::of(Lines::Items);
+        assert_eq!(
+            items(&mut own, json!({"t": "user", "id": "u1", "text": LEAD})),
+            vec![json!({"t": "user", "id": "u1", "text": LEAD, "lead": true})]
+        );
+        assert_eq!(
+            items(
+                &mut own,
+                json!({"t": "user", "id": "u2", "text": "status?"})
+            ),
+            vec![json!({"t": "user", "id": "u2", "text": "status?"})]
+        );
+        assert_eq!(
+            items(&mut own, json!({"t": "note", "id": "n1", "text": UNLEAD})),
+            vec![json!({"t": "note", "id": "n1", "text": UNLEAD})]
+        );
     }
 
     /// The file of an agent that a session started holds the same records, each marked as off

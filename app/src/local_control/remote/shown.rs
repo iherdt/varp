@@ -182,6 +182,9 @@ pub(crate) struct Place {
     /// When the plan it wrote for its person to look at last changed, in milliseconds since
     /// 1970, when it has one (`agent::plan`).
     plan: Option<u64>,
+    /// Since when it leads, in milliseconds since 1970, when it was told to and that was not
+    /// taken back (`agent::leads`).
+    lead: Option<u64>,
 }
 
 impl Place {
@@ -208,39 +211,41 @@ pub(super) fn places(panes: Panes, named: Vec<(String, String)>) -> Option<Value
         .into_iter()
         .map(|(tab, updated)| json!({ "tab": tab, "updated": updated }))
         .collect::<Vec<_>>();
-    let sessions = found
-        .places
-        .into_iter()
-        .map(|place| {
-            let mut said = json!({
-                "tab": place.tab,
-                "pane": place.pane,
-                "name": place.name,
-                "session": place.session,
-                "cwd": place.cwd,
-                "status": place.status,
-                "updated": place.updated,
-                "far": place.far,
-                "agent": place.agent.0,
-                "restarts": place.restarts,
-            });
-            if let Some(update) = place.update {
-                said["version"] = json!(place.version);
-                said["update"] = json!(update);
-            }
-            if let Some(unseen) = place.unseen {
-                said["unseen"] = json!(unseen);
-            }
-            if let Some(helpers) = place.helpers {
-                said["helpers"] = json!(helpers);
-            }
-            if let Some(plan) = place.plan {
-                said["plan"] = json!(plan);
-            }
-            said
-        })
-        .collect::<Vec<_>>();
+    let sessions = found.places.into_iter().map(said).collect::<Vec<_>>();
     Some(json!({ "sessions": sessions, "named": resting }))
+}
+
+/// A session as a client is told it. What is not known, or is not so, is left out.
+fn said(place: Place) -> Value {
+    let mut said = json!({
+        "tab": place.tab,
+        "pane": place.pane,
+        "name": place.name,
+        "session": place.session,
+        "cwd": place.cwd,
+        "status": place.status,
+        "updated": place.updated,
+        "far": place.far,
+        "agent": place.agent.0,
+        "restarts": place.restarts,
+    });
+    if let Some(update) = place.update {
+        said["version"] = json!(place.version);
+        said["update"] = json!(update);
+    }
+    if let Some(unseen) = place.unseen {
+        said["unseen"] = json!(unseen);
+    }
+    if let Some(helpers) = place.helpers {
+        said["helpers"] = json!(helpers);
+    }
+    if let Some(plan) = place.plan {
+        said["plan"] = json!(plan);
+    }
+    if let Some(lead) = place.lead {
+        said["lead"] = json!(lead);
+    }
+    said
 }
 
 /// For every named tab that shows no session: when the session of its name
@@ -333,16 +338,18 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
             record.status.clear();
         }
         // Of this computer's sessions: another machine is not asked for it.
-        let (helpers, plan) = match (far, unseen) {
+        let (helpers, plan, lead) = match (far, unseen) {
             (false, None) => (
                 super::agent::helpers_here(&record),
                 super::agent::plan_here(&record),
+                super::agent::lead_since("claude", &record.session),
             ),
-            _ => (None, None),
+            _ => (None, None, None),
         };
         found.push(Place {
             helpers,
             plan,
+            lead,
             tab: pane.tab,
             pane: pane.pane,
             agent: ("claude".to_owned(), "Claude Code".to_owned()),
@@ -416,6 +423,7 @@ fn codex_places(panes: Vec<(String, String, codex::Running)>) -> Vec<Place> {
 
 fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
     Place {
+        lead: super::agent::lead_since(&listed.agent.id, &listed.id),
         tab,
         pane,
         agent: (listed.agent.id.into_owned(), listed.agent.name.into_owned()),
@@ -467,4 +475,48 @@ fn far_record(
         ..
     } = *session;
     Some((record, route, which::unseen_said(unseen)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_control::remote::agent::Kind;
+
+    fn listed(id: &str) -> codex::Listed {
+        codex::Listed {
+            agent: Kind {
+                id: "codex".into(),
+                name: "Codex".into(),
+            },
+            id: id.to_owned(),
+            name: "FERN".to_owned(),
+            cwd: "/garden".to_owned(),
+            status: "idle",
+            updated: 7,
+            restarts: false,
+            helpers: None,
+        }
+    }
+
+    /// What is known of a session beyond the tab it is in stands in the list only when it is
+    /// so: agents of its own at work, a plan, that it leads.
+    #[test]
+    fn a_session_says_that_it_leads_and_since_when() {
+        let plain = said(place("1".to_owned(), "2".to_owned(), listed("thread-fern")));
+        assert_eq!(plain["session"], "thread-fern");
+        assert_eq!(plain["agent"], "codex");
+        for key in ["lead", "helpers", "plan", "unseen"] {
+            assert!(plain.get(key).is_none(), "{key}");
+        }
+        let leads = Place {
+            lead: Some(1_800_000_000_000),
+            helpers: Some(2),
+            plan: Some(1_800_000_000_500),
+            ..place("1".to_owned(), "2".to_owned(), listed("thread-pine"))
+        };
+        let told = said(leads);
+        assert_eq!(told["lead"], 1_800_000_000_000u64);
+        assert_eq!(told["helpers"], 2);
+        assert_eq!(told["plan"], 1_800_000_000_500u64);
+    }
 }
