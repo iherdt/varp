@@ -6192,6 +6192,184 @@ fn test_a_tabs_menu_makes_its_session_a_lead_or_ends_that() {
     });
 }
 
+/// Fork: a tab is starred from its menu as a phone stars it (by its own name, else by the session
+/// it shows, and with that session), every tab the favorite matches has the star in its row, and
+/// a starred tab that gets another name takes its favorite along.
+#[test]
+fn test_a_tab_is_starred_and_keeps_its_star_under_another_name() {
+    use VerticalTabsDisplayGranularity::{Panes, Tabs};
+
+    use crate::workspace::favorites::{Favorite, FavoriteTabs};
+    use crate::workspace::session_places::SessionPlace;
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        app.add_singleton_model(|_| FavoriteTabs::new_for_test());
+        let workspace = mock_workspace(&mut app);
+
+        // Tab 0 has no name and shows no session. 1 and 2 are both named FERN. 3 has no name
+        // of its own and shows the session PINE.
+        let session = workspace.update(&mut app, |workspace, ctx| {
+            for _ in 0..3 {
+                workspace.add_terminal_tab(false, ctx);
+            }
+            workspace.apply_remote_tab_rename(1, Some("FERN"), ctx).unwrap();
+            workspace.apply_remote_tab_rename(2, Some("FERN"), ctx).unwrap();
+            let pane_group = workspace.tabs[3].pane_group.clone();
+            let pane_id = pane_group.as_ref(ctx).focused_pane_id(ctx);
+            pane_group
+                .as_ref(ctx)
+                .terminal_view_from_pane_id(pane_id, ctx)
+                .expect("a terminal")
+                .as_ref(ctx)
+                .model
+                .lock()
+                .simulate_long_running_block("claude", "");
+            let place = SessionPlace {
+                name: "PINE".to_owned(),
+                session: "s-pine".to_owned(),
+                status: "idle".to_owned(),
+                ..SessionPlace::default()
+            };
+            (pane_id, place)
+        });
+        app.update(|ctx| {
+            SessionPlaces::handle(ctx)
+                .update(ctx, |places, ctx| places.set_for_test([session], ctx));
+        });
+
+        // The favorites, which tabs have the star, and what the menu of each tab offers.
+        let seen = |app: &App| {
+            workspace.read(app, |workspace, ctx| {
+                let stars: Vec<bool> = workspace
+                    .tabs
+                    .iter()
+                    .map(|tab| FavoriteTabs::has_tab(tab.pane_group.as_ref(ctx), ctx))
+                    .collect();
+                let offers: Vec<&str> = (0..workspace.tabs.len())
+                    .map(|index| {
+                        let items = workspace.tabs[index].menu_items(
+                            index,
+                            workspace.tabs.len(),
+                            &workspace.tab_groups,
+                            false,
+                            true,
+                            true,
+                            ctx,
+                        );
+                        let has = |label: &'static str| {
+                            let wanted = MenuItemFields::new(label).into_item();
+                            items
+                                .iter()
+                                .any(|item| item.is_approximately_same_item_as(&wanted))
+                        };
+                        match (has("Favorite"), has("Unfavorite")) {
+                            (true, false) => "Favorite",
+                            (false, true) => "Unfavorite",
+                            _ => "neither or both",
+                        }
+                    })
+                    .collect();
+                // The rows say the same as the menu.
+                for (tab, starred) in workspace.tabs.iter().zip(&stars) {
+                    let tab = tab.pane_group.as_ref(ctx);
+                    let window = workspace.window_id;
+                    let rows = |by| super::vertical_tabs::stars_in_list(tab, by, window, ctx);
+                    assert_eq!((rows(Tabs), rows(Panes)), (vec![*starred], vec![*starred]));
+                }
+                (FavoriteTabs::list(ctx).to_vec(), stars, offers)
+            })
+        };
+        let star = |app: &mut App, index: usize, favorite: bool| {
+            workspace.update(app, |workspace, ctx| {
+                let action = WorkspaceAction::SetTabFavorite { index, favorite };
+                workspace.handle_action(&action, ctx);
+            })
+        };
+        let favorite = |name: &str, session: Option<&str>| Favorite::new(name, session).unwrap();
+
+        let (list, stars, offers) = seen(&app);
+        assert!(list.is_empty());
+        assert_eq!(stars, [false; 4]);
+        assert_eq!(offers, ["Favorite"; 4]);
+
+        // By its own name: the other tab of that name has the star too.
+        star(&mut app, 1, true);
+        let (list, stars, offers) = seen(&app);
+        assert_eq!(list, [favorite("FERN", None)]);
+        assert_eq!(stars, [false, true, true, false]);
+        assert_eq!(offers, ["Favorite", "Unfavorite", "Unfavorite", "Favorite"]);
+        // Once more changes nothing.
+        star(&mut app, 2, true);
+        assert_eq!(seen(&app).0, [favorite("FERN", None)]);
+
+        // By the session it shows, with that session.
+        star(&mut app, 3, true);
+        let (list, stars, _) = seen(&app);
+        assert_eq!(
+            list,
+            [favorite("FERN", None), favorite("PINE", Some("s-pine"))]
+        );
+        assert_eq!(stars, [false, true, true, true]);
+
+        // A starred tab gets a name, from a phone or here: its favorite goes by it, and the
+        // tab keeps its star.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.apply_remote_tab_rename(3, Some("MAPLE"), ctx).unwrap()
+        });
+        let (list, stars, _) = seen(&app);
+        assert_eq!(
+            list,
+            [favorite("FERN", None), favorite("MAPLE", Some("s-pine"))]
+        );
+        assert_eq!(stars, [false, true, true, true]);
+        // Without a name of its own it goes by its session again.
+        workspace.update(&mut app, |workspace, ctx| workspace.clear_tab_name(3, ctx));
+        assert_eq!(seen(&app).0[1], favorite("PINE", Some("s-pine")));
+        // One of two tabs of a name gets another: the favorite goes with it, the other tab
+        // has no star any more.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.activate_tab(1, ctx);
+            workspace.set_active_tab_name("ASH", ctx);
+        });
+        let (list, stars, offers) = seen(&app);
+        assert_eq!(
+            list,
+            [favorite("ASH", None), favorite("PINE", Some("s-pine"))]
+        );
+        assert_eq!(stars, [false, true, false, true]);
+        assert_eq!(offers, ["Favorite", "Unfavorite", "Favorite", "Unfavorite"]);
+
+        // A name another favorite has: the two become one, and both tabs have its star.
+        workspace.update(&mut app, |workspace, ctx| {
+            workspace.apply_remote_tab_rename(3, Some("ASH"), ctx).unwrap()
+        });
+        let (list, stars, _) = seen(&app);
+        assert_eq!(list, [favorite("ASH", Some("s-pine"))]);
+        assert_eq!(stars, [false, true, false, true]);
+
+        // The star is taken away: every favorite the tab matches goes.
+        star(&mut app, 3, false);
+        let (list, stars, offers) = seen(&app);
+        assert!(list.is_empty());
+        assert_eq!(stars, [false; 4]);
+        assert_eq!(offers, ["Favorite"; 4]);
+        // And a tab without a name and without a session goes by its title, as a phone is
+        // told it (one without any title has nothing to go by).
+        let title = workspace.read(&app, |workspace, ctx| {
+            let tab = workspace.tabs[0].pane_group.as_ref(ctx);
+            crate::local_control::remote::state::tab_title(tab, ctx)
+        });
+        star(&mut app, 0, true);
+        let (list, stars, _) = seen(&app);
+        assert_eq!(list, Vec::from_iter(Favorite::new(&title, None)));
+        assert_eq!(stars, [!list.is_empty(), false, false, false]);
+        // A tab that is not there is no error.
+        star(&mut app, 9, true);
+        assert_eq!(seen(&app).0, list);
+    });
+}
+
 /// Fork: a name given to the row of a tab while the list was by pane was the pane's. It then stood in
 /// the list for good: a later name of the tab, from here or from a phone, was only seen on the phone.
 #[test]

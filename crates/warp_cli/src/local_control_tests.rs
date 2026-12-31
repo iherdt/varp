@@ -737,6 +737,9 @@ fn parsed_action_kind(command: &ControlCommand) -> Option<ActionKind> {
         // The agents' sessions go through Varp's own socket, not through an action of the catalog.
         #[cfg(unix)]
         ControlCommand::Agent(_) => None,
+        // Nor the favorites.
+        #[cfg(unix)]
+        ControlCommand::Favorites(_) => None,
         ControlCommand::Completions { .. } => None,
     }
 }

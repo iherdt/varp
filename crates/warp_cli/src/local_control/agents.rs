@@ -109,7 +109,7 @@ fn error(code: ErrorCode, message: impl Into<String>) -> ControlError {
 }
 
 /// A connection to the Varp that runs here.
-struct Varp {
+pub(super) struct Varp {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next: u64,
@@ -136,7 +136,7 @@ fn sockets() -> Vec<PathBuf> {
 }
 
 impl Varp {
-    fn connect() -> Result<Self, ControlError> {
+    pub(super) fn connect() -> Result<Self, ControlError> {
         for path in sockets() {
             let Ok(stream) = UnixStream::connect(&path) else {
                 continue;
@@ -187,7 +187,7 @@ impl Varp {
     }
 
     /// One request and its answer. An error of Varp's keeps its own code in `details`.
-    fn call(&mut self, op: &str, args: Value) -> Result<Value, ControlError> {
+    pub(super) fn call(&mut self, op: &str, args: Value) -> Result<Value, ControlError> {
         self.next += 1;
         let id = self.next;
         let request = json!({ "id": id, "op": op, "args": args });

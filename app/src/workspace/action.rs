@@ -413,6 +413,12 @@ pub enum WorkspaceAction {
         locator: PaneViewLocator,
         lead: bool,
     },
+    /// Fork: stars the tab at the given index, or takes its star away: what a phone does
+    /// with `favorites.add` and `favorites.remove`.
+    SetTabFavorite {
+        index: usize,
+        favorite: bool,
+    },
     SetVerticalTabsArrangement(VerticalTabsArrangement),
     SetVerticalTabsSessionsOnly(bool),
     /// Folds or unfolds a section of such an arrangement, by its id.
@@ -1129,6 +1135,7 @@ impl WorkspaceAction {
             | ShowVerticalTabsLayoutsFolder
             | ReattachVerticalTabs
             | SetSessionLead { .. }
+            | SetTabFavorite { .. }
             | SetVerticalTabsArrangement(_)
             | SetVerticalTabsSessionsOnly(_)
             | ToggleVerticalTabsSection(_)

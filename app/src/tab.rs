@@ -50,6 +50,7 @@ use crate::ui_components::color_dot::{TAB_COLOR_OPTIONS, render_color_dot};
 use crate::util::bindings::{keybinding_name_to_display_string, keybinding_name_to_keystroke};
 use crate::util::truncation::truncate_from_end;
 use crate::window_settings::WindowSettings;
+use crate::workspace::favorites::FavoriteTabs;
 use crate::workspace::session_places::{SessionPlace, SessionPlaces, TabsView};
 use crate::workspace::sync_inputs::SyncedInputState;
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
@@ -455,7 +456,11 @@ impl TabData {
         let mut menu_items = vec![];
 
         for section_items in [
-            self.pin_menu_items(index),
+            // Fork: the star is with the pin.
+            self.pin_menu_items(index)
+                .into_iter()
+                .chain(self.favorite_menu_items(index, ctx))
+                .collect(),
             self.lead_menu_items(pane_name_target, ctx),
             self.tab_group_menu_items(index, tab_groups, is_only_member_of_group),
             self.session_sharing_menu_items(index, ctx),
@@ -839,6 +844,28 @@ impl TabData {
         vec![
             MenuItemFields::new(label)
                 .with_on_select_action(action)
+                .into_item(),
+        ]
+    }
+
+    /// Fork: stars the tab, or takes its star away (`workspace::favorites`). The stars are
+    /// the ones the phones show.
+    fn favorite_menu_items(
+        &self,
+        index: usize,
+        ctx: &AppContext,
+    ) -> Vec<MenuItem<WorkspaceAction>> {
+        if !ctx.has_singleton_model::<FavoriteTabs>() {
+            return vec![];
+        }
+        let favorite = !FavoriteTabs::has_tab(self.pane_group.as_ref(ctx), ctx);
+        let label = match favorite {
+            true => "Favorite",
+            false => "Unfavorite",
+        };
+        vec![
+            MenuItemFields::new(label)
+                .with_on_select_action(WorkspaceAction::SetTabFavorite { index, favorite })
                 .into_item(),
         ]
     }
