@@ -54,9 +54,9 @@ mod pictures;
 mod previews;
 mod push;
 mod sessions;
+pub(crate) mod shown;
 #[cfg(target_os = "macos")]
 pub(crate) mod sparkle;
-pub(crate) mod shown;
 pub(crate) mod state;
 mod steps;
 mod transcript;
@@ -398,7 +398,9 @@ static SIZED_BY: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn sized_by() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, u64>> {
-    SIZED_BY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    SIZED_BY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether the size of this pane is still the one this client asked for. It is nobody's then.
@@ -656,6 +658,9 @@ fn starts_later(op: &str) -> bool {
             | "agent.open"
             | "agent.close"
             | "agent.addon"
+            | "agent.threads"
+            | "agent.thread"
+            | "agent.plan"
             | "chat.open"
             | "chat.close"
             | "chat.picture"
@@ -711,6 +716,14 @@ fn later(
             let spawner = spawner.clone();
             tasks.start(id, out_tx, slot, true, async move {
                 agent::do_op(&request.args, spawner).await
+            });
+        }
+        "agent.threads" | "agent.thread" | "agent.plan" => {
+            // The pane is looked at and files are read: the client goes on meanwhile. Of no
+            // use without the client.
+            let spawner = spawner.clone();
+            tasks.start(id, out_tx, slot, false, async move {
+                agent::read_op(&request.op, &request.args, spawner).await
             });
         }
         "chat.picture" | "chat.file" | "chat.step" | "chat.earlier" => {
@@ -957,9 +970,10 @@ async fn read_requests(
             continue;
         }
         let goes_on = match serde_json::from_str::<Request>(text) {
-            Ok(request) if request.op == "hello" => {
-                out_tx.send(response_line(&request.id, Ok(ops::hello()))).await.is_ok()
-            }
+            Ok(request) if request.op == "hello" => out_tx
+                .send(response_line(&request.id, Ok(ops::hello())))
+                .await
+                .is_ok(),
             Ok(request) => asked.send(request).await.is_ok(),
             Err(err) => {
                 let reply = response_line(
@@ -1274,7 +1288,10 @@ mod tests {
         let (_phone_reads, mut phone_writes) = phone.into_split();
         for number in 1..READ_AHEAD {
             let line = format!("{{\"id\":{number},\"op\":\"state\",\"args\":{{}}}}\n");
-            phone_writes.write_all(line.as_bytes()).await.expect("it is written");
+            phone_writes
+                .write_all(line.as_bytes())
+                .await
+                .expect("it is written");
         }
         phone_writes
             .write_all(b"no request\n{\"id\":\"alive\",\"op\":\"hello\"}\n")
@@ -1403,7 +1420,10 @@ mod tests {
     /// The size a pane has belongs to the client that asked for it last.
     #[test]
     fn a_client_that_ends_takes_only_its_own_size_along() {
-        let (old, new) = (ConnectionTasks::default().number, ConnectionTasks::default().number);
+        let (old, new) = (
+            ConnectionTasks::default().number,
+            ConnectionTasks::default().number,
+        );
         assert_ne!(old, new);
         sized_by().insert("pane of FERN".to_owned(), old);
         // The phone is back on a new connection and asks again; then the old one ends.
@@ -1628,6 +1648,9 @@ mod tests {
             assert!(starts_later(op), "{op}");
         }
         for op in ["agent.addon", "push.register", "push.activity", "file.put"] {
+            assert!(starts_later(op), "{op}");
+        }
+        for op in ["agent.threads", "agent.thread", "agent.plan"] {
             assert!(starts_later(op), "{op}");
         }
     }

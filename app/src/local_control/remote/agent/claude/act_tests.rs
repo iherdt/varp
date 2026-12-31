@@ -418,6 +418,8 @@ async fn the_words_for_a_lead_are_a_message_that_can_be_typed() {
     let asked = Task::from_args(&serde_json::json!({ "do": "lead" })).unwrap();
     assert!(matches!(&asked, Task::Say(text) if text == LEAD));
     assert!(LEAD.chars().count() <= SAID_MOST && !LEAD.contains('\n'));
+    // Its agents run inside it: a part of the work gets no tab and no session.
+    assert!(LEAD.contains("Never open a tab or start a session for a part"));
     let pane = Fake::at(Page::Prompt);
     run(&pane, asked).await.unwrap();
     assert_eq!(pane.pressed(), [LEAD, "\r"]);

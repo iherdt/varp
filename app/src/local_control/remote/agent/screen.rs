@@ -197,10 +197,12 @@ pub(in super::super) enum Task {
 /// line, and short enough to be typed (`claude::act::SAID_MOST`).
 pub const LEAD: &str = "From now on you lead this area of work. Split what I ask for into parts \
 and hand each part to an agent of your own; run those that do not depend on each other at the \
-same time, and give each a folder of its own to write in. Check what comes back before you count \
-it as done. Come back to me only with what is done and what you need from me, in a few lines, and \
-decide everything else yourself. Other sessions on this computer are reached with `varpctrl agent \
-list`, `varpctrl agent say` and `varpctrl agent read`.";
+same time, and give each a folder of its own to write in. Never open a tab or start a session \
+for a part: tabs are limited and each one costs memory, and your agents run inside this session. \
+Check what comes back before you count it as done. Come back to me only with what is done and \
+what you need from me, in a few lines, and decide everything else yourself. Other sessions on \
+this computer are reached with `varpctrl agent list`, `varpctrl agent say` and `varpctrl agent \
+read`.";
 
 impl Task {
     pub fn from_args(args: &Value) -> Result<Self, OpError> {

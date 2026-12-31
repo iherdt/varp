@@ -179,6 +179,9 @@ pub(crate) struct Place {
     restarts: bool,
     /// How many agents of its own it has at work, when that is known and at least one.
     pub(crate) helpers: Option<u32>,
+    /// When the plan it wrote for its person to look at last changed, in milliseconds since
+    /// 1970, when it has one (`agent::plan`).
+    plan: Option<u64>,
 }
 
 impl Place {
@@ -230,6 +233,9 @@ pub(super) fn places(panes: Panes, named: Vec<(String, String)>) -> Option<Value
             }
             if let Some(helpers) = place.helpers {
                 said["helpers"] = json!(helpers);
+            }
+            if let Some(plan) = place.plan {
+                said["plan"] = json!(plan);
             }
             said
         })
@@ -327,12 +333,16 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
             record.status.clear();
         }
         // Of this computer's sessions: another machine is not asked for it.
-        let helpers = match (far, unseen) {
-            (false, None) => super::agent::helpers_here(&record),
-            _ => None,
+        let (helpers, plan) = match (far, unseen) {
+            (false, None) => (
+                super::agent::helpers_here(&record),
+                super::agent::plan_here(&record),
+            ),
+            _ => (None, None),
         };
         found.push(Place {
             helpers,
+            plan,
             tab: pane.tab,
             pane: pane.pane,
             agent: ("claude".to_owned(), "Claude Code".to_owned()),
@@ -422,6 +432,7 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
         update: None,
         restarts: listed.restarts,
         helpers: listed.helpers,
+        plan: None,
     }
 }
 
