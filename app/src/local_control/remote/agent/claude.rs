@@ -25,14 +25,16 @@ pub(super) mod act;
 mod helpers;
 mod read;
 pub(super) mod restart;
+mod threads;
 
 use super::super::far::{self, Route};
 use super::super::keeper::{Look, Seen};
 use super::super::sessions::{self, Record};
 use super::super::transcript;
+use super::super::{OpError, OpResult};
 use super::{
     Choice, Choices, Doing, FORMAT_VERSION, Kind, Meter, Model, Session, Snapshot, Source, State,
-    addon, millis, now, screen::Screen, which,
+    addon, millis, now, plain, plan, screen::Screen, which,
 };
 
 /// How long the numbers of the account stand before they are read again.
@@ -251,6 +253,38 @@ pub(in super::super) fn helpers_here(record: &Record) -> Option<u32> {
     count
 }
 
+/// Where Claude Code keeps the plan that the session `session` wrote for its person to look at:
+/// `plans/<session id>-drafts/plan-for-review.md` in Claude Code's folder (`~/.claude`, or the
+/// one the session was started with). Whether there is one, the file says. `None` for an id that
+/// cannot be a part of a file's name.
+fn plan_path(home: &Path, config: Option<&Path>, session: &str) -> Option<PathBuf> {
+    if !plain(session) {
+        return None;
+    }
+    let folder = match config {
+        Some(folder) => folder.to_owned(),
+        None => home.join(".claude"),
+    };
+    let drafts = folder.join("plans").join(format!("{session}-drafts"));
+    Some(drafts.join("plan-for-review.md"))
+}
+
+/// The plan file of a session of this computer, whether or not it is there.
+fn plan_file(record: &Record) -> Option<PathBuf> {
+    plan_path(
+        &dirs::home_dir()?,
+        record.config.as_deref(),
+        &record.session,
+    )
+}
+
+/// When the plan of a session of this computer last changed, for the list of tabs: in
+/// milliseconds since 1970, and `None` when it has no plan. One look at the file's record each
+/// time, and nothing is read.
+pub(in super::super) fn plan_here(record: &Record) -> Option<u64> {
+    plan::changed(&plan_file(record)?)
+}
+
 fn found(record: Record, place: Place) -> Found {
     Found {
         record,
@@ -291,6 +325,45 @@ impl Found {
     /// Its process, when it runs on this computer.
     pub(super) fn pid_here(&self) -> Option<u32> {
         (!self.is_far()).then_some(self.record.pid)
+    }
+
+    /// The file of the plan it wrote for its person to look at, whether or not it is there.
+    /// `None` for a session of another machine: its files are not here.
+    pub(super) fn plan_file(&self) -> Option<PathBuf> {
+        match self.is_far() {
+            true => None,
+            false => plan_file(&self.record),
+        }
+    }
+
+    /// The file of its conversation, when it runs on this computer and has one. Not for the
+    /// app's own thread.
+    fn file_here(&self) -> Option<PathBuf> {
+        match &self.place {
+            // A session has no file before its first message.
+            Place::Here { home, file, .. } => file
+                .clone()
+                .or_else(|| transcript::session_file(home, &self.record.session)),
+            Place::Far { .. } => None,
+        }
+    }
+
+    /// `agent.threads`: what the agents it started for itself do (`threads`). None for a
+    /// session of another machine, which is not asked for them. Not for the app's own thread.
+    pub(super) fn threads(&self) -> Vec<Value> {
+        self.file_here()
+            .map(|file| threads::listed(&file, self.record.started, SystemTime::now()))
+            .unwrap_or_default()
+    }
+
+    /// `agent.thread`: the conversation of one of its agents, or with `before` an earlier part
+    /// of it. Not for the app's own thread.
+    pub(super) fn thread(&self, id: &str, before: Option<u64>) -> OpResult {
+        let file = self
+            .file_here()
+            .ok_or_else(|| OpError::not_found("this session has no agent with that id"))?;
+        let now = SystemTime::now();
+        threads::thread(&file, self.record.started, now, id, before)
     }
 
     /// A session of another machine that nothing on the screen names now: the pane showed it
@@ -820,6 +893,41 @@ mod tests {
         DateTime::from_timestamp_millis(at as i64)
             .unwrap()
             .to_rfc3339()
+    }
+
+    #[test]
+    fn where_the_plan_of_a_session_is() {
+        let home = Path::new("/home/fern");
+        assert_eq!(
+            plan_path(home, None, "11111111-2222").unwrap(),
+            Path::new("/home/fern/.claude/plans/11111111-2222-drafts/plan-for-review.md")
+        );
+        // A session that was started with another folder of Claude Code's has it there.
+        assert_eq!(
+            plan_path(home, Some(Path::new("/home/fern/maple")), "11111111-2222").unwrap(),
+            Path::new("/home/fern/maple/plans/11111111-2222-drafts/plan-for-review.md")
+        );
+        // No path is made from an id that is more than a part of a name.
+        for id in ["", "..", "../ash", "ash/pine", "ash.pine"] {
+            assert_eq!(plan_path(home, None, id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_sessions_says_when_a_plan_changed() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut record = record();
+        record.config = Some(folder.path().to_owned());
+        assert_eq!(plan_here(&record), None);
+        let drafts = folder.path().join("plans/11111111-2222-drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        // The folder alone is no plan.
+        assert_eq!(plan_here(&record), None);
+        std::fs::write(drafts.join("plan-for-review.md"), "# Plant the fern\n").unwrap();
+        assert!(plan_here(&record).is_some_and(|changed| changed > 0));
+        // Another session has none.
+        record.session = "33333333-4444".to_owned();
+        assert_eq!(plan_here(&record), None);
     }
 
     fn report(at: u64, week: u64, resets_at: u64) -> Report {

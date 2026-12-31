@@ -286,6 +286,11 @@ pub(super) enum Lines {
     /// Claude Code's records.
     #[default]
     Claude,
+    /// Claude Code's records of an agent that a session started for itself, in that agent's own
+    /// file beside the session's (`agent::claude::helpers`). They are the same records, each
+    /// marked as being off the session's conversation (`isSidechain`): in this file they are the
+    /// conversation.
+    Helper,
     /// Items, one in each line, as an agent that reports itself writes them
     /// (see `agent::live`).
     Items,
@@ -634,6 +639,12 @@ impl Reader {
         }
     }
 
+    /// Whether a record is off the conversation that is read: what an agent of the session's own
+    /// did. In that agent's own file ([`Lines::Helper`]) nothing is.
+    fn aside(&self, entry: &Value) -> bool {
+        self.kind != Lines::Helper && entry["isSidechain"].as_bool() == Some(true)
+    }
+
     pub fn items(&mut self, line: &[u8]) -> Vec<Value> {
         let Ok(entry) = serde_json::from_slice::<Value>(line) else {
             return Vec::new();
@@ -668,7 +679,7 @@ impl Reader {
     /// were given for what is gone. (Results of steps that ran side by side
     /// hang off earlier records too, and take nothing back.)
     fn link(&mut self, entry: &Value) -> Option<Value> {
-        if entry["isSidechain"].as_bool() == Some(true) {
+        if self.aside(entry) {
             return None;
         }
         let uuid = entry["uuid"].as_str()?;
@@ -695,6 +706,9 @@ impl Reader {
     }
 
     fn read(&mut self, entry: &Value) -> Vec<Value> {
+        if self.aside(entry) {
+            return Vec::new();
+        }
         let kind = entry["type"].as_str().unwrap_or_default();
         if kind == "attachment" {
             return queued(entry);
@@ -703,10 +717,7 @@ impl Reader {
         // "/mcp", "/rename") is written down as the program's own record, and
         // what it printed as another. The rest of those records is not for the
         // conversation.
-        if kind == "system"
-            && entry["subtype"] == "local_command"
-            && entry["isSidechain"].as_bool() != Some(true)
-        {
+        if kind == "system" && entry["subtype"] == "local_command" {
             let text = entry["content"].as_str().unwrap_or_default();
             if ![
                 "<command-name>",
@@ -720,7 +731,7 @@ impl Reader {
             }
             return user_text(entry["uuid"].as_str().unwrap_or_default(), text, 0);
         }
-        if !matches!(kind, "user" | "assistant") || entry["isSidechain"].as_bool() == Some(true) {
+        if !matches!(kind, "user" | "assistant") {
             return Vec::new();
         }
         let id = entry["uuid"].as_str().unwrap_or_default();
@@ -861,7 +872,6 @@ fn starts_a_turn(entry: &Value) -> bool {
 fn queued(entry: &Value) -> Vec<Value> {
     let attachment = &entry["attachment"];
     if attachment["type"] != "queued_command"
-        || entry["isSidechain"].as_bool() == Some(true)
         || attachment["commandMode"]
             .as_str()
             .is_some_and(|mode| mode != "prompt")
@@ -1428,6 +1438,34 @@ mod tests {
             1
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file of an agent that a session started holds the same records, each marked as off
+    /// the session's conversation: read as that agent's file, they are its conversation.
+    #[test]
+    fn the_records_of_an_agent_of_the_sessions_own() {
+        let asked = json!({"type": "user", "uuid": "u1", "isSidechain": true, "agentId": "a1",
+            "message": {"content": "Count the trees"}});
+        let answered = json!({"type": "assistant", "uuid": "a1", "parentUuid": "u1",
+        "isSidechain": true, "agentId": "a1", "message": {"content": [
+            {"type": "text", "text": "Four of them."},
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}},
+        ]}});
+        let mut session = Reader::of(Lines::Claude);
+        assert!(items(&mut session, asked.clone()).is_empty());
+        assert!(items(&mut session, answered.clone()).is_empty());
+        let mut own = Reader::of(Lines::Helper);
+        assert_eq!(
+            items(&mut own, asked),
+            vec![json!({"t": "user", "id": "u1", "text": "Count the trees"})]
+        );
+        assert_eq!(
+            items(&mut own, answered),
+            vec![
+                json!({"t": "text", "id": "a1:0", "text": "Four of them."}),
+                json!({"t": "tool", "id": "t1", "name": "Bash", "label": "ls"}),
+            ]
+        );
     }
 
     /// A page is cut at the start of a line; a step whose end is not in it

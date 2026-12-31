@@ -53,6 +53,13 @@ const OPERATIONS: &[&str] = &[
     "agent.do.lead",
     // Nor this: `agent.do` takes "restart" (see `agent::claude::restart`).
     "agent.restart",
+    // What the agents do that a session started for itself, and the conversation of one of
+    // them (`agent::claude::threads`). Only read.
+    "agent.threads",
+    "agent.thread",
+    // The plan a session wrote for its person to look at (`agent::plan`). The list of sessions
+    // says when it last changed (`plan`).
+    "agent.plan",
     "agent.many",
     "agent.many.state",
     "agent.many.stop",
