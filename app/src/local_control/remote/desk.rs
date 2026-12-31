@@ -42,6 +42,19 @@ struct Agent {
     name: String,
     /// It asks something, and goes on only with an answer.
     waits: bool,
+    /// Agents of its own that work for it.
+    helpers: u32,
+}
+
+impl Agent {
+    /// Its line in the menu: its name, and how many agents of its own work for it.
+    fn line(&self) -> String {
+        match self.helpers {
+            0 => self.name.clone(),
+            1 => format!("{} \u{00B7} 1 agent", self.name),
+            more => format!("{} \u{00B7} {more} agents", self.name),
+        }
+    }
 }
 
 /// What a look found in a pane: its tab, the session's name, its folder, and Claude Code's word
@@ -51,6 +64,7 @@ struct Seen<'a> {
     session: &'a str,
     folder: &'a str,
     status: &'a str,
+    helpers: u32,
 }
 
 /// The agents that work or wait, one for each tab, those that wait first. `named`: the tabs
@@ -61,10 +75,13 @@ fn listed<'a>(seen: impl Iterator<Item = Seen<'a>>, named: &[(String, String)]) 
         let waits = match one.status {
             "waiting" => true,
             "busy" => false,
+            // At its prompt while agents of its own are still at it: its work goes on.
+            _ if one.helpers > 0 => false,
             _ => continue,
         };
         if let Some(known) = all.iter_mut().find(|agent| agent.tab == one.tab) {
             known.waits |= waits;
+            known.helpers += one.helpers;
             continue;
         }
         let given = named.iter().find(|(tab, _)| tab == one.tab);
@@ -78,6 +95,7 @@ fn listed<'a>(seen: impl Iterator<Item = Seen<'a>>, named: &[(String, String)]) 
             tab: one.tab.to_owned(),
             name: name.to_owned(),
             waits,
+            helpers: one.helpers,
         });
     }
     all.sort_by(|a, b| (!a.waits, a.name.to_lowercase()).cmp(&(!b.waits, b.name.to_lowercase())));
@@ -227,6 +245,7 @@ mod mac {
             session: &place.name,
             folder: &place.cwd,
             status: &place.status,
+            helpers: place.helpers.unwrap_or(0),
         });
         Some(listed(seen, named))
     }
@@ -269,7 +288,7 @@ mod mac {
                     control(json!({ "action": "tab.activate", "target": target }), ctx);
                 };
                 items.push(MenuItem::Custom(CustomMenuItem::new(
-                    &agent.name,
+                    &agent.line(),
                     go,
                     no_updates,
                     None,
@@ -381,6 +400,7 @@ mod tests {
             session,
             folder,
             status,
+            helpers: 0,
         }
     }
 
@@ -421,6 +441,31 @@ mod tests {
             (title(&[]), in_words(&[])),
             (String::new(), "Varp: no agent is working".to_owned())
         );
+    }
+
+    #[test]
+    fn an_agent_whose_own_agents_work_is_at_work() {
+        let with = |tab: &'static str, status: &'static str, helpers| Seen {
+            helpers,
+            ..seen(tab, tab, "/", status)
+        };
+        let all = listed(
+            [
+                with("FERN", "busy", 3),
+                // At its prompt, and its agents go on: it counts as working.
+                with("PINE", "idle", 1),
+                with("ASH", "idle", 0),
+                with("MAPLE", "waiting", 0),
+            ]
+            .into_iter(),
+            &[],
+        );
+        let lines: Vec<String> = all.iter().map(Agent::line).collect();
+        assert_eq!(
+            lines,
+            ["MAPLE", "FERN \u{00B7} 3 agents", "PINE \u{00B7} 1 agent"]
+        );
+        assert_eq!(title(&all), "2 \u{2022}1");
     }
 
     #[test]

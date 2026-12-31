@@ -76,7 +76,10 @@ fn in_place(place: &Place, look: &Look) -> Option<u32> {
 
 /// The Codex in what a pane with this shell shows, and the title of its terminal.
 fn process(look: &Look, shell: u32, seen: &Seen) -> Option<(u32, String)> {
-    let any = look.processes.keys().any(|pid| look.is_program(*pid, &["codex"]));
+    let any = look
+        .processes
+        .keys()
+        .any(|pid| look.is_program(*pid, &["codex"]));
     if !any {
         return None;
     }
@@ -242,7 +245,11 @@ impl Found {
     /// Its process has ended: the one sure sign that this Codex is gone. The process says it, by
     /// its number and when it was started; the connection to the server does not.
     pub(super) fn has_ended(&self) -> bool {
-        !sessions::still_runs(self.running.pid, self.running.started, self.program.as_deref())
+        !sessions::still_runs(
+            self.running.pid,
+            self.running.started,
+            self.program.as_deref(),
+        )
     }
 
     pub(super) fn session(&self) -> Option<&str> {
@@ -552,6 +559,7 @@ fn snapshot(said: &Said, thread: &Thread, by: By) -> Snapshot {
         tokens: thread.usage.map(|usage| usage.tokens),
         meters: meters(said, thread),
         unseen: None,
+        helpers: None,
         screen: Some(Screen {
             ready: doing != Some(Doing::Asking),
             activity: thread.activity(),
@@ -576,6 +584,8 @@ pub(in super::super) struct Listed {
     pub updated: u64,
     /// It can be started again from a client.
     pub restarts: bool,
+    /// How many agents of its own it has at work, when it says so.
+    pub helpers: Option<u32>,
 }
 
 /// The conversations those terminals show, for the tab list.
@@ -606,6 +616,7 @@ pub(in super::super) async fn listed(all: Vec<Running>) -> Vec<Option<Listed>> {
                     None => "",
                 },
                 updated: thread.since.or(thread.updated).unwrap_or_default(),
+                helpers: None,
                 restarts: false,
             })
         })

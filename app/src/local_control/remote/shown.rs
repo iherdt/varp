@@ -177,6 +177,8 @@ pub(crate) struct Place {
     update: Option<String>,
     /// It can be started again from a client (`agent::claude::restart`).
     restarts: bool,
+    /// How many agents of its own it has at work, when that is known and at least one.
+    pub(crate) helpers: Option<u32>,
 }
 
 impl Place {
@@ -225,6 +227,9 @@ pub(super) fn places(panes: Panes, named: Vec<(String, String)>) -> Option<Value
             }
             if let Some(unseen) = place.unseen {
                 said["unseen"] = json!(unseen);
+            }
+            if let Some(helpers) = place.helpers {
+                said["helpers"] = json!(helpers);
             }
             said
         })
@@ -321,7 +326,13 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
         if unseen.is_some() {
             record.status.clear();
         }
+        // Of this computer's sessions: another machine is not asked for it.
+        let helpers = match (far, unseen) {
+            (false, None) => super::agent::helpers_here(&record),
+            _ => None,
+        };
         found.push(Place {
+            helpers,
             tab: pane.tab,
             pane: pane.pane,
             agent: ("claude".to_owned(), "Claude Code".to_owned()),
@@ -410,6 +421,7 @@ fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
         version: String::new(),
         update: None,
         restarts: listed.restarts,
+        helpers: listed.helpers,
     }
 }
 
