@@ -42,6 +42,7 @@ mod chat;
 mod closing;
 pub(crate) mod desk;
 mod far;
+mod favorites;
 mod files;
 pub(crate) mod keeper;
 pub(crate) mod kept;
@@ -471,6 +472,8 @@ struct ConnectionTasks {
     sessions: Option<tokio::task::JoinHandle<()>>,
     /// Asked again while that look ran: it looks once more when it is done.
     sessions_again: Arc<AtomicBool>,
+    /// Tells the client the favorites whenever they change ([`favorites::tell`]).
+    favorites: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Default for ConnectionTasks {
@@ -489,6 +492,7 @@ impl Default for ConnectionTasks {
             uploads: HashMap::new(),
             sessions: None,
             sessions_again: Arc::default(),
+            favorites: None,
         }
     }
 }
@@ -621,6 +625,9 @@ impl Drop for ConnectionTasks {
             task.abort();
         }
         if let Some(task) = self.sessions.take() {
+            task.abort();
+        }
+        if let Some(task) = self.favorites.take() {
             task.abort();
         }
         files::discard(&mut self.uploads);
@@ -894,6 +901,9 @@ async fn serve_stream(
     let (out_tx, out_rx) = mpsc::channel::<String>(OUTBOUND_QUEUE_LINES);
     let mut tasks = ConnectionTasks::default();
     let writer = tokio::spawn(write_lines(write_half, out_rx, tasks.list_waits.clone()));
+    // Every client hears of a change of the favorites, whoever made it.
+    let stars = crate::workspace::favorites::store().follow();
+    tasks.favorites = Some(tokio::spawn(favorites::tell(stars, out_tx.clone())));
 
     let (asked_tx, mut asked) = mpsc::channel::<Request>(READ_AHEAD);
     let reader = tokio::spawn(read_requests(read_half, out_tx.clone(), asked_tx));
@@ -1100,6 +1110,8 @@ async fn handle_request(
             Ok(answer)
         }
         "client.note" => agent::note(&request.args),
+        // The stars are the computer's own: a file is written, the app's thread is not asked.
+        op if favorites::is_op(op) => favorites::op(op, &request.args).await,
         "agent.many" => agent::many::start(&request.args, spawner.clone()),
         "agent.many.state" => agent::many::state(&request.args),
         "agent.many.stop" => agent::many::stop(&request.args),

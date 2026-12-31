@@ -2296,6 +2296,7 @@ pub(crate) fn initialize_app(
     ctx.add_singleton_model(|_| KeybindingChangedNotifier::new());
     ctx.add_singleton_model(|_| TabShortcutModifierState::new());
     ctx.add_singleton_model(workspace::session_places::SessionPlaces::new);
+    ctx.add_singleton_model(workspace::favorites::FavoriteTabs::new);
     ctx.add_singleton_model(|_| search::command_palette::SelectedItems::new());
     ctx.add_singleton_model(search::files::model::FileSearchModel::new);
     ctx.add_singleton_model(|_| VimRegisters::new());

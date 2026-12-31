@@ -75,6 +75,7 @@ use crate::ui_components::icon_with_status::{IconWithStatusVariant, render_icon_
 use crate::util::bindings::keybinding_name_to_display_string;
 use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
 use crate::workspace::cross_window_tab_drag::CrossWindowTabDrag;
+use crate::workspace::favorites::{FAVORITE_TOOLTIP, FavoriteTabs, tab_pane};
 use crate::workspace::hoa_onboarding::HoaOnboardingStep;
 use crate::workspace::session_places::{LEAD_TOOLTIP, SessionPlace, SessionPlaces, TabsView};
 use crate::workspace::sync_inputs::SyncedInputState;
@@ -415,6 +416,7 @@ fn render_pane_row_element(
         is_pane_being_renamed,
         pane_rename_editor: _,
         is_pinned,
+        is_favorite: _,
         container_is_hovered,
         shortcut_hint_binding_name: _,
     } = props;
@@ -598,6 +600,8 @@ struct PaneRowBadgeMouseStates {
     /// Fork: the marks of a session that has agents of its own (`render_agent_marks`).
     agents_at_work: MouseStateHandle,
     lead: MouseStateHandle,
+    /// Fork: the star of a tab that is a favorite.
+    favorite: MouseStateHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -885,6 +889,9 @@ struct PaneProps<'a> {
     pane_rename_editor: Option<ViewHandle<EditorView>>,
     /// Whether the tab this pane belongs to is pinned.
     is_pinned: bool,
+    /// Fork: whether the row has the star of its tab: the tab is a favorite, and this is the
+    /// pane whose session is the tab's (`workspace::favorites`).
+    is_favorite: bool,
     /// True when the tab container containing this pane is hovered.
     /// The pin icon is hidden when a tab is hovered.
     container_is_hovered: bool,
@@ -2473,18 +2480,27 @@ fn render_section_header(
     .finish()
 }
 
-/// The colour of a session that works: of its mark, and of the count of its agents at work.
+/// The colour of the mark of a session that works.
 fn working_color(theme: &WarpTheme) -> ColorU {
     theme.ansi_fg_magenta()
 }
+
+/// The orange of the badge for a session's agents at work, as the phone has it: the same on
+/// every theme.
+const AGENTS_AT_WORK_COLOR: u32 = 0xFF9F0AFF;
+/// How strongly the capsule of that badge is tinted with it, in percent.
+const AGENTS_AT_WORK_TINT: Opacity = 16;
+/// What a pinned row leaves free at its right for the pin in that corner.
+const ROOM_FOR_PIN: f32 = 12.;
 
 /// The brand's lime, for the crown of a session that leads.
 const LEAD_MARK_COLOR: u32 = 0xC6FF4DFF;
 const LEAD_MARK_SIZE: f32 = 12.;
 const AGENTS_AT_WORK_ICON_SIZE: f32 = 10.;
+const FAVORITE_MARK_SIZE: f32 = 14.;
 
 /// What a row says of the agents a session has of its own (`SessionPlaces`): that the session
-/// leads them, and how many are at work.
+/// leads them, and how many are at work. And of its tab: that it is a favorite.
 #[derive(Default)]
 struct AgentMarks {
     /// A crown, directly after the row's name.
@@ -2493,16 +2509,56 @@ struct AgentMarks {
     lead_at_end: bool,
     /// The count, with the marks at the right, before the session's own.
     agents_at_work: Option<Box<dyn Element>>,
+    /// The star of a tab that is a favorite, the last mark of the row: it stands beside the
+    /// pin, in the pin's colour, and keeps clear of it by itself.
+    favorite: Option<Box<dyn Element>>,
     /// Room at the right of these marks where the session's own mark does not follow them:
     /// a pinned row has its pin in that corner.
     room_for_pin: f32,
 }
 
-/// The marks for the session a row shows. None for a row that shows no session, and while
-/// nothing is known of it.
+/// The marks for the session a row shows, and the star of its tab. A row that shows no
+/// session, or one of which nothing is known yet, has the star alone.
 fn render_agent_marks(props: &PaneProps<'_>, app: &AppContext) -> AgentMarks {
+    let appearance = Appearance::as_ref(app);
+    let theme = appearance.theme();
+    let favorite = props.is_favorite.then(|| {
+        let star = render_mark_with_tooltip(
+            ConstrainedBox::new(
+                WarpIcon::StarFilled
+                    .to_warpui_icon(theme.sub_text_color(theme.background()))
+                    .finish(),
+            )
+            .with_width(FAVORITE_MARK_SIZE)
+            .with_height(FAVORITE_MARK_SIZE)
+            .finish(),
+            FAVORITE_TOOLTIP.to_owned(),
+            props.badge_mouse_states.favorite.clone(),
+            appearance,
+        );
+        match props.is_pinned {
+            true => Container::new(star)
+                .with_margin_right(ROOM_FOR_PIN)
+                .finish(),
+            false => star,
+        }
+    });
+    // Where the tab has its star, or the session a mark of its own, that one keeps clear of
+    // the pin.
+    let alone_at_the_pin =
+        props.is_pinned && !props.is_favorite && TabsView::current(app).is_default();
+    let room_for_pin = match alone_at_the_pin {
+        true => ROOM_FOR_PIN,
+        false => 0.,
+    };
+    // A tab has its star whatever it shows.
+    let of_tab = AgentMarks {
+        favorite,
+        room_for_pin,
+        ..AgentMarks::default()
+    };
     let TypedPane::Terminal(terminal_pane) = &props.typed else {
-        return AgentMarks::default();
+        return of_tab;
     };
     let place = terminal_pane
         .terminal_view(app)
@@ -2511,10 +2567,8 @@ fn render_agent_marks(props: &PaneProps<'_>, app: &AppContext) -> AgentMarks {
         .then(|| SessionPlaces::of(props.pane_id, app))
         .flatten();
     let Some(place) = place else {
-        return AgentMarks::default();
+        return of_tab;
     };
-    let appearance = Appearance::as_ref(app);
-    let theme = appearance.theme();
     let lead = place.leads().then(|| {
         render_mark_with_tooltip(
             ConstrainedBox::new(
@@ -2531,7 +2585,7 @@ fn render_agent_marks(props: &PaneProps<'_>, app: &AppContext) -> AgentMarks {
         )
     });
     let agents_at_work = place.agents_at_work().map(|words| {
-        let color = working_color(theme);
+        let color = ColorU::from_u32(AGENTS_AT_WORK_COLOR);
         let count = Flex::row()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2549,26 +2603,31 @@ fn render_agent_marks(props: &PaneProps<'_>, app: &AppContext) -> AgentMarks {
             .with_child(
                 Text::new_inline(place.helpers.to_string(), appearance.ui_font_family(), 10.)
                     .with_color(color)
+                    .with_style(Properties::default().weight(Weight::Semibold))
                     .finish(),
             )
             .finish();
+        // A small capsule, tinted with the same orange.
+        let badge = Container::new(count)
+            .with_padding(Padding::uniform(2.).with_left(6.).with_right(6.))
+            .with_background(ThemeFill::Solid(coloru_with_opacity(
+                color,
+                AGENTS_AT_WORK_TINT,
+            )))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
+            .finish();
         render_mark_with_tooltip(
-            count,
+            badge,
             words,
             props.badge_mouse_states.agents_at_work.clone(),
             appearance,
         )
     });
-    // Where the session has a mark of its own, that one keeps clear of the pin.
-    let room_for_pin = match props.is_pinned && TabsView::current(app).is_default() {
-        true => 12.,
-        false => 0.,
-    };
     AgentMarks {
         lead,
         lead_at_end: false,
         agents_at_work,
-        room_for_pin,
+        ..of_tab
     }
 }
 
@@ -2637,8 +2696,11 @@ fn render_session_mark(props: &PaneProps<'_>, app: &AppContext) -> Option<Box<dy
             .finish(),
         );
     }
-    // A pinned row has its pin in this corner.
-    let margin = if props.is_pinned { 12. } else { 0. };
+    // A pinned row has its pin in this corner. The star of a favorite stands between.
+    let margin = match props.is_pinned && !props.is_favorite {
+        true => ROOM_FOR_PIN,
+        false => 0.,
+    };
     let Some(place) = place else {
         // Where a session has its mark this row has nothing: the times stand
         // in one column.
@@ -4111,7 +4173,8 @@ fn render_shortcut_hint(label: &str, appearance: &Appearance) -> Box<dyn Element
 /// `title` untouched when the row has no indicator to show.
 ///
 /// Fork: a session that leads has its crown directly after the title, and one with agents
-/// of its own at work their count among the indicators, before the session's mark.
+/// of its own at work their count among the indicators, before the session's mark. The star
+/// of a tab that is a favorite is the last of them, beside the pin.
 fn render_row_title_line(
     title: Box<dyn Element>,
     shows_synced_inputs: bool,
@@ -4125,6 +4188,7 @@ fn render_row_title_line(
         lead,
         lead_at_end,
         agents_at_work,
+        favorite,
         room_for_pin,
     } = agent_marks;
     let (lead_after_title, lead_at_end) = match lead_at_end {
@@ -4156,6 +4220,7 @@ fn render_row_title_line(
         && !shows_activity_indicator
         && agent_marks.is_empty()
         && session_mark.is_none()
+        && favorite.is_none()
         && shortcut_hint.is_none()
     {
         return title;
@@ -4176,6 +4241,9 @@ fn render_row_title_line(
     }
     if let Some(mark) = session_mark {
         indicators.add_child(mark);
+    }
+    if let Some(star) = favorite {
+        indicators.add_child(star);
     }
     if let Some(hint) = shortcut_hint {
         indicators.add_child(hint);
@@ -4658,6 +4726,8 @@ impl<'a> PaneProps<'a> {
             is_pane_being_renamed,
             pane_rename_editor,
             is_pinned,
+            is_favorite: FavoriteTabs::has_tab(pane_group, app)
+                && tab_pane(pane_group, app) == Some(pane_id),
             container_is_hovered,
             shortcut_hint_binding_name,
         })
@@ -4750,6 +4820,31 @@ pub(crate) fn titles_in_list(
     window_id: WindowId,
     app: &AppContext,
 ) -> Vec<String> {
+    let title = |props: &PaneProps<'_>| props.displayed_title().to_owned();
+    rows_in_list(pane_group, display_granularity, window_id, app, title)
+}
+
+/// Fork: which rows of a tab have the star of a favorite, as they are drawn.
+#[cfg(test)]
+pub(crate) fn stars_in_list(
+    pane_group: &PaneGroup,
+    display_granularity: VerticalTabsDisplayGranularity,
+    window_id: WindowId,
+    app: &AppContext,
+) -> Vec<bool> {
+    let star = |props: &PaneProps<'_>| render_agent_marks(props, app).favorite.is_some();
+    rows_in_list(pane_group, display_granularity, window_id, app, star)
+}
+
+/// Fork: something of each row of a tab, as the rows are drawn.
+#[cfg(test)]
+fn rows_in_list<R>(
+    pane_group: &PaneGroup,
+    display_granularity: VerticalTabsDisplayGranularity,
+    window_id: WindowId,
+    app: &AppContext,
+    of: impl Fn(&PaneProps<'_>) -> R,
+) -> Vec<R> {
     let panes = pane_ids_for_display_granularity(
         &pane_group.visible_pane_ids(),
         pane_group.focused_pane_id(app),
@@ -4785,7 +4880,7 @@ pub(crate) fn titles_in_list(
             None,
             app,
         )?;
-        Some(props.displayed_title().to_owned())
+        Some(of(&props))
     };
     panes.into_iter().filter_map(row).collect()
 }

@@ -137,6 +137,42 @@ fn the_rows_are_drawn_again_only_for_another_mark() {
 }
 
 #[test]
+fn a_star_goes_by_which_session_a_pane_shows() {
+    let place = |name: &str, session: &str| SessionPlace {
+        name: name.to_owned(),
+        session: session.to_owned(),
+        ..SessionPlace::default()
+    };
+    let before: HashMap<String, SessionPlace> =
+        [("7", place("FERN", "s-fern")), ("3", place("", "s-none"))]
+            .into_iter()
+            .map(|(pane, place)| (pane.to_owned(), place))
+            .collect();
+    assert_eq!(
+        shows(&before),
+        [("3", "", "s-none"), ("7", "FERN", "s-fern")]
+    );
+
+    // What the session does is nothing a star goes by.
+    let mut later = before.clone();
+    later.get_mut("7").unwrap().status = "busy".to_owned();
+    later.get_mut("7").unwrap().helpers = 2;
+    assert_eq!(shows(&later), shows(&before));
+
+    // Another name, another session in the pane, a session that is gone: each may be
+    // another star.
+    let mut named = before.clone();
+    named.get_mut("3").unwrap().name = "PINE".to_owned();
+    assert_ne!(shows(&named), shows(&before));
+    let mut other = before.clone();
+    other.get_mut("7").unwrap().session = "s-maple".to_owned();
+    assert_ne!(shows(&other), shows(&before));
+    let mut gone = before.clone();
+    gone.remove("3");
+    assert_ne!(shows(&gone), shows(&before));
+}
+
+#[test]
 fn what_is_kept_for_a_pane_is_what_its_row_shows() {
     App::test((), |mut app| async move {
         let fern: PaneId = TerminalPaneId::dummy_terminal_pane_id().into();
