@@ -51,6 +51,9 @@ const OPERATIONS: &[&str] = &[
     "agent.do.say",
     // And "lead" says the words that make a session lead agents of its own (`agent::screen::LEAD`).
     "agent.do.lead",
+    // "unlead" ends that: which sessions lead is remembered, and the list of sessions says it
+    // (`agent::leads`).
+    "agent.do.unlead",
     // Nor this: `agent.do` takes "restart" (see `agent::claude::restart`).
     "agent.restart",
     // What the agents do that a session started for itself, and the conversation of one of
@@ -803,6 +806,19 @@ mod tests {
 
     use super::*;
     use crate::workspace::view::tests::{initialize_app, mock_workspace};
+
+    /// What `agent.do` takes beyond its first words is named, so that a client knows before it
+    /// asks: to lead, and to lead no longer.
+    #[test]
+    fn hello_names_what_a_session_can_be_told() {
+        for name in ["agent.do.say", "agent.do.lead", "agent.do.unlead"] {
+            assert!(OPERATIONS.contains(&name), "{name}");
+        }
+        let mut names = OPERATIONS.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), OPERATIONS.len(), "a name stands there twice");
+    }
 
     /// A command whose answer was lost with the connection is sent again under the same name. It
     /// does not run a second time, also when the pane is busy with it by then, or is gone.

@@ -426,6 +426,31 @@ async fn the_words_for_a_lead_are_a_message_that_can_be_typed() {
 }
 
 #[tokio::test]
+async fn the_words_that_end_a_lead_are_a_message_that_can_be_typed() {
+    use super::super::super::screen::UNLEAD;
+    let asked = Task::from_args(&serde_json::json!({ "do": "unlead" })).unwrap();
+    assert!(matches!(&asked, Task::Say(text) if text == UNLEAD));
+    assert!(UNLEAD.chars().count() <= SAID_MOST && !UNLEAD.contains('\n'));
+    assert_eq!(
+        UNLEAD,
+        "From now on you no longer lead: do the work yourself again, and start agents only \
+         where I ask for them."
+    );
+    let pane = Fake::at(Page::Prompt);
+    run(&pane, asked).await.unwrap();
+    assert_eq!(pane.pressed(), [UNLEAD, "\r"]);
+
+    // Like any message: not into what somebody wrote, and not while the agent asks.
+    let pane = Fake::at(Page::Prompt);
+    pane.0.lock().unwrap().draft = "half a thought".to_owned();
+    let asked = || Task::from_args(&serde_json::json!({ "do": "unlead" })).unwrap();
+    assert_eq!(run(&pane, asked()).await.unwrap_err().code, "draft");
+    let pane = Fake::at(Page::Question);
+    assert_eq!(run(&pane, asked()).await.unwrap_err().code, "busy");
+    assert!(pane.pressed().is_empty());
+}
+
+#[tokio::test]
 async fn a_message_is_not_typed_into_what_somebody_wrote() {
     let pane = Fake::at(Page::Prompt);
     pane.0.lock().unwrap().draft = "half a thought".to_owned();

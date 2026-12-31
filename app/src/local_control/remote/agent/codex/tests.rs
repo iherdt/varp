@@ -356,6 +356,21 @@ fn a_command_without_its_shell() {
 }
 
 #[test]
+fn the_words_for_a_lead_are_marked_in_a_codex_conversation() {
+    use super::super::{LEAD, UNLEAD};
+    let said = |id: &str, text: &str| {
+        let item =
+            json!({ "type": "userMessage", "id": id, "content": [{"type": "text", "text": text}] });
+        json!({ "turnId": "t", "item": item })
+    };
+    let found = items::history(&[said("u1", LEAD), said("u2", "status?"), said("u3", UNLEAD)]);
+    let leads: Vec<Option<bool>> = found.iter().map(|item| item["lead"].as_bool()).collect();
+    assert_eq!(leads, [Some(true), None, Some(false)]);
+    assert_eq!(found[0]["text"], LEAD);
+    assert!(found[1].get("lead").is_none());
+}
+
+#[test]
 fn history_in_the_items_every_client_knows() {
     let entry = |item: Value| json!({ "turnId": "t", "item": item, "startedAtMs": 1_797_516_500_473_u64, "completedAtMs": 1_797_516_500_473_u64 });
     let found = items::history(&[
