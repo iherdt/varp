@@ -27,10 +27,14 @@
 //! that a session started for itself, and `agent.thread` gives the conversation of one of
 //! them (`claude::threads`). `agent.plan` gives the plan a session wrote for its person to look
 //! at (`plan`).
+//!
+//! Which sessions were told to lead is remembered (`leads`): the list of sessions says it, and
+//! `agent.do` with `unlead` ends it.
 
 pub(super) mod addon;
 mod claude;
 pub(super) mod codex;
+mod leads;
 pub(super) mod live;
 pub(super) mod many;
 mod opencode;
@@ -51,7 +55,9 @@ use serde_json::{Value, json};
 use tokio::sync::{OnceCell, mpsc};
 
 pub(super) use self::claude::{helpers_here, plan_here};
+pub(super) use self::leads::since as lead_since;
 use self::screen::Pane;
+pub(super) use self::screen::{LEAD, UNLEAD};
 use super::keeper::Look;
 use super::ops::{self, PaneRef, TypedOnce};
 use super::{BridgeSpawner, OpError, OpResult, chat, mirror, state, whole};
@@ -854,7 +860,7 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
     let text = |key: &str| args.get(key).and_then(Value::as_str);
     let once = text("once")
         .filter(|name| !name.is_empty() && name.len() <= TypedOnce::LONGEST)
-        .filter(|_| matches!(text("do"), Some("say" | "lead")));
+        .filter(|_| matches!(text("do"), Some("say" | "lead" | "unlead")));
     match once {
         Some(name) => said_once(name, ask(args, spawner)).await,
         None => ask(args, spawner).await,
@@ -884,6 +890,23 @@ async fn ask(args: &Value, spawner: BridgeSpawner) -> OpResult {
         };
         expected(expect, session.as_deref(), kept_only, answers)?;
     }
+    // To lead and to lead no longer go by what is remembered of the conversation (`leads`).
+    let to_lead = match args.get("do").and_then(Value::as_str) {
+        Some("lead") => Some(true),
+        Some("unlead") => Some(false),
+        _ => None,
+    };
+    let marked = to_lead.and_then(|_| conversation(&found));
+    // In whichever tab it is asked: the words are said to a conversation by one at a time.
+    let _same_mark = match &marked {
+        Some(of) => {
+            let key = format!("lead:{}:{}", of.agent, of.session);
+            Some(AtWork::begin(key).ok_or_else(|| {
+                OpError::new("busy", "something is still being done with this session")
+            })?)
+        }
+        None => None,
+    };
     // A session may be shown in two tabs, and be asked under its tab or its pane: a command is
     // typed into it by one at a time.
     let _same_session = match (&task, session) {
@@ -895,9 +918,7 @@ async fn ask(args: &Value, spawner: BridgeSpawner) -> OpResult {
         })?),
         _ => None,
     };
-    match found {
-        Some(InTab::Codex(mut found)) => found.run(task).await?,
-        Some(InTab::Live(report)) => report.run(task).await?,
+    let found = match found {
         Some(InTab::Claude(found)) if matches!(task, screen::Task::Restart { .. }) => {
             let screen::Task::Restart {
                 stop_tasks,
@@ -915,18 +936,46 @@ async fn ask(args: &Value, spawner: BridgeSpawner) -> OpResult {
             let _told = AtWork::begin(format!("{STARTS_AGAIN}{}", pane.key()));
             return claude::restart::restart(found, &in_pane, wish).await;
         }
-        // Also one whose session was not found: its screen says the rest.
-        _ => {
-            let in_pane = InPane::new(&pane, &spawner);
-            match task {
-                screen::Task::Model(id) if confirm => {
-                    claude::act::switch_model(&in_pane, &id).await?;
+        found => found,
+    };
+    let done = async {
+        match found {
+            Some(InTab::Codex(mut found)) => found.run(task).await?,
+            Some(InTab::Live(report)) => report.run(task).await?,
+            // Also one whose session was not found: its screen says the rest.
+            _ => {
+                let in_pane = InPane::new(&pane, &spawner);
+                match task {
+                    screen::Task::Model(id) if confirm => {
+                        claude::act::switch_model(&in_pane, &id).await?;
+                    }
+                    task => claude::act::run(&in_pane, task).await?,
                 }
-                task => claude::act::run(&in_pane, task).await?,
             }
         }
+        Ok::<(), OpError>(())
+    };
+    match to_lead {
+        Some(to_lead) => leads::told(marked, to_lead, done).await,
+        None => done.await.map(|()| json!({})),
     }
-    Ok(json!({}))
+}
+
+/// The conversation in a pane as a mark knows it (`leads`): one of this computer, by the id its
+/// agent gives it. `None` for a session of another machine, and where the agent gives its
+/// conversation no id of its own or that id is not known.
+fn conversation(found: &Found) -> Option<leads::Conversation> {
+    let in_tab = found.as_ref()?;
+    let session = match in_tab {
+        InTab::Claude(found) if found.is_far() => return None,
+        InTab::Claude(found) => found.session().to_owned(),
+        InTab::Codex(found) => found.session()?.to_owned(),
+        InTab::Live(report) => report.conversation()?,
+    };
+    Some(leads::Conversation {
+        agent: in_tab.name(),
+        session,
+    })
 }
 
 /// Whether the session that was found in the pane is the one a client means (`expect`), and is
@@ -1000,6 +1049,37 @@ mod tests {
         AtWork, ID_MOST, MISSES, Means, Now, OpError, OpResult, SaidOnce, Sought, TypedOnce,
         Wanted, expected, means, plain, said_once,
     };
+
+    /// What `agent.do` remembered is what the list of sessions says: by the agent and the id of
+    /// its conversation, and no longer once it was taken back.
+    #[tokio::test]
+    async fn the_list_says_who_was_told_to_lead() {
+        use super::leads::{self, Conversation};
+        use super::{LEAD, UNLEAD, lead_since};
+
+        let maple = || {
+            Some(Conversation {
+                agent: "claude".to_owned(),
+                session: "maple-told-to-lead".to_owned(),
+            })
+        };
+        let said = || async { Ok::<(), OpError>(()) };
+        assert_eq!(lead_since("claude", "maple-told-to-lead"), None);
+        let answer = leads::told(maple(), true, said()).await.unwrap();
+        let since = answer["lead"].as_u64().expect("since when");
+        assert_eq!(answer["new"], true);
+        assert_eq!(lead_since("claude", "maple-told-to-lead"), Some(since));
+        // Another agent's conversation of that id, and another conversation, do not lead.
+        assert_eq!(lead_since("codex", "maple-told-to-lead"), None);
+        assert_eq!(lead_since("claude", "ash-was-not-told"), None);
+        let again = leads::told(maple(), true, said()).await.unwrap();
+        assert_eq!(again, json!({ "lead": since, "new": false }));
+        let ended = leads::told(maple(), false, said()).await.unwrap();
+        assert_eq!(ended, json!({ "was": true }));
+        assert_eq!(lead_since("claude", "maple-told-to-lead"), None);
+        // The two messages are told apart.
+        assert_ne!(LEAD, UNLEAD);
+    }
 
     /// The id of a thread is a plain part of a file's name, or the request is refused before
     /// anything is looked for.

@@ -221,7 +221,14 @@ impl Report {
     }
 
     pub(in super::super) fn session(&self) -> String {
-        line(&self.said["session"]["id"], 200).unwrap_or_else(|| format!("pid-{}", self.pid))
+        self.conversation()
+            .unwrap_or_else(|| format!("pid-{}", self.pid))
+    }
+
+    /// The id the agent itself gives its conversation, when it says one: what holds when the
+    /// agent is started again in the same conversation.
+    pub(super) fn conversation(&self) -> Option<String> {
+        line(&self.said["session"]["id"], 200)
     }
 
     fn can(&self) -> Vec<&'static str> {

@@ -5,6 +5,7 @@ use std::path::Path;
 use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
 
+use super::super::super::transcript::mark_lead;
 use super::ask::unwrapped;
 
 const LABEL_CHARS: usize = 120;
@@ -179,7 +180,9 @@ pub(super) fn ended(item: &Value, at: Option<u64>, announced: bool) -> Vec<Value
             if words.is_empty() && images == 0 {
                 return Vec::new();
             }
-            let item = json!({ "t": "user", "id": id, "text": words.join("\n"), "images": images });
+            let mut item =
+                json!({ "t": "user", "id": id, "text": words.join("\n"), "images": images });
+            mark_lead(&mut item);
             vec![with_time(item, at)]
         }
         "agentMessage" | "plan" => match text(&item["text"]) {
