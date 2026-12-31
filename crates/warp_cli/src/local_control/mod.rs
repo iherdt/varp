@@ -194,7 +194,8 @@ pub enum ControlCommand {
     #[command(subcommand)]
     Surface(SurfaceCommand),
 
-    /// Work with the agents' sessions in the tabs: list them, send one a message, read its answer.
+    /// Work with the agents' sessions in the tabs: list them, send one a message, read its
+    /// answer, see what its own agents do, read its plan.
     #[cfg(unix)]
     #[command(subcommand)]
     Agent(agents::AgentCommand),

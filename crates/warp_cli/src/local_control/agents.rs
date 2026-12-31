@@ -6,10 +6,14 @@
 //! to see who is there (`list`), to say something to one of them (`say`) and to read its answer
 //! (`read`). `start` opens a tab for a session that is not shown yet.
 //!
+//! A session hands work to agents of its own as well, which have no tab. `threads` lists what
+//! they do, `thread` prints what one of them answered last, and `plan` prints the plan a session
+//! wrote for its person to look at. These three only read.
+//!
 //! All of it goes through the socket Varp keeps for its phones (`remote-<channel>.sock` beside
-//! the control socket), with the operations a phone uses: `sessions`, `agent.do`, `chat.open`
-//! and `layout.open`. Nothing is typed from here: Varp types a message itself, and only at a
-//! prompt that is free.
+//! the control socket), with the operations a phone uses: `sessions`, `agent.do`, `chat.open`,
+//! `agent.threads`, `agent.thread`, `agent.plan` and `layout.open`. Nothing is typed from here:
+//! Varp types a message itself, and only at a prompt that is free.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
@@ -55,6 +59,26 @@ pub enum AgentCommand {
 
     /// Print what a session answered last.
     Read {
+        /// The session's name, as `agent list` shows it.
+        name: String,
+    },
+
+    /// List the agents a session started for itself: those at work, then those that are done.
+    Threads {
+        /// The session's name, as `agent list` shows it.
+        name: String,
+    },
+
+    /// Print what one of a session's own agents answered last.
+    Thread {
+        /// The session's name, as `agent list` shows it.
+        name: String,
+        /// The agent's id, as `agent threads` shows it.
+        id: String,
+    },
+
+    /// Print the plan a session wrote for you to look at.
+    Plan {
         /// The session's name, as `agent list` shows it.
         name: String,
     },
@@ -442,6 +466,95 @@ fn read(name: &str) -> Result<Value, ControlError> {
     }))
 }
 
+/// The session of that name and what Varp answers when it is asked `op` about it. `more`:
+/// what the request says besides where the session is.
+fn about(name: &str, op: &str, more: Value) -> Result<(Shown, Value), ControlError> {
+    let mut varp = Varp::connect()?;
+    let all = look(&mut varp)?;
+    let of = named(&all, name)?;
+    let mut args = json!({ "tab": of.tab, "pane": of.pane });
+    for (key, value) in more.as_object().into_iter().flatten() {
+        args[key] = value.clone();
+    }
+    let answer = varp.call(op, args)?;
+    Ok((of.clone(), answer))
+}
+
+fn threads(name: &str) -> Result<Value, ControlError> {
+    let (of, listed) = about(name, "agent.threads", json!({}))?;
+    Ok(json!({
+        "name": of.name,
+        "session": of.session,
+        "threads": listed["threads"].as_array().cloned().unwrap_or_default(),
+    }))
+}
+
+fn thread(name: &str, id: &str) -> Result<Value, ControlError> {
+    let (of, read) = about(name, "agent.thread", json!({ "id": id }))?;
+    let items = read["items"].as_array().cloned().unwrap_or_default();
+    let (asked, texts) = answer(&items);
+    Ok(json!({
+        "name": of.name,
+        "session": of.session,
+        "id": id,
+        "state": read["state"],
+        "asked": asked,
+        "answer": texts,
+    }))
+}
+
+fn plan(name: &str) -> Result<Value, ControlError> {
+    let (of, plan) = about(name, "agent.plan", json!({}))?;
+    let mut said = json!({ "name": of.name, "session": of.session });
+    // Nothing more when the session has no plan.
+    for key in ["path", "text", "changed", "cut"] {
+        if let Some(value) = plan.get(key) {
+            said[key] = value.clone();
+        }
+    }
+    Ok(said)
+}
+
+/// A length of time in a few characters: `40s`, `12m`, `1h 05m`.
+fn how_long(millis: u64) -> String {
+    let seconds = millis / 1000;
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+/// A line for each agent of a session's own: its id, whether it works, for how long it has
+/// worked (or did, when it is done), and what it was asked to do. `now`: milliseconds since 1970.
+fn thread_lines(threads: &[Value], now: u64) -> Vec<String> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let width = threads
+        .iter()
+        .map(|thread| text(&thread["id"]).chars().count())
+        .max()
+        .unwrap_or(0);
+    threads
+        .iter()
+        .map(|thread| {
+            let started = thread["started"].as_u64().unwrap_or(now);
+            let until = match thread["state"].as_str() {
+                Some("working") => now,
+                _ => thread["updated"].as_u64().unwrap_or(started),
+            };
+            let line = format!(
+                "{:width$}  {:7}  {:>7}  {}",
+                text(&thread["id"]),
+                text(&thread["state"]),
+                how_long(until.saturating_sub(started)),
+                text(&thread["title"]),
+                width = width
+            );
+            line.trim_end().to_owned()
+        })
+        .collect()
+}
+
 fn start(name: &str, with: &str) -> Result<Value, ControlError> {
     let name = name.trim();
     let plain = |c: char| c.is_alphanumeric() || "-_.".contains(c);
@@ -588,6 +701,57 @@ pub(super) fn run_agent_command(
             }
             write(&read)
         }
+        AgentCommand::Threads { name } => {
+            let listed = threads(&name)?;
+            if pretty {
+                let threads = listed["threads"].as_array().cloned().unwrap_or_default();
+                let now = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis() as u64);
+                if threads.is_empty() {
+                    let name = listed["name"].as_str().unwrap_or(&name);
+                    println!("{name} has no agents of its own to show.");
+                }
+                for line in thread_lines(&threads, now) {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            write(&listed)
+        }
+        AgentCommand::Thread { name, id } => {
+            let read = thread(&name, &id)?;
+            if pretty {
+                let name = read["name"].as_str().unwrap_or(&name);
+                print_answer(&json!({
+                    "name": format!("{name}, agent {id}"),
+                    "doing": read["state"],
+                    "answer": read["answer"],
+                }));
+                return Ok(());
+            }
+            write(&read)
+        }
+        AgentCommand::Plan { name } => {
+            let plan = plan(&name)?;
+            if pretty {
+                match plan["text"].as_str() {
+                    Some(text) => {
+                        println!("{}", text.trim_end());
+                        if plan["cut"] == true {
+                            let path = plan["path"].as_str().unwrap_or_default();
+                            eprintln!("The plan is longer than this. All of it is in {path}");
+                        }
+                    }
+                    None => {
+                        let name = plan["name"].as_str().unwrap_or(&name);
+                        println!("{name} has no plan to look at.");
+                    }
+                }
+                return Ok(());
+            }
+            write(&plan)
+        }
         AgentCommand::Start { name, with } => {
             let started = start(&name, &with)?;
             if pretty {
@@ -680,6 +844,30 @@ mod tests {
         assert_eq!(asked.as_deref(), Some("[Varp, from FERN] status?"));
         assert_eq!(texts, ["Looking.", "All green."]);
         assert_eq!(answer(&items[..3]).1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_agents_of_a_session_one_in_each_line() {
+        assert_eq!(how_long(0), "0s");
+        assert_eq!(how_long(59_999), "59s");
+        assert_eq!(how_long(60_000), "1m");
+        assert_eq!(how_long(59 * 60_000), "59m");
+        assert_eq!(how_long(65 * 60_000), "1h 05m");
+        let now = 1_800_000_000_000;
+        let threads = [
+            json!({ "id": "pine", "kind": "agent", "title": "Count the trees",
+                "state": "working", "started": now - 12 * 60_000, "updated": now - 5_000 }),
+            json!({ "id": "m1", "kind": "workflow", "run": "wf_maple", "title": "",
+                "state": "done", "started": now - 3_600_000, "updated": now - 3_600_000 + 40_000 }),
+        ];
+        assert_eq!(
+            thread_lines(&threads, now),
+            [
+                "pine  working      12m  Count the trees",
+                "m1    done         40s",
+            ]
+        );
+        assert!(thread_lines(&[], now).is_empty());
     }
 
     #[test]

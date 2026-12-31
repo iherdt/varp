@@ -22,6 +22,11 @@
 //! changes, until `agent.close` or the end of the connection. `agent.addon`
 //! is about the optional helper that lets an agent report more; see `addon`.
 //! `agent.do` asks the agent for something; see `screen`.
+//!
+//! Two things are read on request and not followed. `agent.threads` lists what the agents do
+//! that a session started for itself, and `agent.thread` gives the conversation of one of
+//! them (`claude::threads`). `agent.plan` gives the plan a session wrote for its person to look
+//! at (`plan`).
 
 pub(super) mod addon;
 mod claude;
@@ -29,6 +34,7 @@ pub(super) mod codex;
 pub(super) mod live;
 pub(super) mod many;
 mod opencode;
+mod plan;
 pub(crate) mod reports;
 mod screen;
 pub(super) mod which;
@@ -36,6 +42,7 @@ pub(super) mod which;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +50,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, mpsc};
 
-pub(super) use self::claude::helpers_here;
+pub(super) use self::claude::{helpers_here, plan_here};
 use self::screen::Pane;
 use super::keeper::Look;
 use super::ops::{self, PaneRef, TypedOnce};
@@ -276,6 +283,99 @@ impl InTab {
     fn is_kept_only(&self) -> bool {
         matches!(self, InTab::Claude(found) if found.is_kept_only())
     }
+
+    /// The file of the plan its session wrote for its person to look at, if it keeps one in a
+    /// file on this computer; whether there is a plan just now, the file says (`plan`). Each
+    /// agent has a place of its own for it.
+    fn plan_file(&self) -> Option<PathBuf> {
+        match self {
+            InTab::Claude(found) => found.plan_file(),
+            // Neither keeps a plan where it can be read.
+            InTab::Codex(_) | InTab::Live(_) => None,
+        }
+    }
+}
+
+/// The longest id that is taken for a part of a file's name.
+const ID_MOST: usize = 80;
+
+/// Whether an id can stand as a part of a file's name and nothing else: letters, digits, `-`
+/// and `_`. An id comes from a client or out of a file; no path is made from one that is not
+/// plain.
+fn plain(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= ID_MOST
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// What is read about the agent in a pane on request.
+#[derive(Debug, PartialEq, Eq)]
+enum Wanted {
+    /// `agent.threads`.
+    Threads,
+    /// `agent.thread`: the agent `id`, and with `before` the part of its conversation that ends
+    /// at that place.
+    Thread { id: String, before: Option<u64> },
+    /// `agent.plan`.
+    Plan,
+}
+
+impl Wanted {
+    fn from_args(op: &str, args: &Value) -> Result<Self, OpError> {
+        match op {
+            "agent.threads" => Ok(Self::Threads),
+            "agent.plan" => Ok(Self::Plan),
+            _ => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
+                if !plain(id) {
+                    return Err(OpError::bad_request(
+                        "id: the id of an agent, of letters, digits, - and _",
+                    ));
+                }
+                let before = match args.get("before") {
+                    None | Some(Value::Null) => None,
+                    Some(place) => Some(place.as_u64().ok_or_else(|| {
+                        OpError::bad_request("before: the place an answer gave as earlier")
+                    })?),
+                };
+                Ok(Self::Thread {
+                    id: id.to_owned(),
+                    before,
+                })
+            }
+        }
+    }
+}
+
+/// `agent.threads`, `agent.thread` and `agent.plan`: what the agents of the session in a pane
+/// do, the conversation of one of them, and the plan the session wrote. All three only read.
+/// Only Claude Code on this computer keeps such things where they can be read: any other agent,
+/// and a session of another machine, has no threads and no plan.
+pub(super) async fn read_op(op: &str, args: &Value, spawner: BridgeSpawner) -> OpResult {
+    let (pane, _) = key(args)?;
+    // Before the pane is looked at: an id that is no name is never looked for.
+    let wanted = Wanted::from_args(op, args)?;
+    let found = find(&pane, &spawner).await?;
+    let plan = found.as_ref().and_then(InTab::plan_file);
+    let claude = match found {
+        Some(InTab::Claude(found)) if !found.is_far() => Some(found),
+        _ => None,
+    };
+    tokio::task::spawn_blocking(move || match wanted {
+        Wanted::Plan => Ok(plan::read(plan.as_deref())),
+        Wanted::Threads => {
+            let threads = claude.map(|found| found.threads()).unwrap_or_default();
+            Ok(json!({ "threads": threads }))
+        }
+        Wanted::Thread { id, before } => match claude {
+            Some(found) => found.thread(&id, before),
+            None => Err(OpError::not_found("this session has no agent with that id")),
+        },
+    })
+    .await
+    .map_err(|_| OpError::new("unavailable", "the agent's files could not be read"))?
 }
 
 /// A look at the pane that found an agent, or none, or could not tell.
@@ -897,9 +997,50 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        AtWork, MISSES, Means, Now, OpError, OpResult, SaidOnce, Sought, TypedOnce, expected,
-        means, said_once,
+        AtWork, ID_MOST, MISSES, Means, Now, OpError, OpResult, SaidOnce, Sought, TypedOnce,
+        Wanted, expected, means, plain, said_once,
     };
+
+    /// The id of a thread is a plain part of a file's name, or the request is refused before
+    /// anything is looked for.
+    #[test]
+    fn an_id_is_a_plain_part_of_a_name() {
+        for id in ["a1", "A-b_9", &"a".repeat(ID_MOST)] {
+            assert!(plain(id), "{id}");
+        }
+        let long = "a".repeat(ID_MOST + 1);
+        for id in [
+            "", ".", "..", "../a1", "a/b", "a.b", "a b", "a\u{e9}", "a\n", &long,
+        ] {
+            assert!(!plain(id), "{id}");
+            let refused = Wanted::from_args("agent.thread", &json!({ "tab": "1", "id": id }));
+            assert_eq!(refused.unwrap_err().code, "bad_request", "{id}");
+        }
+        let code =
+            |args: Value| Wanted::from_args("agent.thread", &args).map_err(|error| error.code);
+        assert_eq!(code(json!({ "tab": "1" })), Err("bad_request"));
+        assert_eq!(code(json!({ "tab": "1", "id": 7 })), Err("bad_request"));
+        assert_eq!(
+            code(json!({ "tab": "1", "id": "a1", "before": "soon" })),
+            Err("bad_request")
+        );
+        assert_eq!(
+            code(json!({ "tab": "1", "id": "a1", "before": 40 })),
+            Ok(Wanted::Thread {
+                id: "a1".to_owned(),
+                before: Some(40)
+            })
+        );
+        // The others take no id.
+        assert_eq!(
+            Wanted::from_args("agent.threads", &json!({})).ok(),
+            Some(Wanted::Threads)
+        );
+        assert_eq!(
+            Wanted::from_args("agent.plan", &json!({})).ok(),
+            Some(Wanted::Plan)
+        );
+    }
 
     /// A phone sends its message again over a new connection while the first try is still under
     /// way: the agent is told once, and both hear what came of it. So does whoever asks later.
