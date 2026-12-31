@@ -1,4 +1,6 @@
 //! Command-line interface for controlling a running local Warp app.
+#[cfg(unix)]
+mod agents;
 mod commands;
 mod completions;
 mod output;
@@ -191,6 +193,11 @@ pub enum ControlCommand {
     /// Open or toggle local Warp surfaces.
     #[command(subcommand)]
     Surface(SurfaceCommand),
+
+    /// Work with the agents' sessions in the tabs: list them, send one a message, read its answer.
+    #[cfg(unix)]
+    #[command(subcommand)]
+    Agent(agents::AgentCommand),
 
     /// Generate shell completions for your shell to stdout.
     ///
@@ -930,6 +937,8 @@ fn run_inner(args: ControlArgs) -> Result<(), local_control::protocol::ControlEr
         ControlCommand::Keybinding(command) => run_keybinding_command(command, output_format),
         ControlCommand::File(command) => run_file_command(command, output_format),
         ControlCommand::Surface(command) => run_surface_command(command, output_format),
+        #[cfg(unix)]
+        ControlCommand::Agent(command) => agents::run_agent_command(command, output_format),
         ControlCommand::Completions { shell } => generate_completions_to_stdout(shell),
     }
 }

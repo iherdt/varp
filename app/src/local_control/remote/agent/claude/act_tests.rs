@@ -395,3 +395,67 @@ async fn a_model_nobody_confirms_is_not_called_done() {
     // The clock of the wait is the real one: it ends by itself.
     assert_eq!(silent.await.unwrap().unwrap_err().code, "unconfirmed");
 }
+
+#[tokio::test]
+async fn a_message_for_somebody_is_typed_at_the_free_prompt() {
+    let pane = Fake::at(Page::Prompt);
+    run(
+        &pane,
+        Task::Say("[Varp, from FERN] the build\n is  green".to_owned()),
+    )
+    .await
+    .unwrap();
+    // On one line, then Return by itself.
+    assert_eq!(
+        pane.pressed(),
+        ["[Varp, from FERN] the build is green", "\r"]
+    );
+}
+
+#[tokio::test]
+async fn the_words_for_a_lead_are_a_message_that_can_be_typed() {
+    use super::super::super::screen::LEAD;
+    let asked = Task::from_args(&serde_json::json!({ "do": "lead" })).unwrap();
+    assert!(matches!(&asked, Task::Say(text) if text == LEAD));
+    assert!(LEAD.chars().count() <= SAID_MOST && !LEAD.contains('\n'));
+    let pane = Fake::at(Page::Prompt);
+    run(&pane, asked).await.unwrap();
+    assert_eq!(pane.pressed(), [LEAD, "\r"]);
+}
+
+#[tokio::test]
+async fn a_message_is_not_typed_into_what_somebody_wrote() {
+    let pane = Fake::at(Page::Prompt);
+    pane.0.lock().unwrap().draft = "half a thought".to_owned();
+    let refused = run(&pane, Task::Say("status?".to_owned()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "draft");
+    // What stood there stands there again, and nothing was sent.
+    assert_eq!(pane.0.lock().unwrap().draft, "half a thought");
+    assert!(!pane.pressed().contains(&"\r".to_owned()));
+}
+
+#[tokio::test]
+async fn a_message_that_is_not_one_is_refused_before_a_key() {
+    let pane = Fake::at(Page::Prompt);
+    for text in [
+        "/model opus",
+        "!rm -r x",
+        "# remember",
+        " \n ",
+        &"x".repeat(SAID_MOST + 1),
+    ] {
+        let refused = run(&pane, Task::Say(text.to_owned())).await.unwrap_err();
+        assert_eq!(refused.code, "bad_request", "{text:.20}");
+    }
+    assert!(pane.pressed().is_empty());
+
+    // A question is not answered with it.
+    let pane = Fake::at(Page::Question);
+    let refused = run(&pane, Task::Say("status?".to_owned()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "busy");
+    assert!(pane.pressed().is_empty());
+}

@@ -283,6 +283,12 @@ impl Report {
             .collect()
     }
 
+    /// How many agents of its own it says it has at work: a whole number from 1 on.
+    fn helpers(&self) -> Option<u32> {
+        let working = self.said["helpers"].as_u64()?;
+        u32::try_from(working).ok().filter(|working| *working > 0)
+    }
+
     pub(super) fn snapshot(&self) -> Snapshot {
         let said = &self.said;
         let id = line(&said["agent"]["id"], 40).unwrap_or_default();
@@ -313,6 +319,7 @@ impl Report {
             tokens: said["tokens"].as_u64(),
             meters: self.meters(),
             unseen: None,
+            helpers: self.helpers(),
             screen: Some(Screen {
                 ready: doing != Some(Doing::Asking),
                 activity: line(&said["activity"], 120),
@@ -344,6 +351,7 @@ impl Report {
         let snapshot = self.snapshot();
         let restarts = snapshot.can.contains(&"restart");
         super::codex::Listed {
+            helpers: snapshot.helpers,
             agent: snapshot.agent,
             id: snapshot.session.id,
             name: snapshot.session.name,
