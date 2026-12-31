@@ -1,0 +1,703 @@
+//! `varpctrl agent`: the sessions of agents that Varp's tabs show, for a session or a script
+//! that wants to work with them (this fork; see PATCHES.md).
+//!
+//! A session that leads an area of work hands parts of it to other sessions and reads what came
+//! of them. It needs three things for that, and nothing that depends on which agent runs where:
+//! to see who is there (`list`), to say something to one of them (`say`) and to read its answer
+//! (`read`). `start` opens a tab for a session that is not shown yet.
+//!
+//! All of it goes through the socket Varp keeps for its phones (`remote-<channel>.sock` beside
+//! the control socket), with the operations a phone uses: `sessions`, `agent.do`, `chat.open`
+//! and `layout.open`. Nothing is typed from here: Varp types a message itself, and only at a
+//! prompt that is free.
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+use clap::Subcommand;
+use local_control::protocol::{ControlError, ErrorCode};
+use serde_json::{Value, json};
+
+use super::output::{write_json, write_json_line};
+use crate::agent::OutputFormat;
+
+/// Commands for the sessions of agents in Varp's tabs.
+#[derive(Debug, Clone, Subcommand)]
+pub enum AgentCommand {
+    /// List the agents' sessions that Varp's tabs show: name, agent, what each is doing.
+    List,
+
+    /// Send a message to a session. Varp types it at the session's prompt when that is free.
+    Say {
+        /// The session's name, as `agent list` shows it.
+        name: String,
+        /// The message, on one line. Put more than a few sentences into a file and say where it is.
+        text: String,
+        /// Who it is from: the name of your own session. The message arrives as "[Varp, from NAME] ...".
+        #[arg(long)]
+        from: String,
+        /// Try again for this many seconds while the session cannot take a message.
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
+
+    /// Make a session lead an area of work: Varp tells it to hand the parts to agents of its own
+    /// and to come back only with what is done and what it needs.
+    Lead {
+        /// The session's name, as `agent list` shows it.
+        name: String,
+        /// Try again for this many seconds while the session cannot take a message.
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+    },
+
+    /// Print what a session answered last.
+    Read {
+        /// The session's name, as `agent list` shows it.
+        name: String,
+    },
+
+    /// Open a tab for a session and run the command that starts it. The tab you are in stays in front.
+    Start {
+        /// The name of the session and of its tab.
+        name: String,
+        /// The command that starts or resumes it. `{name}` stands for the name.
+        #[arg(long = "with")]
+        with: String,
+    },
+}
+
+/// How long Varp gets for one answer.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(30);
+/// Between two tries of `say --wait`.
+const AGAIN_AFTER: Duration = Duration::from_secs(3);
+/// The longest name of a sender.
+const FROM_MOST: usize = 40;
+
+fn error(code: ErrorCode, message: impl Into<String>) -> ControlError {
+    ControlError::new(code, message)
+}
+
+/// A connection to the Varp that runs here.
+struct Varp {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+    next: u64,
+    /// Events that came while an answer was waited for.
+    events: Vec<Value>,
+}
+
+/// The sockets Varp keeps for its phones, the newest first.
+fn sockets() -> Vec<PathBuf> {
+    let mut found: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(local_control::discovery_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("remote-") && name.ends_with(".sock"))
+        })
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+impl Varp {
+    fn connect() -> Result<Self, ControlError> {
+        for path in sockets() {
+            let Ok(stream) = UnixStream::connect(&path) else {
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(ANSWERED_WITHIN));
+            let _ = stream.set_write_timeout(Some(ANSWERED_WITHIN));
+            let Ok(writer) = stream.try_clone() else {
+                continue;
+            };
+            let mut varp = Self {
+                reader: BufReader::new(stream),
+                writer,
+                next: 0,
+                events: Vec::new(),
+            };
+            let hello = varp.call("hello", json!({}))?;
+            if hello["protocol"] != 1 {
+                return Err(error(
+                    ErrorCode::ProtocolVersionUnsupported,
+                    "this Varp speaks another protocol than this varpctrl",
+                ));
+            }
+            return Ok(varp);
+        }
+        Err(error(
+            ErrorCode::NoInstance,
+            "Varp does not answer here: it is not running, Remote Control is off in its settings, \
+             or it is a version from before `varpctrl agent`",
+        ))
+    }
+
+    fn line(&mut self) -> Result<Value, ControlError> {
+        let mut line = String::new();
+        let read = self.reader.read_line(&mut line).map_err(|err| {
+            error(
+                ErrorCode::TransportUnavailable,
+                format!("Varp did not answer: {err}"),
+            )
+        })?;
+        if read == 0 {
+            return Err(error(
+                ErrorCode::TransportUnavailable,
+                "Varp closed the connection",
+            ));
+        }
+        serde_json::from_str(&line)
+            .map_err(|err| error(ErrorCode::Internal, format!("not an answer of Varp: {err}")))
+    }
+
+    /// One request and its answer. An error of Varp's keeps its own code in `details`.
+    fn call(&mut self, op: &str, args: Value) -> Result<Value, ControlError> {
+        self.next += 1;
+        let id = self.next;
+        let request = json!({ "id": id, "op": op, "args": args });
+        writeln!(self.writer, "{request}").map_err(|err| {
+            error(
+                ErrorCode::TransportUnavailable,
+                format!("Varp could not be asked: {err}"),
+            )
+        })?;
+        loop {
+            let mut message = self.line()?;
+            if message.get("event").is_some() {
+                self.events.push(message);
+                continue;
+            }
+            if message["id"] != id {
+                continue;
+            }
+            if message["ok"] == true {
+                return Ok(message["data"].take());
+            }
+            let code = message["error"]["code"].as_str().unwrap_or("error");
+            let said = message["error"]["message"].as_str().unwrap_or("it failed");
+            return Err(ControlError::with_details(refusal(code), said, code));
+        }
+    }
+
+    /// The next event of this name.
+    fn event(&mut self, name: &str) -> Result<Value, ControlError> {
+        let started = Instant::now();
+        loop {
+            if let Some(at) = self.events.iter().position(|event| event["event"] == name) {
+                return Ok(self.events.remove(at));
+            }
+            if started.elapsed() > ANSWERED_WITHIN {
+                return Err(error(
+                    ErrorCode::TransportUnavailable,
+                    "Varp did not say which sessions its tabs show",
+                ));
+            }
+            let message = self.line()?;
+            if message.get("event").is_some() {
+                self.events.push(message);
+            }
+        }
+    }
+}
+
+/// Varp's own word for what went wrong, as one of the codes this tool has.
+fn refusal(code: &str) -> ErrorCode {
+    match code {
+        "bad_request" => ErrorCode::InvalidParams,
+        "not_found" => ErrorCode::MissingTarget,
+        "stale" => ErrorCode::StaleTarget,
+        "busy" | "draft" | "pane_busy" | "pane_idle" | "unavailable" | "unreached" => {
+            ErrorCode::TargetStateConflict
+        }
+        "unknown_op" | "unsupported" => ErrorCode::UnsupportedAction,
+        _ => ErrorCode::Internal,
+    }
+}
+
+/// Whether a refusal may be over a moment later: the session works on a page of its own, or
+/// somebody is writing in it.
+fn passes(refused: &ControlError) -> bool {
+    matches!(
+        refused.details.as_deref(),
+        Some("busy" | "draft" | "unavailable" | "unreached")
+    )
+}
+
+/// A session a tab shows.
+#[derive(Debug, Clone, PartialEq)]
+struct Shown {
+    name: String,
+    session: String,
+    agent: String,
+    /// `working`, `idle`, `waiting for an answer`, or empty when it is not known.
+    doing: &'static str,
+    helpers: u64,
+    tab: String,
+    pane: String,
+    title: String,
+    group: String,
+    cwd: String,
+}
+
+impl Shown {
+    fn told(&self) -> Value {
+        json!({
+            "name": self.name,
+            "session": self.session,
+            "agent": self.agent,
+            "doing": self.doing,
+            "agents_working": self.helpers,
+            "tab": self.tab,
+            "pane": self.pane,
+            "tab_title": self.title,
+            "group": self.group,
+            "cwd": self.cwd,
+        })
+    }
+}
+
+/// The sessions, from the answer of `state` and the event of `sessions`.
+fn shown(state: &Value, sessions: &Value) -> Vec<Shown> {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    // A tab's title and the name of its group.
+    let mut tabs = std::collections::HashMap::new();
+    for window in list(&state["windows"]) {
+        let groups = list(&window["groups"]);
+        for tab in list(&window["tabs"]) {
+            let group = groups
+                .iter()
+                .find(|group| !tab["group"].is_null() && group["id"] == tab["group"])
+                .map(|group| text(&group["name"]))
+                .unwrap_or_default();
+            let title = match tab["custom_title"].as_str() {
+                Some(title) if !title.is_empty() => title.to_owned(),
+                _ => text(&tab["title"]),
+            };
+            tabs.insert(text(&tab["id"]), (title, group));
+        }
+    }
+    list(&sessions["data"]["sessions"])
+        .iter()
+        .map(|session| {
+            let tab = text(&session["tab"]);
+            let (title, group) = tabs.get(&tab).cloned().unwrap_or_default();
+            let name = match text(&session["name"]) {
+                name if name.is_empty() => title.clone(),
+                name => name,
+            };
+            Shown {
+                name,
+                session: text(&session["session"]),
+                agent: text(&session["agent"]),
+                doing: match session["status"].as_str() {
+                    Some("busy") => "working",
+                    Some("idle") => "idle",
+                    Some("waiting") => "waiting for an answer",
+                    _ => "",
+                },
+                helpers: session["helpers"].as_u64().unwrap_or(0),
+                tab,
+                pane: text(&session["pane"]),
+                title,
+                group,
+                cwd: text(&session["cwd"]),
+            }
+        })
+        .collect()
+}
+
+fn look(varp: &mut Varp) -> Result<Vec<Shown>, ControlError> {
+    let state = varp.call("state", json!({}))?;
+    varp.call("sessions", json!({}))?;
+    let sessions = varp.event("sessions")?;
+    Ok(shown(&state, &sessions))
+}
+
+/// The one session of that name. A name is taken as written first, then without regard to
+/// capitals; two of the same name are not guessed between.
+fn named<'a>(all: &'a [Shown], name: &str) -> Result<&'a Shown, ControlError> {
+    let exact: Vec<&Shown> = all.iter().filter(|shown| shown.name == name).collect();
+    let found = match exact.len() {
+        0 => all
+            .iter()
+            .filter(|shown| shown.name.eq_ignore_ascii_case(name))
+            .collect(),
+        _ => exact,
+    };
+    match found.as_slice() {
+        [one] => Ok(one),
+        [] => Err(error(
+            ErrorCode::MissingTarget,
+            format!(
+                "no tab shows a session named {name}; `varpctrl agent list` says which there \
+                 are, `varpctrl agent start` opens one"
+            ),
+        )),
+        _ => Err(error(
+            ErrorCode::AmbiguousTarget,
+            format!("more than one tab shows a session named {name}"),
+        )),
+    }
+}
+
+/// The name of a sender as it stands in front of a message.
+fn sender(from: &str) -> Result<String, ControlError> {
+    let from = from.trim();
+    let fine = !from.is_empty()
+        && from.chars().count() <= FROM_MOST
+        && from
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_.".contains(c));
+    match fine {
+        true => Ok(from.to_owned()),
+        false => Err(error(
+            ErrorCode::InvalidParams,
+            format!(
+                "--from: the name of your session, up to {FROM_MOST} letters, digits, spaces, \
+                 - _ and ."
+            ),
+        )),
+    }
+}
+
+/// A name for one message: sent again under it, it is typed once.
+fn once() -> String {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("varpctrl-{}-{now}", std::process::id())
+}
+
+fn say(name: &str, text: &str, from: &str, wait: u64) -> Result<Value, ControlError> {
+    let from = sender(from)?;
+    let text = format!("[Varp, from {from}] {}", text.trim());
+    ask(name, json!({ "do": "say", "text": text }), wait)
+}
+
+/// Asks a session for something that needs its prompt, again and again while that is not free.
+fn ask(name: &str, what: Value, wait: u64) -> Result<Value, ControlError> {
+    let mut varp = Varp::connect()?;
+    let once = once();
+    let started = Instant::now();
+    loop {
+        let all = look(&mut varp)?;
+        let to = named(&all, name)?;
+        let mut args = json!({
+            "tab": to.tab,
+            "pane": to.pane,
+            "expect": to.session,
+            "once": once,
+        });
+        for (key, value) in what.as_object().into_iter().flatten() {
+            args[key] = value.clone();
+        }
+        match varp.call("agent.do", args) {
+            Ok(_) => return Ok(json!({ "sent": true, "to": to.name, "session": to.session })),
+            Err(refused) if passes(&refused) && started.elapsed() < Duration::from_secs(wait) => {
+                std::thread::sleep(AGAIN_AFTER);
+            }
+            Err(refused) => return Err(refused),
+        }
+    }
+}
+
+/// What the agent wrote after the last message it was sent: its answer so far.
+fn answer(items: &[Value]) -> (Option<String>, Vec<String>) {
+    let asked = items.iter().rposition(|item| item["t"] == "user");
+    let after = asked.map_or(0, |at| at + 1);
+    let texts = items[after..]
+        .iter()
+        .filter(|item| item["t"] == "text")
+        .filter_map(|item| item["text"].as_str().map(str::to_owned))
+        .collect();
+    let asked = asked.and_then(|at| items[at]["text"].as_str().map(str::to_owned));
+    (asked, texts)
+}
+
+fn read(name: &str) -> Result<Value, ControlError> {
+    let mut varp = Varp::connect()?;
+    let all = look(&mut varp)?;
+    let of = named(&all, name)?;
+    let target = json!({ "tab": of.tab, "pane": of.pane });
+    let opened = varp.call("chat.open", target.clone())?;
+    let _ = varp.call("chat.close", target);
+    let items = opened["items"].as_array().cloned().unwrap_or_default();
+    let (asked, texts) = answer(&items);
+    Ok(json!({
+        "name": of.name,
+        "session": of.session,
+        "doing": of.doing,
+        "agents_working": of.helpers,
+        "asked": asked,
+        "answer": texts,
+    }))
+}
+
+fn start(name: &str, with: &str) -> Result<Value, ControlError> {
+    let name = name.trim();
+    let plain = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+    if name.is_empty() || name.chars().count() > 80 || !name.chars().all(plain) {
+        return Err(error(
+            ErrorCode::InvalidParams,
+            "the name: letters, digits, - _ and . (it is put into the command)",
+        ));
+    }
+    let command = with.replace("{name}", name);
+    let mut varp = Varp::connect()?;
+    let all = look(&mut varp)?;
+    if all
+        .iter()
+        .any(|shown| shown.name.eq_ignore_ascii_case(name))
+    {
+        return Err(error(
+            ErrorCode::TargetStateConflict,
+            format!("a tab shows the session {name} already"),
+        ));
+    }
+    let state = varp.call("state", json!({}))?;
+    let opened = varp.call(
+        "layout.open",
+        json!({ "tabs": [{ "title": name, "command": command }], "into": "front" }),
+    )?;
+    // The tab that was in front of that window is put back in front: whoever sits there goes on.
+    let front = state["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|window| window["id"] == opened["window"])
+        .and_then(|window| window["tabs"].as_array())
+        .into_iter()
+        .flatten()
+        .find(|tab| tab["active"] == true)
+        .and_then(|tab| tab["id"].as_str());
+    if let Some(front) = front {
+        let _ = varp.call(
+            "control",
+            json!({
+                "action": "tab.activate",
+                "target": { "tab": { "type": "id", "id": front } },
+                "params": { "mode": "target" },
+            }),
+        );
+    }
+    Ok(json!({ "started": name, "command": command, "tab": opened["tabs"][0] }))
+}
+
+fn print_list(all: &[Shown]) {
+    if all.is_empty() {
+        println!("No tab shows an agent's session.");
+        return;
+    }
+    let width = all.iter().map(|shown| shown.name.chars().count()).max();
+    let width = width.unwrap_or(0).max(4);
+    for shown in all {
+        let mut doing = match shown.doing {
+            "" => "not known".to_owned(),
+            doing => doing.to_owned(),
+        };
+        if shown.helpers > 0 {
+            let agents = if shown.helpers == 1 {
+                "agent"
+            } else {
+                "agents"
+            };
+            doing.push_str(&format!(", {} {agents} working", shown.helpers));
+        }
+        let group = match shown.group.as_str() {
+            "" => String::new(),
+            group => format!("  [{group}]"),
+        };
+        println!(
+            "{:width$}  {:8}  {doing}{group}",
+            shown.name,
+            shown.agent,
+            width = width
+        );
+    }
+}
+
+fn print_answer(read: &Value) {
+    let doing = read["doing"].as_str().unwrap_or_default();
+    let name = read["name"].as_str().unwrap_or_default();
+    match doing {
+        "" => println!("{name}"),
+        doing => println!("{name} ({doing})"),
+    }
+    let texts = read["answer"].as_array().cloned().unwrap_or_default();
+    if texts.is_empty() {
+        println!("No answer yet to what it was sent last.");
+    }
+    for text in texts {
+        println!("\n{}", text.as_str().unwrap_or_default());
+    }
+}
+
+pub(super) fn run_agent_command(
+    command: AgentCommand,
+    output_format: OutputFormat,
+) -> Result<(), ControlError> {
+    let pretty = matches!(output_format, OutputFormat::Pretty | OutputFormat::Text);
+    let write = |value: &Value| match output_format {
+        OutputFormat::Ndjson => write_json_line(value),
+        _ => write_json(value),
+    };
+    match command {
+        AgentCommand::List => {
+            let all = look(&mut Varp::connect()?)?;
+            if pretty {
+                print_list(&all);
+                return Ok(());
+            }
+            write(&Value::Array(all.iter().map(Shown::told).collect()))
+        }
+        AgentCommand::Say {
+            name,
+            text,
+            from,
+            wait,
+        } => {
+            let sent = say(&name, &text, &from, wait)?;
+            if pretty {
+                println!("Sent to {}.", sent["to"].as_str().unwrap_or(&name));
+                return Ok(());
+            }
+            write(&sent)
+        }
+        AgentCommand::Lead { name, wait } => {
+            let sent = ask(&name, json!({ "do": "lead" }), wait)?;
+            if pretty {
+                println!("{} leads now.", sent["to"].as_str().unwrap_or(&name));
+                return Ok(());
+            }
+            write(&sent)
+        }
+        AgentCommand::Read { name } => {
+            let read = read(&name)?;
+            if pretty {
+                print_answer(&read);
+                return Ok(());
+            }
+            write(&read)
+        }
+        AgentCommand::Start { name, with } => {
+            let started = start(&name, &with)?;
+            if pretty {
+                println!("Opened a tab for {name}.");
+                return Ok(());
+            }
+            write(&started)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> Value {
+        json!({ "windows": [{
+            "id": "1",
+            "groups": [{ "id": "g1", "name": "Garden" }],
+            "tabs": [
+                { "id": "10", "title": "zsh", "custom_title": "FERN", "group": "g1", "active": true },
+                { "id": "11", "title": "claude", "custom_title": null, "group": null },
+                { "id": "12", "title": "PINE", "group": "g1" },
+            ],
+        }]})
+    }
+
+    fn sessions() -> Value {
+        json!({ "event": "sessions", "data": { "sessions": [
+            { "tab": "10", "pane": "1", "name": "FERN", "session": "s-fern", "status": "busy",
+              "agent": "claude", "helpers": 3, "cwd": "/home/a" },
+            { "tab": "11", "pane": "2", "name": "", "session": "s-none", "status": "idle",
+              "agent": "codex" },
+            { "tab": "12", "pane": "3", "name": "Pine", "session": "s-pine", "status": "waiting",
+              "agent": "claude" },
+        ]}})
+    }
+
+    #[test]
+    fn the_sessions_with_their_tabs_and_groups() {
+        let all = shown(&state(), &sessions());
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            (
+                all[0].name.as_str(),
+                all[0].doing,
+                all[0].helpers,
+                all[0].group.as_str()
+            ),
+            ("FERN", "working", 3, "Garden")
+        );
+        // A session without a name goes by its tab.
+        assert_eq!(
+            (all[1].name.as_str(), all[1].group.as_str()),
+            ("claude", "")
+        );
+        assert_eq!(all[2].doing, "waiting for an answer");
+    }
+
+    #[test]
+    fn a_session_is_found_by_its_name() {
+        let mut all = shown(&state(), &sessions());
+        assert_eq!(named(&all, "FERN").unwrap().session, "s-fern");
+        // Without regard to capitals when nothing is written that way.
+        assert_eq!(named(&all, "PINE").unwrap().session, "s-pine");
+        assert_eq!(
+            named(&all, "ASH").unwrap_err().code,
+            ErrorCode::MissingTarget
+        );
+        all[1].name = "fern".to_owned();
+        // As written wins; and two that only differ in capitals are not guessed between.
+        assert_eq!(named(&all, "fern").unwrap().session, "s-none");
+        assert_eq!(
+            named(&all, "Fern").unwrap_err().code,
+            ErrorCode::AmbiguousTarget
+        );
+    }
+
+    #[test]
+    fn the_answer_is_what_came_after_the_last_message() {
+        let items = [
+            json!({ "t": "user", "text": "first" }),
+            json!({ "t": "text", "text": "old" }),
+            json!({ "t": "user", "text": "[Varp, from FERN] status?" }),
+            json!({ "t": "tool", "name": "Bash" }),
+            json!({ "t": "text", "text": "Looking." }),
+            json!({ "t": "text", "text": "All green." }),
+        ];
+        let (asked, texts) = answer(&items);
+        assert_eq!(asked.as_deref(), Some("[Varp, from FERN] status?"));
+        assert_eq!(texts, ["Looking.", "All green."]);
+        assert_eq!(answer(&items[..3]).1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn who_a_message_is_from() {
+        assert_eq!(sender(" FERN ").unwrap(), "FERN");
+        assert_eq!(sender("build-bot 2").unwrap(), "build-bot 2");
+        for bad in ["", "a]b", "x\ny", &"n".repeat(FROM_MOST + 1)] {
+            assert_eq!(sender(bad).unwrap_err().code, ErrorCode::InvalidParams);
+        }
+    }
+
+    #[test]
+    fn what_may_be_over_a_moment_later() {
+        let refused = |code: &str| ControlError::with_details(refusal(code), "no", code);
+        assert!(passes(&refused("busy")));
+        assert!(passes(&refused("draft")));
+        assert!(!passes(&refused("bad_request")));
+        assert!(!passes(&refused("stale")));
+        assert_eq!(refused("stale").code, ErrorCode::StaleTarget);
+    }
+}

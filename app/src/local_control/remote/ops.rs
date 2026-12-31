@@ -47,6 +47,10 @@ const OPERATIONS: &[&str] = &[
     "agent.do.confirm",
     // Nor this: with "say" it takes `once`, a name under which a message is sent a single time.
     "agent.do.once",
+    // `say` is typed at the prompt of an agent that takes no message another way.
+    "agent.do.say",
+    // And "lead" says the words that make a session lead agents of its own (`agent::screen::LEAD`).
+    "agent.do.lead",
     // Nor this: `agent.do` takes "restart" (see `agent::claude::restart`).
     "agent.restart",
     "agent.many",

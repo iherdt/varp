@@ -43,6 +43,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, mpsc};
 
+pub(super) use self::claude::helpers_here;
 use self::screen::Pane;
 use super::keeper::Look;
 use super::ops::{self, PaneRef, TypedOnce};
@@ -89,6 +90,10 @@ pub(super) struct Snapshot {
     /// stays; `state` is left out then, since nobody knows what it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unseen: Option<u64>,
+    /// How many agents of its own it has at work right now, when that is known and at least
+    /// one. A client shows the number and nothing of them: they come and go.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helpers: Option<u32>,
     /// What a client can do with this agent.
     pub can: Vec<&'static str>,
     pub choices: Choices,
@@ -749,7 +754,7 @@ pub(super) async fn do_op(args: &Value, spawner: BridgeSpawner) -> OpResult {
     let text = |key: &str| args.get(key).and_then(Value::as_str);
     let once = text("once")
         .filter(|name| !name.is_empty() && name.len() <= TypedOnce::LONGEST)
-        .filter(|_| text("do") == Some("say"));
+        .filter(|_| matches!(text("do"), Some("say" | "lead")));
     match once {
         Some(name) => said_once(name, ask(args, spawner)).await,
         None => ask(args, spawner).await,

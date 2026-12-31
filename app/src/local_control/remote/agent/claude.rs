@@ -22,6 +22,7 @@ use chrono::DateTime;
 use serde_json::Value;
 
 pub(super) mod act;
+mod helpers;
 mod read;
 pub(super) mod restart;
 
@@ -99,6 +100,8 @@ pub(super) struct Found {
     named: bool,
     /// For a session of another machine: when that machine last said that it runs.
     confirmed: Option<Instant>,
+    /// How many agents of its own it has at work (`helpers`), as counted last.
+    helpers: Option<u32>,
 }
 
 enum Place {
@@ -208,6 +211,46 @@ pub(super) fn here(record: Record) -> Option<Found> {
     Some(found(record, Place::Here { home, file, seen }))
 }
 
+/// How many agents of its own a session of this computer has at work, for the list of tabs:
+/// counted at most every [`USAGE_FRESH`] for each session. `None` when that is not known, or
+/// when it has none.
+pub(in super::super) fn helpers_here(record: &Record) -> Option<u32> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    /// When it was counted, the session's file, and the count.
+    type Counted = (Instant, Option<PathBuf>, Option<u32>);
+    static KNOWN: Mutex<Option<HashMap<String, Counted>>> = Mutex::new(None);
+    const MOST: usize = 2000;
+
+    let before = {
+        let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        known
+            .as_ref()
+            .and_then(|known| known.get(&record.session).cloned())
+    };
+    if let Some((at, _, count)) = &before {
+        if at.elapsed() < USAGE_FRESH {
+            return *count;
+        }
+    }
+    // A session has no file before its first message.
+    let file = before
+        .and_then(|(_, file, _)| file)
+        .or_else(|| transcript::session_file(&dirs::home_dir()?, &record.session));
+    let count = file
+        .as_deref()
+        .and_then(|file| helpers::working(file, record.started, SystemTime::now()))
+        .filter(|working| *working > 0);
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = known.get_or_insert_with(HashMap::new);
+    if known.len() >= MOST {
+        known.clear();
+    }
+    known.insert(record.session.clone(), (Instant::now(), file, count));
+    count
+}
+
 fn found(record: Record, place: Place) -> Found {
     Found {
         record,
@@ -217,6 +260,7 @@ fn found(record: Record, place: Place) -> Found {
         read_at: None,
         named: true,
         confirmed: None,
+        helpers: None,
     }
 }
 
@@ -294,6 +338,9 @@ impl Found {
                     let config = self.record.config_file(home);
                     self.numbers.usage = usage(&config);
                     self.numbers.models = served_models(&config);
+                    self.helpers = file.as_deref().and_then(|file| {
+                        helpers::working(file, self.record.started, SystemTime::now())
+                    });
                     self.read_at = Some(Instant::now());
                 }
             }
@@ -309,13 +356,14 @@ impl Found {
                 *known = true;
             }
         }
-        let snapshot = snapshot(
+        let mut snapshot = snapshot(
             &self.record,
             self.is_far(),
             self.last.as_ref(),
             &self.numbers,
             now(),
         );
+        snapshot.helpers = self.helpers.filter(|working| *working > 0);
         Some(self.told(snapshot))
     }
 
@@ -716,6 +764,7 @@ fn snapshot(
         can,
         screen: None,
         unseen: None,
+        helpers: None,
         choices: Choices {
             models: if anthropic {
                 models(&numbers.models)
@@ -975,6 +1024,7 @@ mod tests {
                 read_at: None,
                 named: true,
                 confirmed: None,
+                helpers: None,
             };
             let started = Instant::now();
             let snapshot = found.snapshot().unwrap();
@@ -1007,6 +1057,7 @@ mod tests {
                 read_at: None,
                 named: false,
                 confirmed: Instant::now().checked_sub(Duration::from_secs(ago)),
+                helpers: None,
             };
             assert!(found.confirmed.is_some(), "this machine runs for longer");
             found.told(snapshot(&found.record, true, None, &found.numbers, NOW))

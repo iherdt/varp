@@ -734,6 +734,9 @@ fn parsed_action_kind(command: &ControlCommand) -> Option<ActionKind> {
                 SurfaceOpenCommand::Open(_) => Some(ActionKind::SurfaceAgentManagementOpen),
             },
         },
+        // The agents' sessions go through Varp's own socket, not through an action of the catalog.
+        #[cfg(unix)]
+        ControlCommand::Agent(_) => None,
         ControlCommand::Completions { .. } => None,
     }
 }

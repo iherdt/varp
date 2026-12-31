@@ -38,9 +38,7 @@ pub(in super::super) async fn run(pane: &impl Pane, task: Task) -> Result<(), Op
             pane.press(ESCAPE).await
         }
         Task::Restart { .. } => Err(OpError::not_found("the session in this pane is not known")),
-        Task::Say(_) => Err(OpError::bad_request(
-            "Claude Code takes messages at its prompt: type them",
-        )),
+        Task::Say(text) => say(pane, &text).await,
         Task::Model(id) => command(pane, "model", &id).await,
         Task::Effort(id) => command(pane, "effort", &id).await,
         Task::Connectors => {
@@ -180,6 +178,43 @@ pub(in super::super) async fn switch_model(pane: &impl Pane, value: &str) -> Res
         }
         tokio::time::sleep(LOOK).await;
     }
+}
+
+/// The longest message that is typed for somebody: what is longer goes into a file, and the
+/// message says where it is.
+pub(in super::super) const SAID_MOST: usize = 1200;
+
+/// A message as it is typed: on one line.
+fn one_line(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+/// Sends a message for somebody who does not see the screen (another session, a script): only
+/// while the agent is at its prompt and nothing stands in its input box. A phone types its
+/// messages itself, as its person does.
+async fn say(pane: &impl Pane, text: &str) -> Result<(), OpError> {
+    let line = one_line(text);
+    if line.is_empty() {
+        return Err(OpError::bad_request("text: a message is needed"));
+    }
+    if line.chars().count() > SAID_MOST {
+        return Err(OpError::bad_request(format!(
+            "text: {SAID_MOST} characters at most; put more into a file and say where it is"
+        )));
+    }
+    // A line that begins like a command of the agent's would be run as one.
+    if line.starts_with('/') || line.starts_with('!') || line.starts_with('#') {
+        return Err(OpError::bad_request(
+            "text: a message does not begin with /, ! or #",
+        ));
+    }
+    ready(pane).await?;
+    enter(pane, &line).await
 }
 
 async fn ready(pane: &impl Pane) -> Result<(), OpError> {
