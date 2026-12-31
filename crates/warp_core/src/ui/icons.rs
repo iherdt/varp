@@ -169,6 +169,8 @@ pub enum Icon {
     SlashCircle,
     User,
     Users,
+    /// Fork: a session that leads agents of its own.
+    Crown,
     CoinsStacked,
     PieChart,
     Phone,
@@ -519,6 +521,7 @@ impl From<Icon> for &'static str {
             Icon::SlashCircle => "bundled/svg/slash-circle-01.svg",
             Icon::User => "bundled/svg/user-02.svg",
             Icon::Users => "bundled/svg/users-02.svg",
+            Icon::Crown => "bundled/svg/crown.svg",
             Icon::CoinsStacked => "bundled/svg/coins-stacked-02.svg",
             Icon::PieChart => "bundled/svg/turn-usage-pie.svg",
             Icon::Phone => "bundled/svg/phone.svg",

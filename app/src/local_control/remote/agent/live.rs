@@ -227,7 +227,7 @@ impl Report {
 
     /// The id the agent itself gives its conversation, when it says one: what holds when the
     /// agent is started again in the same conversation.
-    pub(super) fn conversation(&self) -> Option<String> {
+    pub(in super::super) fn conversation(&self) -> Option<String> {
         line(&self.said["session"]["id"], 200)
     }
 

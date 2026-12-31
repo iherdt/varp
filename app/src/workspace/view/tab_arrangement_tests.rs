@@ -17,6 +17,7 @@ fn session(index: usize, status: &str, ago: Option<Duration>, folder: &str) -> T
             folder: folder.to_owned(),
             status: status.to_owned(),
             updated: ago.map(|ago| (noon() - ago).with_timezone(&Utc)),
+            ..SessionPlace::default()
         }),
         seen: None,
         folder: Some(folder.to_owned()),

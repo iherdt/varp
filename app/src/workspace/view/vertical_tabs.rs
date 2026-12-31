@@ -76,7 +76,7 @@ use crate::util::bindings::keybinding_name_to_display_string;
 use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
 use crate::workspace::cross_window_tab_drag::CrossWindowTabDrag;
 use crate::workspace::hoa_onboarding::HoaOnboardingStep;
-use crate::workspace::session_places::{SessionPlace, SessionPlaces, TabsView};
+use crate::workspace::session_places::{LEAD_TOOLTIP, SessionPlace, SessionPlaces, TabsView};
 use crate::workspace::sync_inputs::SyncedInputState;
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
 use crate::workspace::tab_settings::{
@@ -595,6 +595,9 @@ fn render_pane_row_element(
 struct PaneRowBadgeMouseStates {
     diff_stats: MouseStateHandle,
     pull_request: MouseStateHandle,
+    /// Fork: the marks of a session that has agents of its own (`render_agent_marks`).
+    agents_at_work: MouseStateHandle,
+    lead: MouseStateHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1256,7 +1259,8 @@ impl VerticalTabsPanelState {
                         )
                         .into_iter()
                         .any(|pane_id| {
-                            let title_override = tab_name_in_row(pane_group, display_granularity, app);
+                            let title_override =
+                                tab_name_in_row(pane_group, display_granularity, app);
                             let ms = MouseStateHandle::default();
                             PaneProps::new(
                                 pane_group,
@@ -2469,6 +2473,132 @@ fn render_section_header(
     .finish()
 }
 
+/// The colour of a session that works: of its mark, and of the count of its agents at work.
+fn working_color(theme: &WarpTheme) -> ColorU {
+    theme.ansi_fg_magenta()
+}
+
+/// The brand's lime, for the crown of a session that leads.
+const LEAD_MARK_COLOR: u32 = 0xC6FF4DFF;
+const LEAD_MARK_SIZE: f32 = 12.;
+const AGENTS_AT_WORK_ICON_SIZE: f32 = 10.;
+
+/// What a row says of the agents a session has of its own (`SessionPlaces`): that the session
+/// leads them, and how many are at work.
+#[derive(Default)]
+struct AgentMarks {
+    /// A crown, directly after the row's name.
+    lead: Option<Box<dyn Element>>,
+    /// Where the name has several lines the crown stands with the marks at the right instead.
+    lead_at_end: bool,
+    /// The count, with the marks at the right, before the session's own.
+    agents_at_work: Option<Box<dyn Element>>,
+    /// Room at the right of these marks where the session's own mark does not follow them:
+    /// a pinned row has its pin in that corner.
+    room_for_pin: f32,
+}
+
+/// The marks for the session a row shows. None for a row that shows no session, and while
+/// nothing is known of it.
+fn render_agent_marks(props: &PaneProps<'_>, app: &AppContext) -> AgentMarks {
+    let TypedPane::Terminal(terminal_pane) = &props.typed else {
+        return AgentMarks::default();
+    };
+    let place = terminal_pane
+        .terminal_view(app)
+        .as_ref(app)
+        .is_long_running()
+        .then(|| SessionPlaces::of(props.pane_id, app))
+        .flatten();
+    let Some(place) = place else {
+        return AgentMarks::default();
+    };
+    let appearance = Appearance::as_ref(app);
+    let theme = appearance.theme();
+    let lead = place.leads().then(|| {
+        render_mark_with_tooltip(
+            ConstrainedBox::new(
+                WarpIcon::Crown
+                    .to_warpui_icon(ColorU::from_u32(LEAD_MARK_COLOR).into())
+                    .finish(),
+            )
+            .with_width(LEAD_MARK_SIZE)
+            .with_height(LEAD_MARK_SIZE)
+            .finish(),
+            LEAD_TOOLTIP.to_owned(),
+            props.badge_mouse_states.lead.clone(),
+            appearance,
+        )
+    });
+    let agents_at_work = place.agents_at_work().map(|words| {
+        let color = working_color(theme);
+        let count = Flex::row()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(2.)
+            .with_child(
+                ConstrainedBox::new(
+                    WarpIcon::Users
+                        .to_warpui_icon(ThemeFill::Solid(color))
+                        .finish(),
+                )
+                .with_width(AGENTS_AT_WORK_ICON_SIZE)
+                .with_height(AGENTS_AT_WORK_ICON_SIZE)
+                .finish(),
+            )
+            .with_child(
+                Text::new_inline(place.helpers.to_string(), appearance.ui_font_family(), 10.)
+                    .with_color(color)
+                    .finish(),
+            )
+            .finish();
+        render_mark_with_tooltip(
+            count,
+            words,
+            props.badge_mouse_states.agents_at_work.clone(),
+            appearance,
+        )
+    });
+    // Where the session has a mark of its own, that one keeps clear of the pin.
+    let room_for_pin = match props.is_pinned && TabsView::current(app).is_default() {
+        true => 12.,
+        false => 0.,
+    };
+    AgentMarks {
+        lead,
+        lead_at_end: false,
+        agents_at_work,
+        room_for_pin,
+    }
+}
+
+/// A small mark that says what it is while the pointer rests on it.
+fn render_mark_with_tooltip(
+    mark: Box<dyn Element>,
+    words: String,
+    mouse_state: MouseStateHandle,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    let ui_builder = appearance.ui_builder().clone();
+    Hoverable::new(mouse_state, move |hover_state| {
+        if !hover_state.is_hovered() {
+            return mark;
+        }
+        let mut stack = Stack::new().with_child(mark);
+        stack.add_positioned_overlay_child(
+            ui_builder.tool_tip(words).build().finish(),
+            OffsetPositioning::offset_from_parent(
+                vec2f(0., 4.),
+                ParentOffsetBounds::WindowByPosition,
+                ParentAnchor::BottomMiddle,
+                ChildAnchor::TopMiddle,
+            ),
+        );
+        stack.finish()
+    })
+    .finish()
+}
+
 /// When the session a row shows last did something, and whether it works: shown
 /// while the panel lists sessions or sorts by them.
 fn render_session_mark(props: &PaneProps<'_>, app: &AppContext) -> Option<Box<dyn Element>> {
@@ -2525,7 +2655,7 @@ fn render_session_mark(props: &PaneProps<'_>, app: &AppContext) -> Option<Box<dy
         );
     };
     let (icon, color, size) = if place.is_working() {
-        (WarpIcon::ClockLoader, theme.ansi_fg_magenta(), 10.)
+        (WarpIcon::ClockLoader, working_color(theme), 10.)
     } else {
         (WarpIcon::CircleFilled, theme.ansi_fg_green(), 6.)
     };
@@ -3979,16 +4109,52 @@ fn render_shortcut_hint(label: &str, appearance: &Appearance) -> Box<dyn Element
 /// Row title line with its trailing indicators — the synchronized-inputs link
 /// icon followed by the unread-activity dot — pinned to the right edge. Returns
 /// `title` untouched when the row has no indicator to show.
+///
+/// Fork: a session that leads has its crown directly after the title, and one with agents
+/// of its own at work their count among the indicators, before the session's mark.
 fn render_row_title_line(
     title: Box<dyn Element>,
     shows_synced_inputs: bool,
     shows_activity_indicator: bool,
+    agent_marks: AgentMarks,
     session_mark: Option<Box<dyn Element>>,
     shortcut_hint: Option<Box<dyn Element>>,
     theme: &WarpTheme,
 ) -> Box<dyn Element> {
+    let AgentMarks {
+        lead,
+        lead_at_end,
+        agents_at_work,
+        room_for_pin,
+    } = agent_marks;
+    let (lead_after_title, lead_at_end) = match lead_at_end {
+        true => (None, lead),
+        false => (lead, None),
+    };
+    let title = match lead_after_title {
+        // The title gives way, the crown does not: it stays in sight beside a long name.
+        Some(lead) => Flex::row()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(4.)
+            .with_child(Shrinkable::new(1., title).finish())
+            .with_child(lead)
+            .finish(),
+        None => title,
+    };
+    let mut agent_marks: Vec<_> = lead_at_end.into_iter().chain(agents_at_work).collect();
+    if session_mark.is_none() && room_for_pin > 0. {
+        if let Some(last) = agent_marks.pop() {
+            agent_marks.push(
+                Container::new(last)
+                    .with_margin_right(room_for_pin)
+                    .finish(),
+            );
+        }
+    }
     if !shows_synced_inputs
         && !shows_activity_indicator
+        && agent_marks.is_empty()
         && session_mark.is_none()
         && shortcut_hint.is_none()
     {
@@ -4004,6 +4170,9 @@ fn render_row_title_line(
     }
     if shows_activity_indicator {
         indicators.add_child(render_title_indicator(theme));
+    }
+    for mark in agent_marks {
+        indicators.add_child(mark);
     }
     if let Some(mark) = session_mark {
         indicators.add_child(mark);
@@ -5216,6 +5385,7 @@ fn render_terminal_row_content(
         first_line,
         row_shows_synced_inputs_indicator(props, app),
         has_unread_activity(&props.typed, app),
+        render_agent_marks(props, app),
         render_session_mark(props, app),
         shortcut_hint_label(props, app).map(|label| render_shortcut_hint(&label, appearance)),
         theme,
@@ -5439,6 +5609,8 @@ fn render_summary_tab_item(
     let mut title_region = Flex::column()
         .with_main_axis_size(MainAxisSize::Min)
         .with_cross_axis_alignment(CrossAxisAlignment::Start);
+    // Fork: how many lines the title has (`AgentMarks::lead_at_end`).
+    let mut title_lines = 1;
     match render_title_override(
         &props,
         12.,
@@ -5486,6 +5658,7 @@ fn render_summary_tab_item(
                     summary.primary_labels.len(),
                     MAX_VISIBLE_PRIMARY_LABELS,
                 );
+                title_lines = visible_labels.len() + usize::from(hidden_label_count > 0);
                 if hidden_label_count > 0 {
                     title_region.add_child(
                         Container::new(render_summary_overflow_line(
@@ -5500,10 +5673,13 @@ fn render_summary_tab_item(
             }
         }
     }
+    let mut agent_marks = render_agent_marks(&props, app);
+    agent_marks.lead_at_end = title_lines > 1;
     text_col.add_child(render_row_title_line(
         title_region.finish(),
         row_shows_synced_inputs_indicator(&props, app),
         summary.has_unread_activity,
+        agent_marks,
         render_session_mark(&props, app),
         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
         theme,
@@ -7013,7 +7189,11 @@ pub(super) fn render_layouts_popup(
     menu.add_child(
         Container::new(
             Text::new_inline(
-                if names.is_empty() { "No saved layouts yet" } else { "Open in a new window" },
+                if names.is_empty() {
+                    "No saved layouts yet"
+                } else {
+                    "Open in a new window"
+                },
                 font_family,
                 11.,
             )
@@ -8409,6 +8589,7 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
         title_element,
         row_shows_synced_inputs_indicator(&props, app),
         has_indicator,
+        render_agent_marks(&props, app),
         render_session_mark(&props, app),
         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
         theme,
