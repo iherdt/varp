@@ -50,7 +50,7 @@ use crate::ui_components::color_dot::{TAB_COLOR_OPTIONS, render_color_dot};
 use crate::util::bindings::{keybinding_name_to_display_string, keybinding_name_to_keystroke};
 use crate::util::truncation::truncate_from_end;
 use crate::window_settings::WindowSettings;
-use crate::workspace::session_places::TabsView;
+use crate::workspace::session_places::{SessionPlace, SessionPlaces, TabsView};
 use crate::workspace::sync_inputs::SyncedInputState;
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
 use crate::workspace::tab_settings::{
@@ -456,6 +456,7 @@ impl TabData {
 
         for section_items in [
             self.pin_menu_items(index),
+            self.lead_menu_items(pane_name_target, ctx),
             self.tab_group_menu_items(index, tab_groups, is_only_member_of_group),
             self.session_sharing_menu_items(index, ctx),
             self.copy_metadata_menu_items(pane_name_target, ctx),
@@ -838,6 +839,43 @@ impl TabData {
         vec![
             MenuItemFields::new(label)
                 .with_on_select_action(action)
+                .into_item(),
+        ]
+    }
+
+    /// Fork: makes the agent session in the tab one that leads agents of its own, or ends
+    /// that. For the pane the menu was opened on, else the tab's focused pane. There is no
+    /// entry where no session is shown, and where the computer remembers no such thing of
+    /// the session's conversation (`SessionPlace::lead`).
+    fn lead_menu_items(
+        &self,
+        target: Option<PaneNameMenuTarget>,
+        ctx: &AppContext,
+    ) -> Vec<MenuItem<WorkspaceAction>> {
+        let pane_group = self.pane_group.as_ref(ctx);
+        let pane_id = match target {
+            Some(target) if target.locator.pane_group_id == self.pane_group.id() => {
+                target.locator.pane_id
+            }
+            _ => pane_group.focused_pane_id(ctx),
+        };
+        let runs = pane_group
+            .terminal_view_from_pane_id(pane_id, ctx)
+            .is_some_and(|terminal| terminal.as_ref(ctx).is_long_running());
+        let entry = runs
+            .then(|| SessionPlaces::of(pane_id, ctx))
+            .flatten()
+            .and_then(SessionPlace::lead_entry);
+        let Some((label, lead)) = entry else {
+            return vec![];
+        };
+        let locator = PaneViewLocator {
+            pane_group_id: self.pane_group.id(),
+            pane_id,
+        };
+        vec![
+            MenuItemFields::new(label)
+                .with_on_select_action(WorkspaceAction::SetSessionLead { locator, lead })
                 .into_item(),
         ]
     }

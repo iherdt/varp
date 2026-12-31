@@ -4847,6 +4847,55 @@ impl Workspace {
         });
     }
 
+    /// Fork: tells the agent session in a pane to lead agents of its own, or that it no
+    /// longer does (the menu of a tab). The remote control does it as it does for a phone:
+    /// the same words are typed and the same mark is kept. The rows show it after the look
+    /// that follows. What cannot be done just now is said as a note.
+    fn set_session_lead(
+        &mut self,
+        locator: PaneViewLocator,
+        lead: bool,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        #[cfg(unix)]
+        {
+            use crate::local_control::RemoteBridgeServer;
+
+            let asked = ctx
+                .has_singleton_model::<RemoteBridgeServer>()
+                .then(|| {
+                    let tab = locator.pane_group_id.to_string();
+                    let pane = locator.pane_id.to_string();
+                    RemoteBridgeServer::handle(ctx)
+                        .update(ctx, |server, ctx| server.lead(tab, pane, lead, ctx))
+                })
+                .flatten();
+            let Some(asked) = asked else {
+                self.note_lead_refusal(lead, "remote control does not run", ctx);
+                return;
+            };
+            ctx.spawn(asked, move |me, told, ctx| match told {
+                Ok(Ok(())) => {
+                    if ctx.has_singleton_model::<SessionPlaces>() {
+                        SessionPlaces::handle(ctx).update(ctx, |places, ctx| places.look_now(ctx));
+                    }
+                }
+                Ok(Err(why)) => me.note_lead_refusal(lead, &why, ctx),
+                Err(_) => me.note_lead_refusal(lead, "", ctx),
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = (locator, lead, ctx);
+    }
+
+    #[cfg(unix)]
+    fn note_lead_refusal(&mut self, lead: bool, why: &str, ctx: &mut ViewContext<Self>) {
+        let words = crate::workspace::session_places::lead_refusal(lead, why);
+        self.toast_stack.update(ctx, |toast_stack, ctx| {
+            toast_stack.add_ephemeral_toast(DismissibleToast::default(words), ctx);
+        });
+    }
+
     fn copy_shared_session_link(
         &mut self,
         session_id: &SharedSessionId,
@@ -24415,6 +24464,7 @@ impl TypedActionView for Workspace {
             CloseTabsBelowGroup(group_id) => self.close_tabs_below_group(*group_id, ctx),
             PinTab(tab_index) => self.pin_tab(*tab_index, ctx),
             UnpinTab(tab_index) => self.unpin_tab(*tab_index, ctx),
+            SetSessionLead { locator, lead } => self.set_session_lead(*locator, *lead, ctx),
             PinActiveTab => self.pin_tab(self.active_tab_index, ctx),
             UnpinActiveTab => self.unpin_tab(self.active_tab_index, ctx),
             PinTabGroup(group_id) => self.pin_tab_group(*group_id, ctx),
@@ -25262,7 +25312,9 @@ impl TypedActionView for Workspace {
             ShowVerticalTabsLayoutsFolder => {
                 let folder = crate::user_config::launch_configs_dir();
                 let _ = std::fs::create_dir_all(&folder);
-                let _ = std::process::Command::new("/usr/bin/open").arg(&folder).spawn();
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg(&folder)
+                    .spawn();
             }
             SetVerticalTabsArrangement(arrangement) => {
                 let arrangement = *arrangement;

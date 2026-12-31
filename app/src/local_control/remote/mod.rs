@@ -137,6 +137,16 @@ impl OpError {
 
 pub(super) type OpResult = Result<Value, OpError>;
 
+/// What the app asks of `agent.do` for the menu of a tab ([`RemoteBridgeServer::lead`]): the
+/// request a client sends.
+fn lead_request(tab: &str, pane: &str, leads: bool) -> Value {
+    let what = match leads {
+        true => "lead",
+        false => "unlead",
+    };
+    json!({ "tab": tab, "pane": pane, "do": what })
+}
+
 fn response_line(id: &Value, result: OpResult) -> String {
     let value = match result {
         Ok(data) => json!({ "id": id, "ok": true, "data": data }),
@@ -213,6 +223,27 @@ impl RemoteBridgeServer {
                 self.close_socket();
             }
         }
+    }
+
+    /// What `agent.do` with `lead` (`leads`) or `unlead` does for the session in a pane, asked
+    /// for in the app itself: the menu of a tab. The words are typed and the mark is kept as
+    /// for a client, with the same refusals. The answer says why it was not done, in the
+    /// computer's own short words ("the agent is not at its prompt"). `None` while the bridge
+    /// does not run.
+    pub(crate) fn lead(
+        &self,
+        tab: String,
+        pane: String,
+        leads: bool,
+        ctx: &mut ModelContext<Self>,
+    ) -> Option<tokio::task::JoinHandle<Result<(), String>>> {
+        let runtime = self.runtime.as_ref()?;
+        let spawner = LocalControlBridge::handle(ctx).update(ctx, |_, ctx| ctx.spawner());
+        let args = lead_request(&tab, &pane, leads);
+        Some(runtime.spawn(async move {
+            let told = agent::do_op(&args, spawner).await;
+            told.map(|_| ()).map_err(|error| error.message)
+        }))
     }
 
     fn stop(&mut self) {
@@ -1593,6 +1624,23 @@ mod tests {
             soon(all_answered(&under_way, &mut writer)).await,
             Some(true)
         );
+    }
+
+    /// The menu of a tab asks for what a client asks for: `agent.do` for the pane, with
+    /// `lead` or `unlead`.
+    #[test]
+    fn the_app_itself_asks_to_lead_as_a_client_does() {
+        let lead = lead_request("12", "3", true);
+        assert_eq!(lead, json!({ "tab": "12", "pane": "3", "do": "lead" }));
+        let (pane, key) = agent::key(&lead).expect("a pane");
+        assert_eq!((pane.tab.as_str(), pane.pane.as_deref()), ("12", Some("3")));
+        assert_eq!(key, "agent:12/3");
+        assert_eq!(lead_request("12", "3", false)["do"], "unlead");
+        let hello = ops::hello();
+        let named = hello["operations"].as_array().expect("the operations");
+        for name in ["agent.do.lead", "agent.do.unlead"] {
+            assert!(named.iter().any(|known| known == name), "{name}");
+        }
     }
 
     /// No more than a few requests of a client are under way at a time: the next one waits

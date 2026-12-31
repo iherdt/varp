@@ -6019,6 +6019,7 @@ fn test_vertical_tabs_arranged_by_session_status() {
                         folder: "/Users/me/Code".to_owned(),
                         status: status.to_owned(),
                         updated: chrono::DateTime::from_timestamp(updated, 0),
+                        ..SessionPlace::default()
                     };
                     (pane_id, place)
                 })
@@ -6075,6 +6076,115 @@ fn test_vertical_tabs_arranged_by_session_status() {
         workspace.update(&mut app, |workspace, ctx| {
             workspace.handle_action(&WorkspaceAction::ToggleVerticalTabsFilterPopup, ctx);
             assert!(workspace.vertical_tabs_panel.show_filter_popup);
+        });
+        workspace.read(&app, |workspace, ctx| {
+            workspace.render(ctx);
+        });
+    });
+}
+
+/// Fork: the menu of a tab offers to make its agent session a lead, or to end that, where the
+/// computer remembers such a thing of the session; and the rows are drawn with the marks of a
+/// session that has agents of its own.
+#[test]
+fn test_a_tabs_menu_makes_its_session_a_lead_or_ends_that() {
+    use crate::workspace::session_places::SessionPlace;
+    use crate::workspace::tab_settings::VerticalTabsArrangement;
+
+    let _vertical_tabs_guard = FeatureFlag::VerticalTabs.override_enabled(true);
+    let _grouped_tabs_guard = FeatureFlag::GroupedTabs.override_enabled(true);
+
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        app.update(|ctx| {
+            TabSettings::handle(ctx).update(ctx, |settings, ctx| {
+                report_if_error!(settings.use_vertical_tabs.set_value(true, ctx));
+            });
+        });
+        let workspace = mock_workspace(&mut app);
+
+        // Tab 0 shows no session. The session of 1 does not lead, that of 2 leads and has three
+        // agents at work, and of the conversation of 3 nothing is remembered.
+        let sessions = workspace.update(&mut app, |workspace, ctx| {
+            workspace.vertical_tabs_panel_open = true;
+            for _ in 0..3 {
+                workspace.add_terminal_tab(false, ctx);
+            }
+            [(1, 0, Some(false)), (2, 3, Some(true)), (3, 1, None)]
+                .into_iter()
+                .map(|(index, helpers, lead)| {
+                    let pane_group = workspace.tabs[index].pane_group.clone();
+                    let pane_id = pane_group.as_ref(ctx).focused_pane_id(ctx);
+                    pane_group
+                        .as_ref(ctx)
+                        .terminal_view_from_pane_id(pane_id, ctx)
+                        .expect("a terminal")
+                        .as_ref(ctx)
+                        .model
+                        .lock()
+                        .simulate_long_running_block("claude", "");
+                    let place = SessionPlace {
+                        status: "busy".to_owned(),
+                        helpers,
+                        lead,
+                        ..SessionPlace::default()
+                    };
+                    (pane_id, place)
+                })
+                .collect::<Vec<_>>()
+        });
+        app.update(|ctx| {
+            SessionPlaces::handle(ctx)
+                .update(ctx, |places, ctx| places.set_for_test(sessions, ctx));
+        });
+
+        workspace.read(&app, |workspace, ctx| {
+            // Whether the menu of a tab has "Make It a Lead", and whether "Stop Leading".
+            let offers = |index: usize| {
+                let items = workspace.tabs[index].menu_items(
+                    index,
+                    4,
+                    &workspace.tab_groups,
+                    false,
+                    true,
+                    true,
+                    ctx,
+                );
+                let has = |label: &'static str| {
+                    let wanted = MenuItemFields::new(label).into_item();
+                    items
+                        .iter()
+                        .any(|item| item.is_approximately_same_item_as(&wanted))
+                };
+                (has("Make It a Lead"), has("Stop Leading"))
+            };
+            assert_eq!(offers(0), (false, false));
+            assert_eq!(offers(1), (true, false));
+            assert_eq!(offers(2), (false, true));
+            assert_eq!(offers(3), (false, false));
+            // The rows with their marks, as the window has its tabs.
+            workspace.render(ctx);
+        });
+
+        workspace.update(&mut app, |workspace, ctx| {
+            // And where the panel goes by the sessions.
+            workspace.handle_action(
+                &WorkspaceAction::SetVerticalTabsArrangement(VerticalTabsArrangement::Status),
+                ctx,
+            );
+            // Without the remote control nothing is typed: the person is told, and nothing breaks.
+            let pane_group = workspace.tabs[1].pane_group.clone();
+            let locator = PaneViewLocator {
+                pane_group_id: pane_group.id(),
+                pane_id: pane_group.as_ref(ctx).focused_pane_id(ctx),
+            };
+            workspace.handle_action(
+                &WorkspaceAction::SetSessionLead {
+                    locator,
+                    lead: true,
+                },
+                ctx,
+            );
         });
         workspace.read(&app, |workspace, ctx| {
             workspace.render(ctx);

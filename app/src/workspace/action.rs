@@ -407,6 +407,12 @@ pub enum WorkspaceAction {
     /// Fork: runs the last command again in this window's tabs whose session went on
     /// elsewhere (tmux detached them, or their connection ended).
     ReattachVerticalTabs,
+    /// Fork: tells the agent session in a pane to lead agents of its own (`lead`), or that
+    /// it no longer does: what a phone asks for with `agent.do` `lead` and `unlead`.
+    SetSessionLead {
+        locator: PaneViewLocator,
+        lead: bool,
+    },
     SetVerticalTabsArrangement(VerticalTabsArrangement),
     SetVerticalTabsSessionsOnly(bool),
     /// Folds or unfolds a section of such an arrangement, by its id.
@@ -1122,6 +1128,7 @@ impl WorkspaceAction {
             | OpenVerticalTabsLayout(_)
             | ShowVerticalTabsLayoutsFolder
             | ReattachVerticalTabs
+            | SetSessionLead { .. }
             | SetVerticalTabsArrangement(_)
             | SetVerticalTabsSessionsOnly(_)
             | ToggleVerticalTabsSection(_)
