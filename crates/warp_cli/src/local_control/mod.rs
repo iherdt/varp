@@ -3,6 +3,8 @@
 mod agents;
 mod commands;
 mod completions;
+#[cfg(unix)]
+mod favorites;
 mod output;
 mod selectors;
 use std::ffi::OsString;
@@ -199,6 +201,11 @@ pub enum ControlCommand {
     #[cfg(unix)]
     #[command(subcommand)]
     Agent(agents::AgentCommand),
+
+    /// List the favorites, the tabs that are starred here and on the phones, or add or
+    /// remove one.
+    #[cfg(unix)]
+    Favorites(favorites::FavoritesArgs),
 
     /// Generate shell completions for your shell to stdout.
     ///
@@ -940,6 +947,8 @@ fn run_inner(args: ControlArgs) -> Result<(), local_control::protocol::ControlEr
         ControlCommand::Surface(command) => run_surface_command(command, output_format),
         #[cfg(unix)]
         ControlCommand::Agent(command) => agents::run_agent_command(command, output_format),
+        #[cfg(unix)]
+        ControlCommand::Favorites(args) => favorites::run_favorites_command(args, output_format),
         ControlCommand::Completions { shell } => generate_completions_to_stdout(shell),
     }
 }

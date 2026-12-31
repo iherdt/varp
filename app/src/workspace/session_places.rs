@@ -14,7 +14,8 @@
 //! many agents of its own it has at work, and whether it leads them
 //! (`local_control/remote/agent/leads.rs`). Nothing more is read for that: the
 //! count is the one the phone gets, worked out at most every few seconds for a
-//! session, and who leads is held in memory.
+//! session, and who leads is held in memory. It also says the session's name
+//! and what its agent calls it, by which a tab has its star (`favorites`).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -65,6 +66,11 @@ impl TabsView {
 /// The session a pane shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionPlace {
+    /// Its name. Empty when it has none.
+    pub name: String,
+    /// What its agent calls it, as the list of sessions tells it (`session`): a tab is found
+    /// by it for its star (`favorites`).
+    pub session: String,
     /// The folder it runs in. Empty when not known.
     pub folder: String,
     /// What it is doing, in Claude Code's word (`busy`, `idle`). Empty when not known.
@@ -179,6 +185,18 @@ fn marks(places: &HashMap<String, SessionPlace>) -> Vec<(&str, u32, bool)> {
         .collect();
     marks.sort_unstable();
     marks
+}
+
+/// Which session each pane shows: a tab has its star by it (`favorites`). In the order of
+/// the panes' ids.
+#[cfg(any(test, all(feature = "local_fs", unix)))]
+fn shows(places: &HashMap<String, SessionPlace>) -> Vec<(&str, &str, &str)> {
+    let mut shows: Vec<_> = places
+        .iter()
+        .map(|(pane, place)| (pane.as_str(), place.name.as_str(), place.session.as_str()))
+        .collect();
+    shows.sort_unstable();
+    shows
 }
 
 /// The sessions the panes of all windows show. Empty while nothing needs them.
@@ -339,8 +357,12 @@ impl SessionPlaces {
         ctx: &mut ModelContext<Self>,
     ) {
         // A panel that lists the tabs as they are shows the marks and nothing
-        // else of a session.
-        let same = looks == Looks::Marks && marks(&self.places) == marks(&places);
+        // else of a session. While something is starred, a tab also has its
+        // star by the session it shows.
+        let stars = !crate::workspace::favorites::FavoriteTabs::list(ctx).is_empty();
+        let same = looks == Looks::Marks
+            && marks(&self.places) == marks(&places)
+            && (!stars || shows(&self.places) == shows(&places));
         self.places = places;
         self.known = looks == Looks::All;
         // Otherwise also when nothing changed: how long ago something was goes on.
@@ -406,6 +428,8 @@ fn kept(place: crate::local_control::shown::Place) -> (String, SessionPlace) {
     (
         place.pane,
         SessionPlace {
+            name: place.name,
+            session: place.session,
             folder: place.cwd,
             status: place.status,
             updated,

@@ -501,6 +501,7 @@ use crate::workspace::cli_install;
 use crate::workspace::cross_window_tab_drag::{
     AttachTarget, CrossWindowTabDrag, DragResult, DropResult, GhostState,
 };
+use crate::workspace::favorites::{FavoriteTabs, Shown as FavoriteShown};
 use crate::workspace::header_toolbar_editor::{HeaderToolbarEditorEvent, HeaderToolbarEditorModal};
 use crate::workspace::header_toolbar_item::HeaderToolbarItemKind;
 use crate::workspace::one_time_modal_model::OneTimeModalModel;
@@ -1568,8 +1569,9 @@ impl Workspace {
         if let Some(tab_index) = self.current_workspace_state.tab_being_renamed() {
             self.current_workspace_state.clear_tab_being_renamed();
             let title = self.tab_rename_editor.as_ref(ctx).buffer_text(ctx);
-            let tab = &self.tabs[tab_index];
-            tab.pane_group.update(ctx, |view, ctx| {
+            let pane_group = self.tabs[tab_index].pane_group.clone();
+            let favorite = self.favorite_of_tab(&pane_group, ctx);
+            pane_group.update(ctx, |view, ctx| {
                 // Only update the title if it was actually changed. Otherwise, lets assume
                 // user's intend was to cancel the operation.
                 if view.display_title(ctx) != title {
@@ -1580,6 +1582,7 @@ impl Workspace {
                     view.set_title(&title, ctx);
                 }
             });
+            self.favorite_goes_by_new_name(favorite, &pane_group, ctx);
             self.clear_tab_name_editor(ctx);
             self.update_window_title(ctx);
             ctx.notify();
@@ -2992,6 +2995,11 @@ impl Workspace {
 
         if ctx.has_singleton_model::<SessionPlaces>() {
             ctx.observe(&SessionPlaces::handle(ctx), |_, _, ctx| {
+                ctx.notify();
+            });
+        }
+        if ctx.has_singleton_model::<FavoriteTabs>() {
+            ctx.observe(&FavoriteTabs::handle(ctx), |_, _, ctx| {
                 ctx.notify();
             });
         }
@@ -4888,6 +4896,50 @@ impl Workspace {
         let _ = (locator, lead, ctx);
     }
 
+    /// Fork: stars a tab, or takes its star away (the menu of a tab): by its own name, else
+    /// the name of the session it shows, else its title, and with that session, as a phone
+    /// does. The computer keeps the stars, and every phone hears of the change.
+    fn set_tab_favorite(&mut self, index: usize, favorite: bool, ctx: &mut ViewContext<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if !ctx.has_singleton_model::<FavoriteTabs>() {
+            return;
+        }
+        let shown = FavoriteShown::of(tab.pane_group.as_ref(ctx), ctx);
+        FavoriteTabs::handle(ctx).update(ctx, |tabs, ctx| tabs.set(shown, favorite, ctx));
+    }
+
+    /// Fork: the favorite of a tab that is about to get another name, for
+    /// [`Self::favorite_goes_by_new_name`].
+    pub(crate) fn favorite_of_tab(
+        &self,
+        pane_group: &ViewHandle<PaneGroup>,
+        ctx: &AppContext,
+    ) -> Option<String> {
+        FavoriteTabs::of_tab(pane_group.as_ref(ctx), ctx)
+    }
+
+    /// Fork: a starred tab got another name: its favorite (`was`, as it was before) goes by
+    /// that name from now on, so that the tab keeps its star here and on every phone. A tab
+    /// that has no name of its own any more goes by the session it shows; without one its
+    /// favorite stays as it is.
+    pub(crate) fn favorite_goes_by_new_name(
+        &mut self,
+        was: Option<String>,
+        pane_group: &ViewHandle<PaneGroup>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let Some(was) = was else {
+            return;
+        };
+        let now = FavoriteShown::renamed(pane_group.as_ref(ctx), ctx);
+        let Some(now) = now.filter(|now| *now != was) else {
+            return;
+        };
+        FavoriteTabs::handle(ctx).update(ctx, |tabs, ctx| tabs.renamed(was, now, ctx));
+    }
+
     #[cfg(unix)]
     fn note_lead_refusal(&mut self, lead: bool, why: &str, ctx: &mut ViewContext<Self>) {
         let words = crate::workspace::session_places::lead_refusal(lead, why);
@@ -5838,6 +5890,7 @@ impl Workspace {
             ctx.notify();
             return;
         }
+        let favorite = self.favorite_of_tab(&pane_group, ctx);
         pane_group.update(ctx, |pane_group, ctx| {
             if pane_group.display_title(ctx) != title {
                 pane_group.set_title(title, ctx);
@@ -5847,6 +5900,7 @@ impl Workspace {
                 );
             }
         });
+        self.favorite_goes_by_new_name(favorite, &pane_group, ctx);
         ctx.notify();
     }
 
@@ -5987,10 +6041,12 @@ impl Workspace {
     }
 
     pub fn clear_tab_name(&mut self, index: usize, ctx: &mut ViewContext<Self>) {
-        let tab = &self.tabs[index];
-        tab.pane_group.update(ctx, |view, ctx| {
+        let pane_group = self.tabs[index].pane_group.clone();
+        let favorite = self.favorite_of_tab(&pane_group, ctx);
+        pane_group.update(ctx, |view, ctx| {
             view.clear_title(ctx);
         });
+        self.favorite_goes_by_new_name(favorite, &pane_group, ctx);
         send_telemetry_from_ctx!(
             TelemetryEvent::TabRenamed(TabRenameEvent::CustomNameCleared),
             ctx
@@ -6005,10 +6061,13 @@ impl Workspace {
         title: String,
         ctx: &mut ViewContext<Self>,
     ) {
-        let Some(pane_group_view) = self.get_pane_group_view_with_id(locator.pane_group_id) else {
+        let pane_group_view = self.get_pane_group_view_with_id(locator.pane_group_id);
+        let Some(pane_group_view) = pane_group_view.cloned() else {
             log::warn!("Tried to rename pane in a missing pane group");
             return;
         };
+        // Fork: the only pane of a tab has the tab's name.
+        let favorite = self.favorite_of_tab(&pane_group_view, ctx);
         pane_group_view.update(ctx, |pane_group, ctx| {
             let Some(pane) = pane_group.pane_by_id(locator.pane_id) else {
                 log::warn!("Tried to rename a missing pane");
@@ -6019,13 +6078,16 @@ impl Workspace {
             });
             ctx.emit(pane_group::Event::AppStateChanged);
         });
+        self.favorite_goes_by_new_name(favorite, &pane_group_view, ctx);
     }
 
     pub fn clear_pane_name(&mut self, locator: PaneViewLocator, ctx: &mut ViewContext<Self>) {
-        let Some(pane_group_view) = self.get_pane_group_view_with_id(locator.pane_group_id) else {
+        let pane_group_view = self.get_pane_group_view_with_id(locator.pane_group_id);
+        let Some(pane_group_view) = pane_group_view.cloned() else {
             log::warn!("Tried to clear pane name in a missing pane group");
             return;
         };
+        let favorite = self.favorite_of_tab(&pane_group_view, ctx);
         pane_group_view.update(ctx, |pane_group, ctx| {
             let Some(pane) = pane_group.pane_by_id(locator.pane_id) else {
                 log::warn!("Tried to clear a missing pane name");
@@ -6036,6 +6098,7 @@ impl Workspace {
             });
             ctx.emit(pane_group::Event::AppStateChanged);
         });
+        self.favorite_goes_by_new_name(favorite, &pane_group_view, ctx);
         ctx.dispatch_global_action("workspace:save_app", ());
         ctx.notify();
     }
@@ -24465,6 +24528,7 @@ impl TypedActionView for Workspace {
             PinTab(tab_index) => self.pin_tab(*tab_index, ctx),
             UnpinTab(tab_index) => self.unpin_tab(*tab_index, ctx),
             SetSessionLead { locator, lead } => self.set_session_lead(*locator, *lead, ctx),
+            SetTabFavorite { index, favorite } => self.set_tab_favorite(*index, *favorite, ctx),
             PinActiveTab => self.pin_tab(self.active_tab_index, ctx),
             UnpinActiveTab => self.unpin_tab(self.active_tab_index, ctx),
             PinTabGroup(group_id) => self.pin_tab_group(*group_id, ctx),

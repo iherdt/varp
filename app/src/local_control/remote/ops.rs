@@ -68,6 +68,14 @@ const OPERATIONS: &[&str] = &[
     "agent.many.stop",
     "agent.addon",
     "client.note",
+    // The tabs a person has starred, kept by the computer for every client (`favorites`). A
+    // change is told to every connected client with the event `favorites`.
+    "favorites",
+    "favorites.add",
+    "favorites.remove",
+    "favorites.move",
+    "favorites.rename",
+    "favorites.merge",
     "chat.open",
     "chat.close",
     "chat.earlier",

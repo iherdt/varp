@@ -319,12 +319,14 @@ impl Workspace {
             .map(str::trim)
             .filter(|title| !title.is_empty())
             .map(str::to_owned);
-        self.tabs[tab_index]
-            .pane_group
-            .update(ctx, |pane_group, ctx| {
-                pane_group.set_custom_title_only(title, ctx);
-                ctx.notify();
-            });
+        let pane_group = self.tabs[tab_index].pane_group.clone();
+        // Its star goes along, whoever renames the tab.
+        let favorite = self.favorite_of_tab(&pane_group, ctx);
+        pane_group.update(ctx, |pane_group, ctx| {
+            pane_group.set_custom_title_only(title, ctx);
+            ctx.notify();
+        });
+        self.favorite_goes_by_new_name(favorite, &pane_group, ctx);
         ctx.dispatch_global_action("workspace:save_app", ());
         ctx.notify();
         Ok(())

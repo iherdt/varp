@@ -10,6 +10,7 @@ use warpui::{AppContext, ModelContext};
 
 use super::super::LocalControlBridge;
 use super::keeper::memory;
+use crate::pane_group::PaneGroup;
 use crate::tab::TabData;
 use crate::terminal::TerminalView;
 use crate::terminal::model::TerminalModel;
@@ -19,7 +20,9 @@ use crate::workspace::Workspace;
 /// that went by. An id is a number of its own then, and never that of another tab or window after
 /// the app was started again.
 pub(super) fn first_id(now: SystemTime) -> usize {
-    let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let seconds = now
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
     (seconds << 16) as usize
 }
 
@@ -219,6 +222,12 @@ fn still(title: String) -> String {
     }
 }
 
+/// A tab's title as a client is told it (`title`): what the favorites go by for a tab without
+/// a name of its own that shows no session (`workspace::favorites`).
+pub(crate) fn tab_title(pane_group: &PaneGroup, ctx: &AppContext) -> String {
+    still(pane_group.display_title(ctx))
+}
+
 fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> Value {
     let pane_group = tab.pane_group.as_ref(ctx);
     let focused_pane_id = pane_group.focused_pane_id(ctx);
@@ -302,7 +311,7 @@ fn tab_state(tab: &TabData, index: usize, is_active: bool, ctx: &AppContext) -> 
         "id": tab.pane_group.id().to_string(),
         "index": index,
         "active": is_active,
-        "title": still(pane_group.display_title(ctx)),
+        "title": tab_title(pane_group, ctx),
         "custom_title": pane_group.given_name(ctx),
         "color": tab.color().map(|color| color.to_string().to_lowercase()),
         "group": tab.group_id.map(|group_id| group_id.0.to_string()),

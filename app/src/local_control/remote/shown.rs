@@ -166,7 +166,7 @@ pub(crate) struct Place {
     /// The file of the conversation, for an agent that reports itself.
     pub(super) chat: Option<std::path::PathBuf>,
     pub(crate) name: String,
-    pub(super) session: String,
+    pub(crate) session: String,
     /// The folder it runs in.
     pub(crate) cwd: String,
     /// What it is doing, in Claude Code's word. Empty when not known.
