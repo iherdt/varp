@@ -50,6 +50,14 @@ pub(crate) struct Panes {
     free: Vec<memory::Pane>,
 }
 
+impl Panes {
+    /// Whether no terminal runs a program: then none shows a session, and there is nothing to
+    /// look for.
+    pub(crate) fn runs_nothing(&self) -> bool {
+        self.busy.is_empty()
+    }
+}
+
 /// Whether tmux, screen or the like was started in some pane by its own name. Asked often: the
 /// screens are not read for it.
 pub(crate) fn somebody_runs_a_keeper(ctx: &AppContext) -> bool {
@@ -185,12 +193,21 @@ pub(crate) struct Place {
     /// Since when it leads, in milliseconds since 1970, when it was told to and that was not
     /// taken back (`agent::leads`).
     lead: Option<u64>,
+    /// Whether that is remembered of its conversation at all: one of this computer, with an id
+    /// its agent gives it (what `agent.do` with `lead` goes by).
+    marked: bool,
 }
 
 impl Place {
     /// The id of the tab the pane is in, as text.
     pub(crate) fn tab(&self) -> &str {
         &self.tab
+    }
+
+    /// Whether it leads. `None` where that is not remembered of the conversation: the session
+    /// of another machine, or one whose agent gives it no id.
+    pub(crate) fn leads(&self) -> Option<bool> {
+        self.marked.then_some(self.lead.is_some())
     }
 }
 
@@ -313,6 +330,7 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
             Some(Runs::Live(report)) => {
                 let mut place = place(pane.tab, pane.pane, report.listed());
                 place.chat = report.chat();
+                place.marked = report.conversation().is_some();
                 found.push(place);
                 continue;
             }
@@ -350,6 +368,7 @@ pub(crate) fn look(panes: Panes, wanted: Wanted) -> Option<Found> {
             helpers,
             plan,
             lead,
+            marked: !far,
             tab: pane.tab,
             pane: pane.pane,
             agent: ("claude".to_owned(), "Claude Code".to_owned()),
@@ -424,6 +443,7 @@ fn codex_places(panes: Vec<(String, String, codex::Running)>) -> Vec<Place> {
 fn place(tab: String, pane: String, listed: codex::Listed) -> Place {
     Place {
         lead: super::agent::lead_since(&listed.agent.id, &listed.id),
+        marked: true,
         tab,
         pane,
         agent: (listed.agent.id.into_owned(), listed.agent.name.into_owned()),
@@ -502,7 +522,15 @@ mod tests {
     /// so: agents of its own at work, a plan, that it leads.
     #[test]
     fn a_session_says_that_it_leads_and_since_when() {
-        let plain = said(place("1".to_owned(), "2".to_owned(), listed("thread-fern")));
+        let plain = place("1".to_owned(), "2".to_owned(), listed("thread-fern"));
+        assert_eq!(plain.leads(), Some(false));
+        // An agent that gives its conversation no id: nothing is remembered of it.
+        let nameless = Place {
+            marked: false,
+            ..place("1".to_owned(), "3".to_owned(), listed("pid-7"))
+        };
+        assert_eq!(nameless.leads(), None);
+        let plain = said(plain);
         assert_eq!(plain["session"], "thread-fern");
         assert_eq!(plain["agent"], "codex");
         for key in ["lead", "helpers", "plan", "unseen"] {
@@ -514,6 +542,7 @@ mod tests {
             plan: Some(1_800_000_000_500),
             ..place("1".to_owned(), "2".to_owned(), listed("thread-pine"))
         };
+        assert_eq!(leads.leads(), Some(true));
         let told = said(leads);
         assert_eq!(told["lead"], 1_800_000_000_000u64);
         assert_eq!(told["helpers"], 2);

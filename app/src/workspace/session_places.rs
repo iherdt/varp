@@ -4,12 +4,17 @@
 //! The answer is the one the phone app gets (`local_control/remote/shown.rs`).
 //! Finding it means looking at the running processes, and for a tab that is
 //! connected to another machine asking that machine. So it is looked for only
-//! while the panel is set to something that needs it, and off the app's own
-//! thread.
+//! as far as the panel needs it ([`Looks`]), and off the app's own thread.
 //!
 //! A tab that shows no session may carry the name of one that has ended, or
 //! that runs where the tab does not show it. For such a tab the look also
 //! says when that session last did something (`last_active`).
+//!
+//! The same look says what a row marks of a session in every arrangement: how
+//! many agents of its own it has at work, and whether it leads them
+//! (`local_control/remote/agent/leads.rs`). Nothing more is read for that: the
+//! count is the one the phone gets, worked out at most every few seconds for a
+//! session, and who leads is held in memory.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -66,11 +71,46 @@ pub struct SessionPlace {
     pub status: String,
     /// When that last changed.
     pub updated: Option<DateTime<Utc>>,
+    /// How many agents of its own it has at work right now: those it handed a
+    /// part of its work to. 0 when none works, and when that is not known.
+    pub helpers: u32,
+    /// Whether it leads: it was told to hand its work to agents of its own,
+    /// and that was not ended. `None` where the computer remembers no such
+    /// thing of the conversation: a session of another machine, or one whose
+    /// agent gives it no id.
+    pub lead: Option<bool>,
 }
+
+/// What the crown of a session that leads says while the pointer rests on it.
+pub const LEAD_TOOLTIP: &str = "Leads its own agents";
 
 impl SessionPlace {
     pub fn is_working(&self) -> bool {
         self.status == "busy"
+    }
+
+    pub fn leads(&self) -> bool {
+        self.lead == Some(true)
+    }
+
+    /// What the mark for its agents says while the pointer rests on it.
+    /// `None` when none works: then there is no mark.
+    pub fn agents_at_work(&self) -> Option<String> {
+        match self.helpers {
+            0 => None,
+            1 => Some("1 agent at work".to_owned()),
+            more => Some(format!("{more} agents at work")),
+        }
+    }
+
+    /// The entry for it in the menu of its tab: the words, and whether
+    /// choosing it makes the session lead (or ends that). `None` where
+    /// nothing is remembered of the conversation.
+    pub fn lead_entry(&self) -> Option<(&'static str, bool)> {
+        Some(match self.lead? {
+            true => ("Stop Leading", false),
+            false => ("Make It a Lead", true),
+        })
     }
 
     /// The status as a heading: "Working", "Idle", or Claude Code's own word
@@ -89,6 +129,58 @@ impl SessionPlace {
     }
 }
 
+/// What the person is told when a session could not be told to lead
+/// (`lead`), or to lead no longer: `why` is the computer's own short reason
+/// ("the agent is not at its prompt"). A note, not an error: nothing is
+/// broken, and the same entry does it a moment later.
+pub fn lead_refusal(lead: bool, why: &str) -> String {
+    let why = why.trim().trim_end_matches('.');
+    match (lead, why.is_empty()) {
+        (true, true) => "Not made a lead just now.".to_owned(),
+        (true, false) => format!("Not made a lead: {why}."),
+        (false, true) => "It still leads.".to_owned(),
+        (false, false) => format!("It still leads: {why}."),
+    }
+}
+
+/// How far a look goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Looks {
+    /// Nothing is looked for: the tabs are not listed in the panel.
+    Not,
+    /// The panel lists the tabs as the window has them. Only what a row marks
+    /// is looked for (agents at work, a lead), among the sessions of this
+    /// computer, and only while a program runs in some terminal.
+    Marks,
+    /// The panel lists sessions or goes by them: all of it, the sessions of
+    /// other machines and the sessions tabs are named after included.
+    All,
+}
+
+impl Looks {
+    fn of(view: TabsView, uses_vertical_tabs: bool) -> Self {
+        match (uses_vertical_tabs, view.is_default()) {
+            (false, _) => Looks::Not,
+            (true, true) => Looks::Marks,
+            (true, false) => Looks::All,
+        }
+    }
+}
+
+/// What the rows mark of the sessions: for each pane that has something to
+/// mark, how many agents work and whether the session leads. In the order of
+/// the panes' ids.
+#[cfg(any(test, all(feature = "local_fs", unix)))]
+fn marks(places: &HashMap<String, SessionPlace>) -> Vec<(&str, u32, bool)> {
+    let mut marks: Vec<_> = places
+        .iter()
+        .filter(|(_, place)| place.helpers > 0 || place.leads())
+        .map(|(pane, place)| (pane.as_str(), place.helpers, place.leads()))
+        .collect();
+    marks.sort_unstable();
+    marks
+}
+
 /// The sessions the panes of all windows show. Empty while nothing needs them.
 pub struct SessionPlaces {
     /// By the pane's id as text.
@@ -96,10 +188,14 @@ pub struct SessionPlaces {
     /// By the tab's id as text, for a named tab none of whose panes shows a
     /// session: when the session of that name last did something.
     last_active: HashMap<String, DateTime<Utc>>,
-    /// Whether a look has come back since they were last needed.
+    /// Whether a look at everything ([`Looks::All`]) has come back since
+    /// that was last needed.
     known: bool,
     /// Whether a look, or the wait for the next one, is under way.
     looking: bool,
+    /// Which look that is. One begun anew ([`Self::look_now`]) has the next
+    /// number: what comes back for an earlier one is dropped.
+    round: u64,
 }
 
 impl Entity for SessionPlaces {
@@ -117,7 +213,8 @@ impl SessionPlaces {
                     | TabSettingsChangedEvent::VerticalTabsSessionsOnly { .. }
                     | TabSettingsChangedEvent::UseVerticalTabs { .. }
             ) {
-                me.look(ctx);
+                // At once: what is needed has changed.
+                me.look_now(ctx);
             }
         });
         let mut me = Self {
@@ -125,6 +222,7 @@ impl SessionPlaces {
             last_active: HashMap::new(),
             known: false,
             looking: false,
+            round: 0,
         };
         me.look(ctx);
         me
@@ -151,15 +249,34 @@ impl SessionPlaces {
         Self::as_ref(app).last_active.get(&tab.to_string()).copied()
     }
 
+    /// Looks now, whatever is under way: something was done that the rows
+    /// show (a session was told to lead), or what is needed has changed.
+    pub fn look_now(&mut self, ctx: &mut ModelContext<Self>) {
+        // A test says itself what is known (`set_for_test`).
+        if cfg!(test) {
+            return;
+        }
+        self.round += 1;
+        self.looking = false;
+        self.look(ctx);
+    }
+
     fn look(&mut self, ctx: &mut ModelContext<Self>) {
         if self.looking {
             return;
         }
-        if TabsView::current(ctx).is_default() || !*TabSettings::as_ref(ctx).use_vertical_tabs {
-            if self.known {
-                self.known = false;
+        let looks = Looks::of(
+            TabsView::current(ctx),
+            *TabSettings::as_ref(ctx).use_vertical_tabs,
+        );
+        if looks != Looks::All && self.known {
+            self.known = false;
+            self.last_active.clear();
+            ctx.notify();
+        }
+        if looks == Looks::Not {
+            if !self.places.is_empty() {
                 self.places.clear();
-                self.last_active.clear();
                 ctx.notify();
             }
             return;
@@ -169,42 +286,66 @@ impl SessionPlaces {
             use crate::local_control::shown;
 
             self.looking = true;
+            let round = self.round;
             let panes = shown::panes(ctx);
-            let named = shown::named_tabs(ctx);
+            // No program runs in any terminal: no session is shown, and
+            // nothing is looked at.
+            if looks == Looks::Marks && panes.runs_nothing() {
+                self.took(HashMap::new(), looks, ctx);
+                self.look_later(ctx);
+                return;
+            }
+            let all = looks == Looks::All;
+            let named = match all {
+                true => shown::named_tabs(ctx),
+                false => Vec::new(),
+            };
             let wanted = shown::Wanted {
-                far: true,
-                named: true,
+                far: all,
+                named: all,
             };
             ctx.spawn(
                 async move { tokio::task::spawn_blocking(move || shown::look(panes, wanted)).await },
                 move |me, found, ctx| {
-                    if let Ok(Some(found)) = found {
-                        me.last_active = last_active(&named, &found);
-                        me.places = found
-                            .places
-                            .into_iter()
-                            .map(|place| {
-                                let updated = i64::try_from(place.updated)
-                                    .ok()
-                                    .filter(|millis| *millis > 0)
-                                    .and_then(DateTime::from_timestamp_millis);
-                                (
-                                    place.pane,
-                                    SessionPlace {
-                                        folder: place.cwd,
-                                        status: place.status,
-                                        updated,
-                                    },
-                                )
-                            })
-                            .collect();
+                    if me.round != round {
+                        return;
                     }
-                    me.known = true;
-                    // Also when nothing changed: how long ago something was goes on.
-                    ctx.notify();
+                    match found {
+                        Ok(Some(found)) => {
+                            me.last_active = last_active(&named, &found);
+                            let places = found.places.into_iter().map(kept).collect();
+                            me.took(places, looks, ctx);
+                        }
+                        // It could not be told what runs: what was known stands.
+                        _ if all => {
+                            me.known = true;
+                            ctx.notify();
+                        }
+                        _ => {}
+                    }
                     me.look_later(ctx);
                 },
             );
+        }
+    }
+
+    /// Keeps what a look found, and has the panel drawn again where it shows
+    /// something else for it.
+    #[cfg(all(feature = "local_fs", unix))]
+    fn took(
+        &mut self,
+        places: HashMap<String, SessionPlace>,
+        looks: Looks,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        // A panel that lists the tabs as they are shows the marks and nothing
+        // else of a session.
+        let same = looks == Looks::Marks && marks(&self.places) == marks(&places);
+        self.places = places;
+        self.known = looks == Looks::All;
+        // Otherwise also when nothing changed: how long ago something was goes on.
+        if !same {
+            ctx.notify();
         }
     }
 
@@ -215,7 +356,11 @@ impl SessionPlaces {
         } else {
             LOOK_EVERY_IN_BACKGROUND
         };
-        ctx.spawn(Timer::after(wait), |me, _, ctx| {
+        let round = self.round;
+        ctx.spawn(Timer::after(wait), move |me, _, ctx| {
+            if me.round != round {
+                return;
+            }
             me.looking = false;
             me.look(ctx);
         });
@@ -244,8 +389,30 @@ impl SessionPlaces {
             known: false,
             // Never looks by itself.
             looking: true,
+            round: 0,
         }
     }
+}
+
+/// A session as a look found it, in what the panel shows of it: the pane's id
+/// as text, and the session.
+#[cfg(all(feature = "local_fs", unix))]
+fn kept(place: crate::local_control::shown::Place) -> (String, SessionPlace) {
+    let updated = i64::try_from(place.updated)
+        .ok()
+        .filter(|millis| *millis > 0)
+        .and_then(DateTime::from_timestamp_millis);
+    let lead = place.leads();
+    (
+        place.pane,
+        SessionPlace {
+            folder: place.cwd,
+            status: place.status,
+            updated,
+            helpers: place.helpers.unwrap_or(0),
+            lead,
+        },
+    )
 }
 
 /// For every named tab that shows no session: when the session of its name
@@ -263,3 +430,7 @@ fn last_active(
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "session_places_tests.rs"]
+mod tests;
