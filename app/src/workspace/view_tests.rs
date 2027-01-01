@@ -6088,7 +6088,7 @@ fn test_vertical_tabs_arranged_by_session_status() {
 /// session that has agents of its own.
 #[test]
 fn test_a_tabs_menu_makes_its_session_a_lead_or_ends_that() {
-    use crate::workspace::session_places::SessionPlace;
+    use crate::workspace::session_places::{AgentsBadge, SessionPlace};
     use crate::workspace::tab_settings::VerticalTabsArrangement;
 
     let _vertical_tabs_guard = FeatureFlag::VerticalTabs.override_enabled(true);
@@ -6104,34 +6104,40 @@ fn test_a_tabs_menu_makes_its_session_a_lead_or_ends_that() {
         let workspace = mock_workspace(&mut app);
 
         // Tab 0 shows no session. The session of 1 does not lead, that of 2 leads and has three
-        // agents at work, and of the conversation of 3 nothing is remembered.
+        // agents at work, of the conversation of 3 nothing is remembered, and the session of 4
+        // leads while none of its agents works.
         let sessions = workspace.update(&mut app, |workspace, ctx| {
             workspace.vertical_tabs_panel_open = true;
-            for _ in 0..3 {
+            for _ in 0..4 {
                 workspace.add_terminal_tab(false, ctx);
             }
-            [(1, 0, Some(false)), (2, 3, Some(true)), (3, 1, None)]
-                .into_iter()
-                .map(|(index, helpers, lead)| {
-                    let pane_group = workspace.tabs[index].pane_group.clone();
-                    let pane_id = pane_group.as_ref(ctx).focused_pane_id(ctx);
-                    pane_group
-                        .as_ref(ctx)
-                        .terminal_view_from_pane_id(pane_id, ctx)
-                        .expect("a terminal")
-                        .as_ref(ctx)
-                        .model
-                        .lock()
-                        .simulate_long_running_block("claude", "");
-                    let place = SessionPlace {
-                        status: "busy".to_owned(),
-                        helpers,
-                        lead,
-                        ..SessionPlace::default()
-                    };
-                    (pane_id, place)
-                })
-                .collect::<Vec<_>>()
+            [
+                (1, 0, Some(false)),
+                (2, 3, Some(true)),
+                (3, 1, None),
+                (4, 0, Some(true)),
+            ]
+            .into_iter()
+            .map(|(index, helpers, lead)| {
+                let pane_group = workspace.tabs[index].pane_group.clone();
+                let pane_id = pane_group.as_ref(ctx).focused_pane_id(ctx);
+                pane_group
+                    .as_ref(ctx)
+                    .terminal_view_from_pane_id(pane_id, ctx)
+                    .expect("a terminal")
+                    .as_ref(ctx)
+                    .model
+                    .lock()
+                    .simulate_long_running_block("claude", "");
+                let place = SessionPlace {
+                    status: "busy".to_owned(),
+                    helpers,
+                    lead,
+                    ..SessionPlace::default()
+                };
+                (pane_id, place)
+            })
+            .collect::<Vec<_>>()
         });
         app.update(|ctx| {
             SessionPlaces::handle(ctx)
@@ -6143,7 +6149,7 @@ fn test_a_tabs_menu_makes_its_session_a_lead_or_ends_that() {
             let offers = |index: usize| {
                 let items = workspace.tabs[index].menu_items(
                     index,
-                    4,
+                    5,
                     &workspace.tab_groups,
                     false,
                     true,
@@ -6162,6 +6168,22 @@ fn test_a_tabs_menu_makes_its_session_a_lead_or_ends_that() {
             assert_eq!(offers(1), (true, false));
             assert_eq!(offers(2), (false, true));
             assert_eq!(offers(3), (false, false));
+            assert_eq!(offers(4), (false, true));
+            // What the rows are drawn from: a lime badge with the number for the lead whose
+            // agents work, the lime badge alone for the other lead, an orange one for the
+            // session that only has an agent at work, and none for the rest.
+            let badge = |index: usize| {
+                let pane_id = workspace.tabs[index]
+                    .pane_group
+                    .as_ref(ctx)
+                    .focused_pane_id(ctx);
+                SessionPlaces::of(pane_id, ctx).and_then(|place| place.agents_badge())
+            };
+            assert_eq!(badge(0), None);
+            assert_eq!(badge(1), None);
+            assert_eq!(badge(2), Some(AgentsBadge::Lead(3)));
+            assert_eq!(badge(3), Some(AgentsBadge::AtWork(1)));
+            assert_eq!(badge(4), Some(AgentsBadge::Lead(0)));
             // The rows with their marks, as the window has its tabs.
             workspace.render(ctx);
         });

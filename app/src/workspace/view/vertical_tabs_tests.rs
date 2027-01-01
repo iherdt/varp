@@ -2,16 +2,18 @@ use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::path::PathBuf;
 
+use pathfinder_color::ColorU;
 use pathfinder_geometry::rect::RectF;
 use pathfinder_geometry::vector::Vector2F;
 use warpui::EntityId;
 use warpui::elements::PositionedElementOffsetBounds;
 
 use super::{
-    AgentTabTextPreference, SummaryPaneKind, SummaryPaneKindIcons, TerminalAgentText,
-    TerminalPrimaryLineData, TerminalPrimaryLineFont, VerticalTabsDetailTarget,
-    VerticalTabsDetailTargetKind, VerticalTabsSummaryBranchEntry, VerticalTabsSummaryData,
-    VerticalTabsSummaryPrimaryLabel, branch_label_display, coalesce_summary_branch_entries,
+    AGENTS_AT_WORK_COLOR, AgentTabTextPreference, AgentsBadgeLook, LEAD_BADGE_COLOR,
+    SummaryPaneKind, SummaryPaneKindIcons, TerminalAgentText, TerminalPrimaryLineData,
+    TerminalPrimaryLineFont, VerticalTabsDetailTarget, VerticalTabsDetailTargetKind,
+    VerticalTabsSummaryBranchEntry, VerticalTabsSummaryData, VerticalTabsSummaryPrimaryLabel,
+    agents_badge_look, branch_label_display, coalesce_summary_branch_entries,
     code_detail_kind_label, compact_branch_subtitle_display, detail_sidecar_width_and_bounds,
     detail_target_for_hovered_row, group_display_name, group_name_highlight_indices,
     matched_group_ids, merge_group_name_matches, non_terminal_search_text_fragments,
@@ -32,6 +34,7 @@ use crate::pane_group::{PaneId, TerminalPaneId};
 use crate::safe_triangle::SafeTriangle;
 use crate::tab::{ShortcutModifierKind, reveals_shortcut_hints};
 use crate::terminal::CLIAgent;
+use crate::workspace::session_places::SessionPlace;
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
 use crate::workspace::tab_settings::VerticalTabsDisplayGranularity;
 
@@ -1477,4 +1480,78 @@ fn group_name_highlights_match_untitled_fallback() {
         group_name_highlight_indices(&group_display_name(&tab_group(None)), "group"),
         vec![4, 5, 6, 7, 8]
     );
+}
+
+/// Fork: the badge of a row for the agents a session has of its own, as it is drawn for a
+/// session that leads and for one that only has agents at work.
+fn agents_badge_of(helpers: u32, lead: Option<bool>) -> Option<AgentsBadgeLook> {
+    SessionPlace {
+        status: "busy".to_owned(),
+        helpers,
+        lead,
+        ..SessionPlace::default()
+    }
+    .agents_badge()
+    .map(agents_badge_look)
+}
+
+#[test]
+fn a_lead_with_agents_at_work_has_a_lime_badge_with_their_number() {
+    let lime = ColorU::from_u32(0xC6FF4DFF);
+    assert_eq!(ColorU::from_u32(LEAD_BADGE_COLOR), lime);
+    let fern = agents_badge_of(3, Some(true)).expect("the badge of a lead");
+    assert_eq!(fern.color, lime);
+    assert_eq!(fern.color.a, 255);
+    assert_eq!(fern.number, Some(3));
+    // The capsule behind them is a faint tint of the same lime.
+    assert_eq!(
+        (fern.tint.r, fern.tint.g, fern.tint.b),
+        (lime.r, lime.g, lime.b)
+    );
+    assert!(fern.tint.a < 64);
+    assert_eq!(
+        agents_badge_of(1, Some(true)).map(|badge| (badge.color, badge.number)),
+        Some((lime, Some(1)))
+    );
+}
+
+#[test]
+fn a_lead_with_no_agent_at_work_has_a_dimmed_lime_badge_without_a_number() {
+    let lime = ColorU::from_u32(LEAD_BADGE_COLOR);
+    let pine = agents_badge_of(0, Some(true)).expect("a lead always has its badge");
+    assert_eq!(pine.number, None);
+    // The same lime, at 55 to 60 percent of it.
+    assert_eq!(
+        (pine.color.r, pine.color.g, pine.color.b),
+        (lime.r, lime.g, lime.b)
+    );
+    let kept = f32::from(pine.color.a) / 255.;
+    assert!((0.55..=0.60).contains(&kept), "kept {kept}");
+    // Its capsule is fainter than that of a lead whose agents work.
+    let fern = agents_badge_of(3, Some(true)).expect("the badge of a lead");
+    assert!(pine.tint.a < fern.tint.a);
+    assert!(pine.tint.a > 0);
+}
+
+#[test]
+fn a_session_that_does_not_lead_has_an_orange_badge_for_its_agents_at_work() {
+    let orange = ColorU::from_u32(0xFF9F0AFF);
+    assert_eq!(ColorU::from_u32(AGENTS_AT_WORK_COLOR), orange);
+    for lead in [Some(false), None] {
+        let maple = agents_badge_of(2, lead).expect("the badge for agents at work");
+        assert_eq!(maple.color, orange);
+        assert_eq!(maple.number, Some(2));
+        assert_eq!(
+            (maple.tint.r, maple.tint.g, maple.tint.b),
+            (orange.r, orange.g, orange.b)
+        );
+        // As strongly tinted as the capsule of a lead whose agents work.
+        assert_eq!(
+            Some(maple.tint.a),
+            agents_badge_of(2, Some(true)).map(|badge| badge.tint.a)
+        );
+        // No agent at work: no badge.
+        assert_eq!(agents_badge_of(0, lead), None);
+    }
+    assert_ne!(orange, ColorU::from_u32(LEAD_BADGE_COLOR));
 }

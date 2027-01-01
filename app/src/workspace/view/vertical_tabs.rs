@@ -77,7 +77,7 @@ use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
 use crate::workspace::cross_window_tab_drag::CrossWindowTabDrag;
 use crate::workspace::favorites::{FAVORITE_TOOLTIP, FavoriteTabs, tab_pane};
 use crate::workspace::hoa_onboarding::HoaOnboardingStep;
-use crate::workspace::session_places::{LEAD_TOOLTIP, SessionPlace, SessionPlaces, TabsView};
+use crate::workspace::session_places::{AgentsBadge, SessionPlace, SessionPlaces, TabsView};
 use crate::workspace::sync_inputs::SyncedInputState;
 use crate::workspace::tab_group::{TabGroup, TabGroupId};
 use crate::workspace::tab_settings::{
@@ -597,9 +597,9 @@ fn render_pane_row_element(
 struct PaneRowBadgeMouseStates {
     diff_stats: MouseStateHandle,
     pull_request: MouseStateHandle,
-    /// Fork: the marks of a session that has agents of its own (`render_agent_marks`).
-    agents_at_work: MouseStateHandle,
-    lead: MouseStateHandle,
+    /// Fork: the badge of a session that leads, or has agents of its own at work
+    /// (`render_agent_marks`).
+    agents: MouseStateHandle,
     /// Fork: the star of a tab that is a favorite.
     favorite: MouseStateHandle,
 }
@@ -2485,30 +2485,55 @@ fn working_color(theme: &WarpTheme) -> ColorU {
     theme.ansi_fg_magenta()
 }
 
-/// The orange of the badge for a session's agents at work, as the phone has it: the same on
-/// every theme.
+/// The orange of the badge for the agents at work of a session that does not lead, as the
+/// phone has it: the same on every theme.
 const AGENTS_AT_WORK_COLOR: u32 = 0xFF9F0AFF;
-/// How strongly the capsule of that badge is tinted with it, in percent.
-const AGENTS_AT_WORK_TINT: Opacity = 16;
+/// The brand's lime, for the badge of a session that leads: the same on every theme.
+const LEAD_BADGE_COLOR: u32 = 0xC6FF4DFF;
+/// How much of its colour the badge of a lead keeps while none of its agents works, in
+/// percent.
+const LEAD_BADGE_AT_REST: Opacity = 58;
+/// How strongly the capsule of the badge is tinted with the badge's colour, in percent.
+const AGENTS_BADGE_TINT: Opacity = 16;
 /// What a pinned row leaves free at its right for the pin in that corner.
 const ROOM_FOR_PIN: f32 = 12.;
 
-/// The brand's lime, for the crown of a session that leads.
-const LEAD_MARK_COLOR: u32 = 0xC6FF4DFF;
-const LEAD_MARK_SIZE: f32 = 12.;
-const AGENTS_AT_WORK_ICON_SIZE: f32 = 10.;
+const AGENTS_BADGE_ICON_SIZE: f32 = 10.;
 const FAVORITE_MARK_SIZE: f32 = 14.;
+
+/// How the badge for a session's agents is drawn (`AgentsBadge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AgentsBadgeLook {
+    /// The colour of the people glyph and the number: lime for a session that leads, dimmed
+    /// while none of its agents works, and orange for one that only has agents at work.
+    color: ColorU,
+    /// The colour of the capsule behind them.
+    tint: ColorU,
+    /// The number after the glyph. None for a lead none of whose agents works.
+    number: Option<u32>,
+}
+
+fn agents_badge_look(badge: AgentsBadge) -> AgentsBadgeLook {
+    let number = badge.number();
+    let color = match (badge.leads(), number) {
+        (true, Some(_)) => ColorU::from_u32(LEAD_BADGE_COLOR),
+        (true, None) => coloru_with_opacity(ColorU::from_u32(LEAD_BADGE_COLOR), LEAD_BADGE_AT_REST),
+        (false, _) => ColorU::from_u32(AGENTS_AT_WORK_COLOR),
+    };
+    AgentsBadgeLook {
+        color,
+        tint: coloru_with_opacity(color, AGENTS_BADGE_TINT),
+        number,
+    }
+}
 
 /// What a row says of the agents a session has of its own (`SessionPlaces`): that the session
 /// leads them, and how many are at work. And of its tab: that it is a favorite.
 #[derive(Default)]
 struct AgentMarks {
-    /// A crown, directly after the row's name.
-    lead: Option<Box<dyn Element>>,
-    /// Where the name has several lines the crown stands with the marks at the right instead.
-    lead_at_end: bool,
-    /// The count, with the marks at the right, before the session's own.
-    agents_at_work: Option<Box<dyn Element>>,
+    /// The badge, with the marks at the right, before the session's own: a people glyph and
+    /// the count of the agents at work.
+    agents: Option<Box<dyn Element>>,
     /// The star of a tab that is a favorite, the last mark of the row: it stands beside the
     /// pin, in the pin's colour, and keeps clear of it by itself.
     favorite: Option<Box<dyn Element>>,
@@ -2569,24 +2594,13 @@ fn render_agent_marks(props: &PaneProps<'_>, app: &AppContext) -> AgentMarks {
     let Some(place) = place else {
         return of_tab;
     };
-    let lead = place.leads().then(|| {
-        render_mark_with_tooltip(
-            ConstrainedBox::new(
-                WarpIcon::Crown
-                    .to_warpui_icon(ColorU::from_u32(LEAD_MARK_COLOR).into())
-                    .finish(),
-            )
-            .with_width(LEAD_MARK_SIZE)
-            .with_height(LEAD_MARK_SIZE)
-            .finish(),
-            LEAD_TOOLTIP.to_owned(),
-            props.badge_mouse_states.lead.clone(),
-            appearance,
-        )
-    });
-    let agents_at_work = place.agents_at_work().map(|words| {
-        let color = ColorU::from_u32(AGENTS_AT_WORK_COLOR);
-        let count = Flex::row()
+    let agents = place.agents_badge().map(|badge| {
+        let AgentsBadgeLook {
+            color,
+            tint,
+            number,
+        } = agents_badge_look(badge);
+        let mut count = Flex::row()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
             .with_spacing(2.)
@@ -2596,39 +2610,32 @@ fn render_agent_marks(props: &PaneProps<'_>, app: &AppContext) -> AgentMarks {
                         .to_warpui_icon(ThemeFill::Solid(color))
                         .finish(),
                 )
-                .with_width(AGENTS_AT_WORK_ICON_SIZE)
-                .with_height(AGENTS_AT_WORK_ICON_SIZE)
+                .with_width(AGENTS_BADGE_ICON_SIZE)
+                .with_height(AGENTS_BADGE_ICON_SIZE)
                 .finish(),
-            )
-            .with_child(
-                Text::new_inline(place.helpers.to_string(), appearance.ui_font_family(), 10.)
+            );
+        if let Some(number) = number {
+            count.add_child(
+                Text::new_inline(number.to_string(), appearance.ui_font_family(), 10.)
                     .with_color(color)
                     .with_style(Properties::default().weight(Weight::Semibold))
                     .finish(),
-            )
-            .finish();
-        // A small capsule, tinted with the same orange.
-        let badge = Container::new(count)
+            );
+        }
+        // A small capsule, tinted with the badge's own colour.
+        let capsule = Container::new(count.finish())
             .with_padding(Padding::uniform(2.).with_left(6.).with_right(6.))
-            .with_background(ThemeFill::Solid(coloru_with_opacity(
-                color,
-                AGENTS_AT_WORK_TINT,
-            )))
+            .with_background(ThemeFill::Solid(tint))
             .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
             .finish();
         render_mark_with_tooltip(
-            badge,
-            words,
-            props.badge_mouse_states.agents_at_work.clone(),
+            capsule,
+            badge.words(),
+            props.badge_mouse_states.agents.clone(),
             appearance,
         )
     });
-    AgentMarks {
-        lead,
-        lead_at_end: false,
-        agents_at_work,
-        ..of_tab
-    }
+    AgentMarks { agents, ..of_tab }
 }
 
 /// A small mark that says what it is while the pointer rests on it.
@@ -4172,9 +4179,9 @@ fn render_shortcut_hint(label: &str, appearance: &Appearance) -> Box<dyn Element
 /// icon followed by the unread-activity dot — pinned to the right edge. Returns
 /// `title` untouched when the row has no indicator to show.
 ///
-/// Fork: a session that leads has its crown directly after the title, and one with agents
-/// of its own at work their count among the indicators, before the session's mark. The star
-/// of a tab that is a favorite is the last of them, beside the pin.
+/// Fork: a session that leads, or has agents of its own at work, has its badge among the
+/// indicators, before the session's mark. The star of a tab that is a favorite is the last of
+/// them, beside the pin.
 fn render_row_title_line(
     title: Box<dyn Element>,
     shows_synced_inputs: bool,
@@ -4185,40 +4192,21 @@ fn render_row_title_line(
     theme: &WarpTheme,
 ) -> Box<dyn Element> {
     let AgentMarks {
-        lead,
-        lead_at_end,
-        agents_at_work,
+        agents,
         favorite,
         room_for_pin,
     } = agent_marks;
-    let (lead_after_title, lead_at_end) = match lead_at_end {
-        true => (None, lead),
-        false => (lead, None),
+    let agents = match agents {
+        Some(agents) if session_mark.is_none() && room_for_pin > 0. => Some(
+            Container::new(agents)
+                .with_margin_right(room_for_pin)
+                .finish(),
+        ),
+        agents => agents,
     };
-    let title = match lead_after_title {
-        // The title gives way, the crown does not: it stays in sight beside a long name.
-        Some(lead) => Flex::row()
-            .with_main_axis_size(MainAxisSize::Min)
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_spacing(4.)
-            .with_child(Shrinkable::new(1., title).finish())
-            .with_child(lead)
-            .finish(),
-        None => title,
-    };
-    let mut agent_marks: Vec<_> = lead_at_end.into_iter().chain(agents_at_work).collect();
-    if session_mark.is_none() && room_for_pin > 0. {
-        if let Some(last) = agent_marks.pop() {
-            agent_marks.push(
-                Container::new(last)
-                    .with_margin_right(room_for_pin)
-                    .finish(),
-            );
-        }
-    }
     if !shows_synced_inputs
         && !shows_activity_indicator
-        && agent_marks.is_empty()
+        && agents.is_none()
         && session_mark.is_none()
         && favorite.is_none()
         && shortcut_hint.is_none()
@@ -4236,8 +4224,8 @@ fn render_row_title_line(
     if shows_activity_indicator {
         indicators.add_child(render_title_indicator(theme));
     }
-    for mark in agent_marks {
-        indicators.add_child(mark);
+    if let Some(badge) = agents {
+        indicators.add_child(badge);
     }
     if let Some(mark) = session_mark {
         indicators.add_child(mark);
@@ -5704,8 +5692,6 @@ fn render_summary_tab_item(
     let mut title_region = Flex::column()
         .with_main_axis_size(MainAxisSize::Min)
         .with_cross_axis_alignment(CrossAxisAlignment::Start);
-    // Fork: how many lines the title has (`AgentMarks::lead_at_end`).
-    let mut title_lines = 1;
     match render_title_override(
         &props,
         12.,
@@ -5753,7 +5739,6 @@ fn render_summary_tab_item(
                     summary.primary_labels.len(),
                     MAX_VISIBLE_PRIMARY_LABELS,
                 );
-                title_lines = visible_labels.len() + usize::from(hidden_label_count > 0);
                 if hidden_label_count > 0 {
                     title_region.add_child(
                         Container::new(render_summary_overflow_line(
@@ -5768,13 +5753,11 @@ fn render_summary_tab_item(
             }
         }
     }
-    let mut agent_marks = render_agent_marks(&props, app);
-    agent_marks.lead_at_end = title_lines > 1;
     text_col.add_child(render_row_title_line(
         title_region.finish(),
         row_shows_synced_inputs_indicator(&props, app),
         summary.has_unread_activity,
-        agent_marks,
+        render_agent_marks(&props, app),
         render_session_mark(&props, app),
         shortcut_hint_label(&props, app).map(|label| render_shortcut_hint(&label, appearance)),
         theme,
