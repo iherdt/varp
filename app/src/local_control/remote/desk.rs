@@ -47,12 +47,12 @@ struct Agent {
 }
 
 impl Agent {
-    /// Its line in the menu: its name, and how many agents of its own work for it.
+    /// Its line in the menu: its name, and how many threads (agents of its own) work for it.
     fn line(&self) -> String {
         match self.helpers {
             0 => self.name.clone(),
-            1 => format!("{} \u{00B7} 1 agent", self.name),
-            more => format!("{} \u{00B7} {more} agents", self.name),
+            1 => format!("{} \u{00B7} 1 thread", self.name),
+            more => format!("{} \u{00B7} {more} threads", self.name),
         }
     }
 }
@@ -463,7 +463,7 @@ mod tests {
         let lines: Vec<String> = all.iter().map(Agent::line).collect();
         assert_eq!(
             lines,
-            ["MAPLE", "FERN \u{00B7} 3 agents", "PINE \u{00B7} 1 agent"]
+            ["MAPLE", "FERN \u{00B7} 3 threads", "PINE \u{00B7} 1 thread"]
         );
         assert_eq!(title(&all), "2 \u{2022}1");
     }

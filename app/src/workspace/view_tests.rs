@@ -6145,7 +6145,7 @@ fn test_a_tabs_menu_makes_its_session_a_lead_or_ends_that() {
         });
 
         workspace.read(&app, |workspace, ctx| {
-            // Whether the menu of a tab has "Make It a Lead", and whether "Stop Leading".
+            // Whether the menu of a tab has "Make It a Project", and whether "Remove from Projects".
             let offers = |index: usize| {
                 let items = workspace.tabs[index].menu_items(
                     index,
@@ -6162,7 +6162,7 @@ fn test_a_tabs_menu_makes_its_session_a_lead_or_ends_that() {
                         .iter()
                         .any(|item| item.is_approximately_same_item_as(&wanted))
                 };
-                (has("Make It a Lead"), has("Stop Leading"))
+                (has("Make It a Project"), has("Remove from Projects"))
             };
             assert_eq!(offers(0), (false, false));
             assert_eq!(offers(1), (true, false));

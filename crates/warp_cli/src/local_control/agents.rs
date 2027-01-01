@@ -48,12 +48,12 @@ pub enum AgentCommand {
         wait: u64,
     },
 
-    /// Make a session lead an area of work: Varp tells it to hand the parts to agents of its own
-    /// and to come back only with what is done and what it needs. Varp remembers that it leads.
+    /// Make a session a project: Varp tells it to lead an area of work, to hand the parts to
+    /// threads (agents of its own) and to come back only with what is done and what it needs.
     Lead {
         /// The session's name, as `agent list` shows it.
         name: String,
-        /// End it: Varp tells the session that it no longer leads.
+        /// End it: Varp tells the session to do its work itself again.
         #[arg(long)]
         stop: bool,
         /// Try again for this many seconds while the session cannot take a message.
@@ -67,7 +67,8 @@ pub enum AgentCommand {
         name: String,
     },
 
-    /// List the agents a session started for itself: those at work, then those that are done.
+    /// List the threads of a session, the agents it started for itself: those at work, then those
+    /// that are done.
     Threads {
         /// The session's name, as `agent list` shows it.
         name: String,
@@ -629,10 +630,10 @@ fn start(name: &str, with: &str) -> Result<Value, ControlError> {
 /// `sent`: the answer of [`ask`].
 fn lead_words(name: &str, stop: bool, sent: &Value) -> String {
     match (stop, sent["new"] == false, sent["was"] == false) {
-        (false, true, _) => format!("{name} leads already."),
-        (false, false, _) => format!("{name} leads now."),
-        (true, _, true) => format!("{name} does not lead."),
-        (true, _, false) => format!("{name} no longer leads."),
+        (false, true, _) => format!("{name} is a project already."),
+        (false, false, _) => format!("{name} is a project now."),
+        (true, _, true) => format!("{name} is not a project."),
+        (true, _, false) => format!("{name} is no longer a project."),
     }
 }
 
@@ -658,13 +659,13 @@ fn list_lines(all: &[Shown]) -> Vec<String> {
             doing => doing.to_owned(),
         };
         if shown.lead.is_some() {
-            doing.push_str(", leads");
+            doing.push_str(", project");
         }
         if shown.helpers > 0 {
             let agents = if shown.helpers == 1 {
-                "agent"
+                "thread"
             } else {
-                "agents"
+                "threads"
             };
             doing.push_str(&format!(", {} {agents} working", shown.helpers));
         }
@@ -870,9 +871,9 @@ mod tests {
         assert_eq!(
             list_lines(&all),
             [
-                "FERN    claude    working, 3 agents working  [Garden]",
+                "FERN    claude    working, 3 threads working  [Garden]",
                 "claude  codex     idle",
-                "Pine    claude    waiting for an answer, leads  [Garden]",
+                "Pine    claude    waiting for an answer, project  [Garden]",
             ]
         );
         // And for a script: since when, or nothing.
@@ -884,17 +885,26 @@ mod tests {
     fn what_came_of_lead_in_a_sentence() {
         let new = json!({ "sent": true, "to": "FERN", "lead": 5, "new": true });
         let already = json!({ "sent": false, "to": "FERN", "lead": 5, "new": false });
-        assert_eq!(lead_words("FERN", false, &new), "FERN leads now.");
-        assert_eq!(lead_words("FERN", false, &already), "FERN leads already.");
+        assert_eq!(lead_words("FERN", false, &new), "FERN is a project now.");
+        assert_eq!(
+            lead_words("FERN", false, &already),
+            "FERN is a project already."
+        );
         let ended = json!({ "sent": true, "to": "FERN", "was": true });
         let never = json!({ "sent": false, "to": "FERN", "was": false });
-        assert_eq!(lead_words("FERN", true, &ended), "FERN no longer leads.");
-        assert_eq!(lead_words("FERN", true, &never), "FERN does not lead.");
+        assert_eq!(
+            lead_words("FERN", true, &ended),
+            "FERN is no longer a project."
+        );
+        assert_eq!(lead_words("FERN", true, &never), "FERN is not a project.");
         // A Varp that keeps no mark for this session (it runs on another computer) says
         // nothing of it: the words were said.
         let plain = json!({ "sent": true, "to": "FERN" });
-        assert_eq!(lead_words("FERN", false, &plain), "FERN leads now.");
-        assert_eq!(lead_words("FERN", true, &plain), "FERN no longer leads.");
+        assert_eq!(lead_words("FERN", false, &plain), "FERN is a project now.");
+        assert_eq!(
+            lead_words("FERN", true, &plain),
+            "FERN is no longer a project."
+        );
     }
 
     #[test]

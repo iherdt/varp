@@ -50,16 +50,16 @@ fn the_badge_says_that_a_session_leads_and_how_many_agents_work() {
     // A lead with agents at work, with one, and with none.
     assert_eq!(
         words(3, Some(true)).as_deref(),
-        Some("Leads · 3 agents at work")
+        Some("Project · 3 threads at work")
     );
     assert_eq!(
         words(1, Some(true)).as_deref(),
-        Some("Leads · 1 agent at work")
+        Some("Project · 1 thread at work")
     );
-    assert_eq!(words(0, Some(true)).as_deref(), Some("Leads"));
+    assert_eq!(words(0, Some(true)).as_deref(), Some("Project"));
     // A session that does not lead.
-    assert_eq!(words(3, Some(false)).as_deref(), Some("3 agents at work"));
-    assert_eq!(words(1, None).as_deref(), Some("1 agent at work"));
+    assert_eq!(words(3, Some(false)).as_deref(), Some("3 threads at work"));
+    assert_eq!(words(1, None).as_deref(), Some("1 thread at work"));
     assert_eq!(words(0, Some(false)), None);
 }
 
@@ -67,11 +67,11 @@ fn the_badge_says_that_a_session_leads_and_how_many_agents_work() {
 fn the_menu_of_a_tab_offers_to_make_a_lead_or_to_end_it() {
     assert_eq!(
         session(0, Some(false)).lead_entry(),
-        Some(("Make It a Lead", true))
+        Some(("Make It a Project", true))
     );
     assert_eq!(
         session(2, Some(true)).lead_entry(),
-        Some(("Stop Leading", false))
+        Some(("Remove from Projects", false))
     );
     // Nothing is remembered of the conversation: a session of another machine, or one
     // whose agent gives it no id. The menu has no entry, and the session does not lead.
@@ -85,22 +85,22 @@ fn the_menu_of_a_tab_offers_to_make_a_lead_or_to_end_it() {
 fn a_refusal_is_said_as_a_note_with_its_reason() {
     assert_eq!(
         lead_refusal(true, "the agent is not at its prompt"),
-        "Not made a lead: the agent is not at its prompt."
+        "Not made a project: the agent is not at its prompt."
     );
     assert_eq!(
         lead_refusal(
             false,
             "there is a message in the agent's input box that was not sent"
         ),
-        "It still leads: there is a message in the agent's input box that was not sent."
+        "It is still a project: there is a message in the agent's input box that was not sent."
     );
     // A reason that ends in a full stop gets no second one, and none is no reason.
     assert_eq!(
         lead_refusal(true, "the tab is gone. "),
-        "Not made a lead: the tab is gone."
+        "Not made a project: the tab is gone."
     );
-    assert_eq!(lead_refusal(true, ""), "Not made a lead just now.");
-    assert_eq!(lead_refusal(false, " "), "It still leads.");
+    assert_eq!(lead_refusal(true, ""), "Not made a project just now.");
+    assert_eq!(lead_refusal(false, " "), "It is still a project.");
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn what_is_kept_for_a_pane_is_what_its_row_shows() {
             assert_eq!(kept.helpers, 3);
             assert!(kept.leads());
             assert_eq!(kept.agents_badge(), Some(AgentsBadge::Lead(3)));
-            assert_eq!(kept.lead_entry(), Some(("Stop Leading", false)));
+            assert_eq!(kept.lead_entry(), Some(("Remove from Projects", false)));
         });
 
         // A test says what is known: nothing is looked for behind its back.
