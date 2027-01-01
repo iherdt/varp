@@ -14,17 +14,53 @@ fn session(helpers: u32, lead: Option<bool>) -> SessionPlace {
 }
 
 #[test]
-fn the_mark_for_agents_says_how_many_work() {
-    assert_eq!(session(0, Some(true)).agents_at_work(), None);
+fn a_lead_always_has_its_badge_and_another_session_one_for_agents_at_work() {
+    // A session that leads: with the number of its agents at work, and without a number
+    // while none works.
+    let fern = session(3, Some(true)).agents_badge();
+    assert_eq!(fern, Some(AgentsBadge::Lead(3)));
+    assert_eq!(fern.map(AgentsBadge::leads), Some(true));
+    assert_eq!(fern.and_then(AgentsBadge::number), Some(3));
+    let pine = session(0, Some(true)).agents_badge();
+    assert_eq!(pine, Some(AgentsBadge::Lead(0)));
+    assert_eq!(pine.map(AgentsBadge::leads), Some(true));
+    assert_eq!(pine.and_then(AgentsBadge::number), None);
+
+    // A session that does not lead, or of which no such thing is remembered: only while
+    // agents work, with their number.
+    let maple = session(2, Some(false)).agents_badge();
+    assert_eq!(maple, Some(AgentsBadge::AtWork(2)));
+    assert_eq!(maple.map(AgentsBadge::leads), Some(false));
+    assert_eq!(maple.and_then(AgentsBadge::number), Some(2));
     assert_eq!(
-        session(1, None).agents_at_work().as_deref(),
-        Some("1 agent at work")
+        session(1, None).agents_badge(),
+        Some(AgentsBadge::AtWork(1))
+    );
+    assert_eq!(session(0, Some(false)).agents_badge(), None);
+    assert_eq!(session(0, None).agents_badge(), None);
+}
+
+#[test]
+fn the_badge_says_that_a_session_leads_and_how_many_agents_work() {
+    let words = |helpers, lead| {
+        session(helpers, lead)
+            .agents_badge()
+            .map(AgentsBadge::words)
+    };
+    // A lead with agents at work, with one, and with none.
+    assert_eq!(
+        words(3, Some(true)).as_deref(),
+        Some("Leads · 3 agents at work")
     );
     assert_eq!(
-        session(3, Some(false)).agents_at_work().as_deref(),
-        Some("3 agents at work")
+        words(1, Some(true)).as_deref(),
+        Some("Leads · 1 agent at work")
     );
-    assert_eq!(LEAD_TOOLTIP, "Leads its own agents");
+    assert_eq!(words(0, Some(true)).as_deref(), Some("Leads"));
+    // A session that does not lead.
+    assert_eq!(words(3, Some(false)).as_deref(), Some("3 agents at work"));
+    assert_eq!(words(1, None).as_deref(), Some("1 agent at work"));
+    assert_eq!(words(0, Some(false)), None);
 }
 
 #[test]
@@ -38,7 +74,7 @@ fn the_menu_of_a_tab_offers_to_make_a_lead_or_to_end_it() {
         Some(("Stop Leading", false))
     );
     // Nothing is remembered of the conversation: a session of another machine, or one
-    // whose agent gives it no id. The menu has no entry, and the row no crown.
+    // whose agent gives it no id. The menu has no entry, and the session does not lead.
     assert_eq!(session(2, None).lead_entry(), None);
     assert!(!session(2, None).leads());
     assert!(!session(0, Some(false)).leads());
@@ -193,7 +229,7 @@ fn what_is_kept_for_a_pane_is_what_its_row_shows() {
             let kept = SessionPlaces::of(fern, ctx).expect("the session of the pane");
             assert_eq!(kept.helpers, 3);
             assert!(kept.leads());
-            assert_eq!(kept.agents_at_work().as_deref(), Some("3 agents at work"));
+            assert_eq!(kept.agents_badge(), Some(AgentsBadge::Lead(3)));
             assert_eq!(kept.lead_entry(), Some(("Stop Leading", false)));
         });
 

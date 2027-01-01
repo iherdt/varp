@@ -87,8 +87,43 @@ pub struct SessionPlace {
     pub lead: Option<bool>,
 }
 
-/// What the crown of a session that leads says while the pointer rests on it.
-pub const LEAD_TOOLTIP: &str = "Leads its own agents";
+/// The badge a row has for the agents a session has of its own: whether the session leads
+/// them, and how many are at work. A session that neither leads nor has an agent at work has
+/// none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentsBadge {
+    /// The session leads, with this many agents at work. The badge is there at 0 too: a
+    /// lead is always marked.
+    Lead(u32),
+    /// The session does not lead and has this many agents at work: never 0.
+    AtWork(u32),
+}
+
+impl AgentsBadge {
+    pub fn leads(self) -> bool {
+        matches!(self, AgentsBadge::Lead(_))
+    }
+
+    /// The number it shows: how many agents are at work. `None` at none, as for a lead none
+    /// of whose agents works: its glyph stands alone.
+    pub fn number(self) -> Option<u32> {
+        let (AgentsBadge::Lead(at_work) | AgentsBadge::AtWork(at_work)) = self;
+        (at_work > 0).then_some(at_work)
+    }
+
+    /// What it says while the pointer rests on it.
+    pub fn words(self) -> String {
+        let at_work = self.number().map(|at_work| match at_work {
+            1 => "1 agent at work".to_owned(),
+            more => format!("{more} agents at work"),
+        });
+        match (self.leads(), at_work) {
+            (true, Some(at_work)) => format!("Leads · {at_work}"),
+            (true, None) => "Leads".to_owned(),
+            (false, at_work) => at_work.unwrap_or_default(),
+        }
+    }
+}
 
 impl SessionPlace {
     pub fn is_working(&self) -> bool {
@@ -99,13 +134,13 @@ impl SessionPlace {
         self.lead == Some(true)
     }
 
-    /// What the mark for its agents says while the pointer rests on it.
-    /// `None` when none works: then there is no mark.
-    pub fn agents_at_work(&self) -> Option<String> {
-        match self.helpers {
-            0 => None,
-            1 => Some("1 agent at work".to_owned()),
-            more => Some(format!("{more} agents at work")),
+    /// The badge of its row for the agents it has of its own. `None` when it does not lead
+    /// and none works: then the row has no badge.
+    pub fn agents_badge(&self) -> Option<AgentsBadge> {
+        match (self.leads(), self.helpers) {
+            (true, at_work) => Some(AgentsBadge::Lead(at_work)),
+            (false, 0) => None,
+            (false, at_work) => Some(AgentsBadge::AtWork(at_work)),
         }
     }
 
