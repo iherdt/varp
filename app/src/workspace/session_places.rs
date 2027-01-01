@@ -114,12 +114,12 @@ impl AgentsBadge {
     /// What it says while the pointer rests on it.
     pub fn words(self) -> String {
         let at_work = self.number().map(|at_work| match at_work {
-            1 => "1 agent at work".to_owned(),
-            more => format!("{more} agents at work"),
+            1 => "1 thread at work".to_owned(),
+            more => format!("{more} threads at work"),
         });
         match (self.leads(), at_work) {
-            (true, Some(at_work)) => format!("Leads · {at_work}"),
-            (true, None) => "Leads".to_owned(),
+            (true, Some(at_work)) => format!("Project · {at_work}"),
+            (true, None) => "Project".to_owned(),
             (false, at_work) => at_work.unwrap_or_default(),
         }
     }
@@ -149,8 +149,8 @@ impl SessionPlace {
     /// nothing is remembered of the conversation.
     pub fn lead_entry(&self) -> Option<(&'static str, bool)> {
         Some(match self.lead? {
-            true => ("Stop Leading", false),
-            false => ("Make It a Lead", true),
+            true => ("Remove from Projects", false),
+            false => ("Make It a Project", true),
         })
     }
 
@@ -177,10 +177,10 @@ impl SessionPlace {
 pub fn lead_refusal(lead: bool, why: &str) -> String {
     let why = why.trim().trim_end_matches('.');
     match (lead, why.is_empty()) {
-        (true, true) => "Not made a lead just now.".to_owned(),
-        (true, false) => format!("Not made a lead: {why}."),
-        (false, true) => "It still leads.".to_owned(),
-        (false, false) => format!("It still leads: {why}."),
+        (true, true) => "Not made a project just now.".to_owned(),
+        (true, false) => format!("Not made a project: {why}."),
+        (false, true) => "It is still a project.".to_owned(),
+        (false, false) => format!("It is still a project: {why}."),
     }
 }
 
