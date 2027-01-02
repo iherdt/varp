@@ -407,7 +407,9 @@ impl Found {
                 let reports = addon::reports(home);
                 self.numbers.own = Report::read(&reports.join(format!("{id}.json")));
                 if stale(self.read_at, USAGE_FRESH) {
-                    self.numbers.others = others(&reports, &id);
+                    let folder = self.record.config.clone();
+                    let folder = folder.unwrap_or_else(|| home.join(".claude"));
+                    self.numbers.others = others(&reports, &id, &folder);
                     let config = self.record.config_file(home);
                     self.numbers.usage = usage(&config);
                     self.numbers.models = served_models(&config);
@@ -452,7 +454,9 @@ impl Found {
     }
 }
 
-fn others(reports: &Path, own: &str) -> Vec<Report> {
+/// The reports of the other sessions in the same folder of Claude Code's (`folder`): each folder
+/// is signed in for itself.
+fn others(reports: &Path, own: &str, folder: &Path) -> Vec<Report> {
     std::fs::read_dir(reports)
         .into_iter()
         .flatten()
@@ -463,6 +467,10 @@ fn others(reports: &Path, own: &str) -> Vec<Report> {
                 && path.file_stem().is_some_and(|stem| stem != own)
         })
         .filter_map(|path| Report::read(&path))
+        .filter(|report| {
+            let file = report.status["transcript_path"].as_str();
+            file.is_none_or(|file| Path::new(file).starts_with(folder))
+        })
         .collect()
 }
 
@@ -562,17 +570,18 @@ fn reported_readings(report: &Report) -> Vec<Reading> {
         .collect()
 }
 
-/// The account's limits. A session only knows them as of its own last answer,
-/// so the sessions and the saved numbers differ: within one window a level
-/// only rises, the highest is the latest. Which window counts is said by the
-/// saved numbers (they are this account's), else by this session, else by the
-/// latest report. A window that is over says nothing any more.
+/// The limits of the account the session works with. A session only knows them
+/// as of its own last answer, so the sessions and the saved numbers differ:
+/// within one window a level only rises, the highest is the latest. A window
+/// that is over says nothing any more.
 ///
-/// A session that last answered for another account (signed in before, or in
-/// another folder of Claude Code's) is told by its week, which ends at another
-/// time. Nothing of its report counts, or an account without a limit of five
-/// hours would be given the other one's.
-fn limits(numbers: &Numbers, now: u64) -> Vec<Meter> {
+/// Several accounts can be at work at once: a session may keep the one it was
+/// signed in with after Claude Code is signed in with another. No report names
+/// its account, but the week of each ends at a time of its own. Whose limits
+/// count is said by the session's own answers since it was started (`started`),
+/// else by the saved numbers (the account Claude Code is signed in with now),
+/// else by the latest report. Whatever has another week is left out.
+fn limits(numbers: &Numbers, started: u64, now: u64) -> Vec<Meter> {
     let saved = numbers
         .usage
         .as_ref()
@@ -591,25 +600,28 @@ fn limits(numbers: &Numbers, now: u64) -> Vec<Meter> {
             .find(|week| week.resets_at > now)
             .map(|week| week.resets_at)
     };
-    let mut week = week_of(&saved).or_else(|| week_of(&own));
-    let mut all = saved;
-    for (readings, is_own) in std::iter::once((own, true)).chain(
-        others
-            .into_iter()
-            .map(|report| (reported_readings(report), false)),
-    ) {
-        let its_week = week_of(&readings);
-        let same_account = match (week, its_week) {
+    let answered = numbers
+        .own
+        .as_ref()
+        .is_some_and(|report| report.at >= started);
+    let others = others.into_iter().map(reported_readings);
+    let sources: Vec<Vec<Reading>> = if answered {
+        [own, saved].into_iter().chain(others).collect()
+    } else {
+        [saved, own].into_iter().chain(others).collect()
+    };
+    let week = sources.iter().find_map(|readings| week_of(readings));
+    let mut all: Vec<Reading> = sources
+        .into_iter()
+        .enumerate()
+        .filter(|(place, readings)| match (week, week_of(readings)) {
             (Some(week), Some(its)) => week.abs_diff(its) < SAME_WINDOW,
-            // Its week is over, or it never said one: only this session is known to be right.
-            (Some(_), None) => is_own,
+            // Its week is over, or it never said one: only the session itself is known to be right.
+            (Some(_), None) => answered && *place == 0,
             (None, _) => true,
-        };
-        if same_account {
-            week = week.or(its_week);
-            all.extend(readings);
-        }
-    }
+        })
+        .flat_map(|(_, readings)| readings)
+        .collect();
     all.retain(|reading| reading.resets_at > now);
 
     let mut ids: Vec<&str> = vec![FIVE_HOURS.0, WEEK.0];
@@ -654,6 +666,19 @@ fn whole(percent: f64) -> u8 {
 /// that limit has started over, although something was spent in this month.
 fn extra_usage(numbers: &Numbers, limits: &[Meter], model: Option<&str>) -> Option<Meter> {
     let usage = numbers.usage.as_ref()?;
+    // The saved numbers can be another account's than the session's.
+    let ends = |id: &str, at: u64| {
+        let mut same = limits.iter().filter(|limit| limit.id == id);
+        same.any(|limit| {
+            limit
+                .resets_at
+                .is_some_and(|ends| ends.abs_diff(at) < SAME_WINDOW)
+        })
+    };
+    let mut saved = saved_readings(usage).into_iter();
+    if !saved.any(|reading| reading.id == WEEK.0 && ends(WEEK.0, reading.resets_at)) {
+        return None;
+    }
     let extra = &usage["utilization"]["extra_usage"];
     let used_up = limits.iter().any(|limit| {
         let counts = match limit.id.strip_prefix("week:") {
@@ -807,7 +832,7 @@ fn snapshot(
         .into_iter()
         .collect();
     if anthropic {
-        let limits = limits(numbers, now);
+        let limits = limits(numbers, record.started, now);
         let name = model.as_ref().map(|model| model.name.as_str());
         // Right behind the context: a phone has room for the first few only.
         meters.extend(extra_usage(numbers, &limits, name));
@@ -1065,6 +1090,45 @@ mod tests {
         assert_eq!(found(100, 45, end, Value::Null), None);
     }
 
+    /// The month's spending limit is the one of the account that is signed in now.
+    #[test]
+    fn extra_usage_of_another_account_does_not_show() {
+        let end = NOW + 100 * HOUR;
+        let mut usage = saved(100, 100, end);
+        usage["utilization"]["extra_usage"] =
+            json!({"is_enabled": true, "used_credits": 1801, "utilization": 90.05});
+        let shown = |own_week_ends: u64| {
+            let numbers = Numbers {
+                models: Vec::new(),
+                own: Some(report(NOW - HOUR, 100, own_week_ends)),
+                others: Vec::new(),
+                usage: Some(usage.clone()),
+            };
+            let found = snapshot(&record(), false, None, &numbers, NOW);
+            found.meters.iter().any(|meter| meter.id == "extra")
+        };
+        assert!(shown(end));
+        assert!(!shown(end + 58 * HOUR));
+    }
+
+    #[test]
+    fn other_sessions_count_when_they_share_the_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        for (id, home) in [
+            ("1", "/home/fern/.claude"),
+            ("2", "/home/fern/maple"),
+            ("3", "/home/fern/.claude"),
+        ] {
+            let status = json!({"transcript_path": format!("{home}/projects/x/{id}.jsonl")});
+            let text = json!({"at": 5, "status": status}).to_string();
+            std::fs::write(folder.path().join(format!("{id}.json")), text).unwrap();
+        }
+        let of = |home: &str| others(folder.path(), "1", Path::new(home)).len();
+        assert_eq!(of("/home/fern/.claude"), 1);
+        assert_eq!(of("/home/fern/maple"), 1);
+        assert_eq!(of("/home/fern/ash"), 0);
+    }
+
     #[test]
     fn a_window_that_is_over_is_left_out() {
         let numbers = Numbers {
@@ -1088,6 +1152,7 @@ mod tests {
             report
         };
         let other = || five_hours(report(NOW - 10, 1, end + 58 * HOUR), 4);
+        let started = NOW - 2 * HOUR;
         let shown = |own: Option<Report>, others: Vec<Report>, usage: Option<Value>| {
             let numbers = Numbers {
                 models: Vec::new(),
@@ -1095,7 +1160,7 @@ mod tests {
                 others,
                 usage,
             };
-            let limits = limits(&numbers, NOW);
+            let limits = limits(&numbers, started, NOW);
             let levels = limits.iter().map(|limit| (limit.id.clone(), limit.percent));
             levels.collect::<Vec<_>>()
         };
@@ -1111,8 +1176,15 @@ mod tests {
             shown(None, vec![other()], Some(saved.clone())),
             [week(66), fable.clone()]
         );
-        // This session itself last answered for the other account.
-        assert_eq!(shown(Some(other()), vec![], Some(saved)), [week(66), fable]);
+        // This session still works with the other account: it shows that one's limits.
+        assert_eq!(
+            shown(Some(other()), vec![own.clone()], Some(saved.clone())),
+            [five(4), week(1)]
+        );
+        // Started again since: until its next answer, the account that is signed in now.
+        let mut before = other();
+        before.at = started - 1;
+        assert_eq!(shown(Some(before), vec![], Some(saved)), [week(66), fable]);
         let latest = report(NOW - 5, 66, end);
         assert_eq!(shown(None, vec![other(), latest], None), [week(66)]);
 
@@ -1135,7 +1207,7 @@ mod tests {
             others: vec![report(NOW, 80, end + 20 * HOUR)],
             usage: Some(saved(5, 6, end)),
         };
-        assert_eq!(limits(&numbers, NOW)[0].percent, 5);
+        assert_eq!(limits(&numbers, 0, NOW)[0].percent, 5);
         let mut config = json!({
             "oauthAccount": {"accountUuid": "b"},
             "cachedUsageUtilization": saved(5, 6, end),
