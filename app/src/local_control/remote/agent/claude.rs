@@ -567,6 +567,11 @@ fn reported_readings(report: &Report) -> Vec<Reading> {
 /// only rises, the highest is the latest. Which window counts is said by the
 /// saved numbers (they are this account's), else by this session, else by the
 /// latest report. A window that is over says nothing any more.
+///
+/// A session that last answered for another account (signed in before, or in
+/// another folder of Claude Code's) is told by its week, which ends at another
+/// time. Nothing of its report counts, or an account without a limit of five
+/// hours would be given the other one's.
 fn limits(numbers: &Numbers, now: u64) -> Vec<Meter> {
     let saved = numbers
         .usage
@@ -580,13 +585,32 @@ fn limits(numbers: &Numbers, now: u64) -> Vec<Meter> {
         .unwrap_or_default();
     let mut others: Vec<&Report> = numbers.others.iter().collect();
     others.sort_by_key(|report| std::cmp::Reverse(report.at));
-    let others = others.into_iter().flat_map(reported_readings);
-    let all: Vec<Reading> = saved
-        .into_iter()
-        .chain(own)
-        .chain(others)
-        .filter(|reading| reading.resets_at > now)
-        .collect();
+    let week_of = |readings: &[Reading]| {
+        let mut weeks = readings.iter().filter(|reading| reading.id == WEEK.0);
+        weeks
+            .find(|week| week.resets_at > now)
+            .map(|week| week.resets_at)
+    };
+    let mut week = week_of(&saved).or_else(|| week_of(&own));
+    let mut all = saved;
+    for (readings, is_own) in std::iter::once((own, true)).chain(
+        others
+            .into_iter()
+            .map(|report| (reported_readings(report), false)),
+    ) {
+        let its_week = week_of(&readings);
+        let same_account = match (week, its_week) {
+            (Some(week), Some(its)) => week.abs_diff(its) < SAME_WINDOW,
+            // Its week is over, or it never said one: only this session is known to be right.
+            (Some(_), None) => is_own,
+            (None, _) => true,
+        };
+        if same_account {
+            week = week.or(its_week);
+            all.extend(readings);
+        }
+    }
+    all.retain(|reading| reading.resets_at > now);
 
     let mut ids: Vec<&str> = vec![FIVE_HOURS.0, WEEK.0];
     for reading in &all {
@@ -1051,6 +1075,54 @@ mod tests {
         };
         let found = snapshot(&record(), false, None, &numbers, NOW);
         assert_eq!(levels(&found), [("Context", 37), ("7 days", 2)]);
+    }
+
+    /// Signed in with another account for a while: its sessions still report a limit of five
+    /// hours, which this account does not have.
+    #[test]
+    fn a_limit_only_another_account_has_is_not_shown() {
+        let end = NOW + 100 * HOUR;
+        let five_hours = |mut report: Report, percent: u64| {
+            report.status["rate_limits"]["five_hour"] =
+                json!({"used_percentage": percent, "resets_at": (NOW + 4 * HOUR) / 1000});
+            report
+        };
+        let other = || five_hours(report(NOW - 10, 1, end + 58 * HOUR), 4);
+        let shown = |own: Option<Report>, others: Vec<Report>, usage: Option<Value>| {
+            let numbers = Numbers {
+                models: Vec::new(),
+                own,
+                others,
+                usage,
+            };
+            let limits = limits(&numbers, NOW);
+            let levels = limits.iter().map(|limit| (limit.id.clone(), limit.percent));
+            levels.collect::<Vec<_>>()
+        };
+        let week = |percent: u8| ("week".to_owned(), percent);
+        let five = |percent: u8| ("five_hour".to_owned(), percent);
+
+        // Known by this session, by the saved numbers, and by the latest report.
+        let own = report(NOW - HOUR, 60, end);
+        assert_eq!(shown(Some(own.clone()), vec![other()], None), [week(60)]);
+        let saved = saved(66, 100, end);
+        let fable = ("week:fable".to_owned(), 100);
+        assert_eq!(
+            shown(None, vec![other()], Some(saved.clone())),
+            [week(66), fable.clone()]
+        );
+        // This session itself last answered for the other account.
+        assert_eq!(shown(Some(other()), vec![], Some(saved)), [week(66), fable]);
+        let latest = report(NOW - 5, 66, end);
+        assert_eq!(shown(None, vec![other(), latest], None), [week(66)]);
+
+        // Another session of the same account does say it.
+        let same = five_hours(report(NOW - 10, 62, end), 7);
+        assert_eq!(shown(Some(own), vec![same], None), [five(7), week(62)]);
+        // Without a week to go by, what this session says stands.
+        let mut no_week = other();
+        no_week.status["rate_limits"]["seven_day"] = Value::Null;
+        assert_eq!(shown(Some(no_week), vec![], None), [five(4)]);
     }
 
     #[test]
